@@ -6,6 +6,7 @@
 
 mod executor;
 mod geometry;
+mod key_watch;
 mod keymap;
 mod motion;
 mod sink;
@@ -15,6 +16,7 @@ pub mod macos;
 
 pub use executor::{Executor, ExecutorConfig};
 pub use geometry::{PictureGeometry, ScreenPoint};
+pub use key_watch::{ESCAPE_KEY_CODE, KeyDown, KeyWatch, PersonKey, STOP_GESTURE_WINDOW};
 pub use motion::CursorSpeed;
 pub use sink::{EventSink, MouseAction, RecordedEvent, RecordingSink};
 

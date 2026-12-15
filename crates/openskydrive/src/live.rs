@@ -22,8 +22,8 @@ use osd_command::{Command, MoveTarget, Point, parse_line};
 use osd_engine::protocol::SessionSettings;
 use osd_engine::realtime::{ApiKey, RealtimeConfig};
 use osd_engine::{EngineEvent, EngineInput, SAMPLE_RATE, instructions};
-use osd_input::macos::{CgSink, main_display_geometry};
-use osd_input::{Executor, ExecutorConfig, PictureGeometry};
+use osd_input::macos::{CgSink, main_display_geometry, monitor_keys};
+use osd_input::{Executor, ExecutorConfig, PersonKey, PictureGeometry};
 use osd_overlay::OverlayHandle;
 use std::collections::HashMap;
 use std::io::Write;
@@ -61,8 +61,20 @@ enum Work {
     Say(String),
 }
 
+/// What the conductor reacts to.
+enum Signal {
+    /// Something from the model.
+    Engine(EngineEvent),
+    /// The person made the stop gesture on the keyboard.
+    StopKey,
+}
+
 /// State shared between the conductor and the worker.
 struct Shared {
+    /// Set when the person presses a key; cleared when a new batch begins.
+    has_person_typed: AtomicBool,
+    /// True while a command is being carried out.
+    is_executing: AtomicBool,
     inputs: UnboundedSender<EngineInput>,
     turn: AtomicU64,
     /// Set while the executor should stop what it is doing.
@@ -127,7 +139,16 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
 
     let (inputs, engine_inputs) = unbounded_channel();
     let (engine_events, events) = unbounded_channel();
-    let shared = Arc::new(Shared { inputs, turn: AtomicU64::new(0), cancel });
+    let shared = Arc::new(Shared {
+        has_person_typed: AtomicBool::new(false),
+        is_executing: AtomicBool::new(false),
+        inputs,
+        turn: AtomicU64::new(0),
+        cancel,
+    });
+    let (signals, signal_queue) = mpsc::channel();
+    // Held until the app exits: the monitor stops when dropped.
+    let key_monitor = start_key_monitor(&shared, signals.clone());
 
     let is_ready = Arc::new(AtomicBool::new(false));
     // The streams stop when dropped, so they are held until the app exits.
@@ -165,9 +186,11 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
         is_reply_active: false,
         is_reply_interrupted: false,
     };
-    std::thread::spawn(move || conductor.run(events));
+    forward_engine_events(events, signals);
+    std::thread::spawn(move || conductor.run(signal_queue));
 
     app.run();
+    drop(key_monitor);
     drop(audio);
     Ok(())
 }
@@ -216,6 +239,45 @@ fn start_audio(shared: &Arc<Shared>, is_ready: Arc<AtomicBool>) -> anyhow::Resul
         *slot = Some(audio.playback());
     }
     Ok(audio)
+}
+
+/// Watches the person's key presses. Any press takes the keyboard back from a running batch;
+/// Escape twice stops everything. Without the monitor the session still works, so a refusal
+/// from macOS is only reported.
+fn start_key_monitor(
+    shared: &Arc<Shared>,
+    signals: mpsc::Sender<Signal>,
+) -> Option<osd_input::macos::KeyMonitor> {
+    let shared = Arc::clone(shared);
+    let monitor = monitor_keys(move |key| {
+        shared.has_person_typed.store(true, Ordering::SeqCst);
+        if shared.is_executing.load(Ordering::SeqCst) {
+            shared.cancel.store(true, Ordering::SeqCst);
+        }
+        if key == PersonKey::Stop {
+            // The conductor only stops when the process exits.
+            let _ = signals.send(Signal::StopKey);
+        }
+    });
+    match monitor {
+        Ok(monitor) => Some(monitor),
+        Err(error) => {
+            session_log::record("error", "the keyboard monitor could not start");
+            tracing::warn!(%error, "the keyboard monitor could not start; Escape twice will not stop the session");
+            None
+        }
+    }
+}
+
+/// Passes the model's events on to the conductor.
+fn forward_engine_events(mut events: UnboundedReceiver<EngineEvent>, signals: mpsc::Sender<Signal>) {
+    std::thread::spawn(move || {
+        while let Some(event) = events.blocking_recv() {
+            if signals.send(Signal::Engine(event)).is_err() {
+                return;
+            }
+        }
+    });
 }
 
 /// Runs the connection on its own thread and exits the process when it ends.
@@ -296,10 +358,19 @@ struct Conductor {
 }
 
 impl Conductor {
-    fn run(mut self, mut events: UnboundedReceiver<EngineEvent>) {
+    fn run(mut self, signals: mpsc::Receiver<Signal>) {
         let mut spoken = String::new();
         let mut had_call = false;
-        while let Some(event) = events.blocking_recv() {
+        for signal in signals {
+            let event = match signal {
+                Signal::Engine(event) => event,
+                Signal::StopKey => {
+                    session_log::record("stop key", "Escape was pressed twice");
+                    tracing::info!("stopped by the keyboard");
+                    self.interrupt();
+                    continue;
+                }
+            };
             match event {
                 EngineEvent::Ready => {
                     self.is_ready.store(true, Ordering::SeqCst);
@@ -455,6 +526,10 @@ impl Worker {
                 }
                 Work::Say(text) => self.shared.send(EngineInput::Text(text)),
                 Work::Line { call_id, line, turn } => {
+                    if !calls.contains_key(&call_id) {
+                        // Keys pressed before this batch began say nothing about it.
+                        self.shared.has_person_typed.store(false, Ordering::SeqCst);
+                    }
                     let log = calls.entry(call_id).or_default();
                     if self.is_stale(turn) {
                         log.fail(batch::INTERRUPTED);
@@ -592,6 +667,7 @@ impl Worker {
         }
 
         let mut executor = lock(&self.executor);
+        let _executing = ExecutingGuard::new(&self.shared.is_executing);
         // An interruption from an earlier turn is over once work from the current turn starts.
         // Checking again after clearing closes the gap in which a new interruption, or the
         // process shutting down, could set the flag just before it is cleared here.
@@ -600,6 +676,9 @@ impl Worker {
             self.shared.cancel.store(true, Ordering::SeqCst);
             return Err(batch::INTERRUPTED.to_owned());
         }
+        if self.shared.has_person_typed.load(Ordering::SeqCst) {
+            return Err(batch::PERSON_TYPED.to_owned());
+        }
         let before = executor.pointer_in_picture().map_err(|error| error.to_string())?;
         if batch::has_pointer_drifted(log.expected_pointer(), before) {
             return Err("the user moved the mouse, so the remaining commands were not run".to_owned());
@@ -607,11 +686,34 @@ impl Worker {
         if let Some(target) = cursor_target(command) {
             self.overlay.set_cursor(target);
         }
-        executor.execute(command).map_err(|error| error.to_string())?;
+        executor.execute(command).map_err(|error| {
+            // A key press cancels the running command; say why, not just that it was cancelled.
+            if self.shared.has_person_typed.load(Ordering::SeqCst) {
+                batch::PERSON_TYPED.to_owned()
+            } else {
+                error.to_string()
+            }
+        })?;
         let after = executor.pointer_in_picture().map_err(|error| error.to_string())?;
         self.overlay.set_cursor(after);
         log.set_expected_pointer(after);
         Ok(())
+    }
+}
+
+/// Marks a command as being carried out for as long as it lives.
+struct ExecutingGuard<'a>(&'a AtomicBool);
+
+impl<'a> ExecutingGuard<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self(flag)
+    }
+}
+
+impl Drop for ExecutingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 

@@ -59,5 +59,8 @@ fi
 # In the background, so the traps above run as soon as a signal arrives.
 open -n -W -a "$app" --stdin "$input" --stdout "$work/out" --stderr "$work/err" \
     ${environment[@]+"${environment[@]}"} \
-    --args --working-dir "$PWD" --launch-id "$launch_id" "$@" &
+    --args --working-dir "$PWD" --launch-id "$launch_id" "$@" 2> "$work/open_err" &
 wait $! || true
+# `open` complains when the app has already exited before it starts waiting; that is normal
+# for the quick subcommands.
+grep -v 'Unable to block on application' "$work/open_err" >&2 || true

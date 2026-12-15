@@ -5,6 +5,9 @@ use osd_command::Point;
 /// The failure recorded when the person starts speaking while commands are running.
 pub const INTERRUPTED: &str = "the user started speaking, so the remaining commands were not run";
 
+/// The failure recorded when the person used the keyboard while a batch was running.
+pub const PERSON_TYPED: &str = "the user pressed a key, so the remaining commands were not run";
+
 /// The failure recorded when a batch's text arrived cut off or malformed.
 pub const CUT_OFF: &str =
     "the commands text was cut off or contained an invalid escape, so the lines after this point were lost";

@@ -1182,6 +1182,7 @@ dependencies = [
 name = "osd-input"
 version = "0.1.0"
 dependencies = [
+ "core-foundation",
  "core-graphics",
  "osd-command",
  "thiserror 2.0.21",
