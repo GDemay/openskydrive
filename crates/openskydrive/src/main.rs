@@ -104,6 +104,10 @@ struct StartOptions {
     /// Do not open the microphone or the speaker.
     #[arg(long)]
     no_audio: bool,
+    /// Seconds between checks for a changed screen while nothing is running. When the screen
+    /// has changed, the model gets a new picture. 0 turns this off.
+    #[arg(long, default_value_t = 3.0, value_parser = parse_seconds)]
+    watch_seconds: f64,
     /// Do not use echo cancellation. The microphone is then muted while the assistant speaks.
     #[arg(long)]
     no_echo_cancellation: bool,

@@ -6,8 +6,6 @@
 #[cfg(target_os = "macos")]
 pub mod macos;
 
-use std::hash::{DefaultHasher, Hash, Hasher};
-
 /// One picture of the screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -17,6 +15,76 @@ pub struct Frame {
     pub width: u32,
     /// Picture height in pixels.
     pub height: u32,
+    /// A coarse brightness map of the picture ([`THUMBNAIL_COLUMNS`] x [`THUMBNAIL_ROWS`]),
+    /// used to tell whether the screen changed. Empty when it could not be computed.
+    pub thumbnail: Vec<u8>,
+}
+
+/// Columns in a frame's thumbnail.
+pub const THUMBNAIL_COLUMNS: usize = 64;
+/// Rows in a frame's thumbnail.
+pub const THUMBNAIL_ROWS: usize = 40;
+/// How much a thumbnail cell's brightness must move to count as changed.
+const CELL_THRESHOLD: u8 = 16;
+/// The share of cells that must change for the screen to count as changed. A blinking text
+/// cursor or a ticking clock stays below this; a new window or dialog does not.
+const CHANGED_SHARE: f64 = 0.015;
+
+/// Layout of raw pixel data, as rows of packed samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelLayout {
+    /// Pixels per row.
+    pub width: usize,
+    /// Number of rows.
+    pub height: usize,
+    /// Bytes from the start of one row to the start of the next.
+    pub bytes_per_row: usize,
+    /// Bytes per pixel; the first three are taken as colour.
+    pub bytes_per_pixel: usize,
+}
+
+/// Builds a coarse brightness map from raw pixels: each cell is the average of a few pixels
+/// spread over its part of the picture. Returns an empty map when the layout does not fit
+/// the data.
+pub fn thumbnail(pixels: &[u8], layout: PixelLayout) -> Vec<u8> {
+    let PixelLayout { width, height, bytes_per_row, bytes_per_pixel } = layout;
+    let is_valid = width >= THUMBNAIL_COLUMNS
+        && height >= THUMBNAIL_ROWS
+        && bytes_per_pixel >= 1
+        && bytes_per_row >= width * bytes_per_pixel
+        && pixels.len() >= bytes_per_row * (height - 1) + width * bytes_per_pixel;
+    if !is_valid {
+        return Vec::new();
+    }
+    let colour_bytes = bytes_per_pixel.min(3);
+    let mut cells = Vec::with_capacity(THUMBNAIL_COLUMNS * THUMBNAIL_ROWS);
+    for row in 0..THUMBNAIL_ROWS {
+        for column in 0..THUMBNAIL_COLUMNS {
+            let mut total = 0_usize;
+            // A 3 x 3 spread of sample points inside the cell.
+            for step_y in 0..3 {
+                for step_x in 0..3 {
+                    let x = (column * 6 + 1 + step_x * 2) * width / (THUMBNAIL_COLUMNS * 6);
+                    let y = (row * 6 + 1 + step_y * 2) * height / (THUMBNAIL_ROWS * 6);
+                    let start = y * bytes_per_row + x * bytes_per_pixel;
+                    let pixel = &pixels[start..start + colour_bytes];
+                    total += pixel.iter().map(|sample| usize::from(*sample)).sum::<usize>() / colour_bytes;
+                }
+            }
+            cells.push((total / 9) as u8);
+        }
+    }
+    cells
+}
+
+/// True when two thumbnails differ enough to call the screen changed. Thumbnails of
+/// different sizes, or empty ones, always count as changed.
+pub fn has_changed(before: &[u8], after: &[u8]) -> bool {
+    if before.is_empty() || before.len() != after.len() {
+        return true;
+    }
+    let changed = before.iter().zip(after).filter(|(old, new)| old.abs_diff(**new) > CELL_THRESHOLD).count();
+    changed as f64 >= before.len() as f64 * CHANGED_SHARE
 }
 
 /// Why a capture failed.
@@ -61,26 +129,22 @@ fn round_to_even(value: f64) -> u32 {
     rounded - rounded % 2
 }
 
-/// Remembers the last picture sent so unchanged pictures can be skipped.
+/// Remembers the last picture the model was given, so pictures of an unchanged screen can
+/// be skipped.
 #[derive(Debug, Default)]
 pub struct ChangeDetector {
-    last: Option<u64>,
+    last: Vec<u8>,
 }
 
 impl ChangeDetector {
-    /// True if `frame` differs from the previous frame given to this method.
-    pub fn is_new(&mut self, frame: &Frame) -> bool {
-        let mut hasher = DefaultHasher::new();
-        frame.jpeg.hash(&mut hasher);
-        let digest = hasher.finish();
-        let is_new = self.last != Some(digest);
-        self.last = Some(digest);
-        is_new
+    /// True if the screen in `frame` differs visibly from the last remembered one.
+    pub fn is_new(&self, frame: &Frame) -> bool {
+        has_changed(&self.last, &frame.thumbnail)
     }
 
-    /// Forgets the last picture, so the next one counts as new.
-    pub fn reset(&mut self) {
-        self.last = None;
+    /// Remembers `frame` as the picture the model now has.
+    pub fn remember(&mut self, frame: &Frame) {
+        self.last.clone_from(&frame.thumbnail);
     }
 }
 
@@ -88,8 +152,12 @@ impl ChangeDetector {
 mod tests {
     use super::*;
 
-    fn frame(bytes: &[u8]) -> Frame {
-        Frame { jpeg: bytes.to_vec(), width: 2, height: 2 }
+    fn frame(thumbnail: Vec<u8>) -> Frame {
+        Frame { jpeg: Vec::new(), width: 2, height: 2, thumbnail }
+    }
+
+    fn layout(width: usize, height: usize) -> PixelLayout {
+        PixelLayout { width, height, bytes_per_row: width * 4, bytes_per_pixel: 4 }
     }
 
     #[test]
@@ -113,10 +181,55 @@ mod tests {
     #[test]
     fn unchanged_pictures_are_skipped() {
         let mut detector = ChangeDetector::default();
-        assert!(detector.is_new(&frame(b"one")));
-        assert!(!detector.is_new(&frame(b"one")));
-        assert!(detector.is_new(&frame(b"two")));
-        detector.reset();
-        assert!(detector.is_new(&frame(b"two")));
+        let cells = THUMBNAIL_COLUMNS * THUMBNAIL_ROWS;
+        let first = frame(vec![100; cells]);
+        assert!(detector.is_new(&first), "the first picture is always new");
+        detector.remember(&first);
+        assert!(!detector.is_new(&first));
+        // A blinking cursor: a couple of cells.
+        let mut blink = vec![100; cells];
+        blink[5] = 200;
+        blink[6] = 0;
+        assert!(!detector.is_new(&frame(blink)));
+        // A dialog: a block of cells.
+        let mut dialog = vec![100; cells];
+        dialog[..cells / 20].fill(240);
+        assert!(detector.is_new(&frame(dialog)));
+        // No thumbnail: assume the screen changed.
+        assert!(detector.is_new(&frame(Vec::new())));
+    }
+
+    #[test]
+    fn small_brightness_drift_is_not_a_change() {
+        let cells = THUMBNAIL_COLUMNS * THUMBNAIL_ROWS;
+        assert!(!has_changed(&vec![100; cells], &vec![100 + CELL_THRESHOLD; cells]));
+        assert!(has_changed(&vec![100; cells], &vec![101 + CELL_THRESHOLD; cells]));
+    }
+
+    #[test]
+    fn a_thumbnail_maps_brightness_by_position() {
+        let (width, height) = (640, 400);
+        let mut pixels = vec![0_u8; width * height * 4];
+        // The right half is white.
+        for y in 0..height {
+            for x in width / 2..width {
+                let start = (y * width + x) * 4;
+                pixels[start..start + 3].fill(255);
+            }
+        }
+        let cells = thumbnail(&pixels, layout(width, height));
+        assert_eq!(cells.len(), THUMBNAIL_COLUMNS * THUMBNAIL_ROWS);
+        assert_eq!(cells[0], 0);
+        assert_eq!(cells[THUMBNAIL_COLUMNS - 1], 255);
+        assert_eq!(cells[cells.len() - 1], 255);
+        assert_eq!(cells[cells.len() - THUMBNAIL_COLUMNS], 0);
+    }
+
+    #[test]
+    fn a_layout_that_does_not_fit_gives_no_thumbnail() {
+        assert!(thumbnail(&[0; 16], layout(640, 400)).is_empty());
+        assert!(thumbnail(&[0; 64], layout(4, 4)).is_empty());
+        let short_rows = PixelLayout { width: 640, height: 400, bytes_per_row: 100, bytes_per_pixel: 4 };
+        assert!(thumbnail(&vec![0; 640 * 400 * 4], short_rows).is_empty());
     }
 }

@@ -18,7 +18,7 @@ pub fn build(width: u32, height: u32) -> String {
 - If you cannot see something clearly, say so. Do not guess what is on screen.
 
 # What you see
-Each picture is the user's main display scaled to {width} x {height} pixels. Coordinates in commands are pixels in that picture: X runs right from 0 to {max_x}, Y runs down from 0 to {max_y}. Your own drawings are not visible in the pictures. A picture may be a moment old; after every `{TOOL_NAME}` call you get a fresh one. Check it before continuing, and do not repeat an action blindly.
+Each picture is the user's main display scaled to {width} x {height} pixels. Coordinates in commands are pixels in that picture: X runs right from 0 to {max_x}, Y runs down from 0 to {max_y}. Your own drawings are not visible in the pictures. A picture may be a moment old; after every `{TOOL_NAME}` call you get a fresh one, and you also get one when the screen changes by itself. A new picture alone is not a request: do not comment on it unless the user asked you to watch for something. Check it before continuing, and do not repeat an action blindly.
 
 # The `{TOOL_NAME}` tool
 Its `commands` argument holds one command per line. Lines run in order, as soon as each arrives. If a line fails, the remaining lines are skipped and you are told why. Send a few lines per call, then look at the new picture.

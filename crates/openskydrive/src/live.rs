@@ -18,6 +18,7 @@ use core_graphics::display::CGDisplay;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use osd_capture::macos::ScreenCapturer;
+use osd_capture::{ChangeDetector, Frame};
 use osd_command::{Command, MoveTarget, Point, parse_line};
 use osd_engine::protocol::SessionSettings;
 use osd_engine::realtime::{ApiKey, RealtimeConfig};
@@ -57,6 +58,8 @@ enum Work {
         call_id: String,
     },
     Picture,
+    /// Send a picture if the screen changed by itself and nothing is running.
+    Watch,
     /// Send typed text, after any picture queued before it.
     Say(String),
 }
@@ -75,6 +78,8 @@ struct Shared {
     has_person_typed: AtomicBool,
     /// True while a command is being carried out.
     is_executing: AtomicBool,
+    /// True while a screen check is waiting in the worker's queue.
+    is_watch_queued: AtomicBool,
     inputs: UnboundedSender<EngineInput>,
     turn: AtomicU64,
     /// Set while the executor should stop what it is doing.
@@ -142,6 +147,7 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
     let shared = Arc::new(Shared {
         has_person_typed: AtomicBool::new(false),
         is_executing: AtomicBool::new(false),
+        is_watch_queued: AtomicBool::new(false),
         inputs,
         turn: AtomicU64::new(0),
         cancel,
@@ -179,6 +185,7 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
         picture_width: options.picture_width,
     };
     std::thread::spawn(move || worker.run(work_queue));
+    spawn_screen_watch(options.watch_seconds, Arc::clone(&shared), Arc::clone(&is_ready), work.clone());
     let conductor = Conductor {
         shared,
         work,
@@ -284,6 +291,31 @@ fn start_key_monitor(
             None
         }
     }
+}
+
+/// Asks the worker at regular intervals to check whether the screen changed. One check at
+/// most waits in the queue, so a busy worker is never flooded.
+fn spawn_screen_watch(
+    seconds: f64,
+    shared: Arc<Shared>,
+    is_ready: Arc<AtomicBool>,
+    work: mpsc::Sender<Work>,
+) {
+    if seconds <= 0.0 {
+        return;
+    }
+    let interval = Duration::from_secs_f64(seconds.clamp(1.0, 600.0));
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(interval);
+            if !is_ready.load(Ordering::SeqCst) || shared.is_watch_queued.swap(true, Ordering::SeqCst) {
+                continue;
+            }
+            if work.send(Work::Watch).is_err() {
+                return;
+            }
+        }
+    });
 }
 
 /// Passes the model's events on to the conductor.
@@ -533,12 +565,29 @@ struct Worker {
 impl Worker {
     fn run(self, queue: mpsc::Receiver<Work>) {
         let mut capturer: Option<ScreenCapturer> = None;
+        let mut detector = ChangeDetector::default();
+        let mut pace = batch::WatchPace::default();
         let mut calls: HashMap<String, CallLog> = HashMap::new();
         for work in queue {
             match work {
                 Work::Picture => {
-                    if let Some(jpeg) = self.capture(&mut capturer) {
-                        self.shared.send(EngineInput::Picture(jpeg));
+                    if let Some(frame) = self.capture(&mut capturer) {
+                        detector.remember(&frame);
+                        self.shared.send(EngineInput::Picture(frame.jpeg));
+                    }
+                }
+                Work::Watch => {
+                    self.shared.is_watch_queued.store(false, Ordering::SeqCst);
+                    // While a batch is open its own result brings the next picture.
+                    if !calls.is_empty() || !pace.may_send() {
+                        continue;
+                    }
+                    let changed = self.capture(&mut capturer).filter(|frame| detector.is_new(frame));
+                    pace.record(changed.is_some());
+                    if let Some(frame) = changed {
+                        detector.remember(&frame);
+                        session_log::record("picture", "the screen changed");
+                        self.shared.send(EngineInput::Picture(frame.jpeg));
                     }
                 }
                 Work::Say(text) => self.shared.send(EngineInput::Text(text)),
@@ -563,14 +612,21 @@ impl Worker {
                     if !is_complete {
                         log.fail(batch::CUT_OFF);
                     }
-                    self.finish(call_id, turn, log, &mut capturer);
+                    self.finish(call_id, turn, log, &mut capturer, &mut detector);
                 }
             }
         }
     }
 
     /// Reports a finished batch to the model, with a picture taken after the screen settles.
-    fn finish(&self, call_id: String, turn: u64, mut log: CallLog, capturer: &mut Option<ScreenCapturer>) {
+    fn finish(
+        &self,
+        call_id: String,
+        turn: u64,
+        mut log: CallLog,
+        capturer: &mut Option<ScreenCapturer>,
+        detector: &mut ChangeDetector,
+    ) {
         release(&self.executor);
         if !self.is_stale(turn) {
             std::thread::sleep(SETTLE);
@@ -593,7 +649,10 @@ impl Worker {
         self.shared.send(EngineInput::CallResult {
             call_id,
             report: log.report(pointer, picture.is_some(), frontmost.as_deref()),
-            picture,
+            picture: picture.map(|frame| {
+                detector.remember(&frame);
+                frame.jpeg
+            }),
             should_reply: !is_stale,
         });
     }
@@ -604,7 +663,7 @@ impl Worker {
 
     /// Takes a picture, unless an app that holds secrets is frontmost: its window must never
     /// be sent to the model. The capturer is created on first use and again after a failure.
-    fn capture(&self, capturer: &mut Option<ScreenCapturer>) -> Option<Vec<u8>> {
+    fn capture(&self, capturer: &mut Option<ScreenCapturer>) -> Option<Frame> {
         if let Some(app) = protected_frontmost_app() {
             tracing::info!(app, "no picture taken while a protected app is frontmost");
             return None;
@@ -617,7 +676,7 @@ impl Worker {
             }
         }
         match capturer.as_ref()?.capture() {
-            Ok(frame) => Some(frame.jpeg),
+            Ok(frame) => Some(frame),
             Err(error) => {
                 tracing::error!(%error, "could not take a picture");
                 // Start afresh next time, in case the capturer itself went bad.

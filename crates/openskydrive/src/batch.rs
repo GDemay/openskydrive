@@ -56,6 +56,37 @@ pub fn is_protected_bundle(bundle_id: &str) -> bool {
     is_protected_app(Some(bundle_id))
 }
 
+/// Decides which of the regular screen checks may send a picture. A screen that keeps
+/// changing (a video, a scrolling log) would otherwise send one on every check; after a few
+/// in a row only every third check may.
+#[derive(Debug, Default)]
+pub struct WatchPace {
+    sent_in_a_row: u32,
+    skipped: u32,
+}
+
+impl WatchPace {
+    /// Pictures sent on consecutive checks before the pace slows down.
+    const FULL_PACE: u32 = 3;
+    /// Checks skipped between pictures once the pace has slowed.
+    const SKIPS: u32 = 2;
+
+    /// True when this check may send a picture if the screen changed.
+    pub fn may_send(&mut self) -> bool {
+        if self.sent_in_a_row < Self::FULL_PACE || self.skipped >= Self::SKIPS {
+            return true;
+        }
+        self.skipped += 1;
+        false
+    }
+
+    /// Records what a check that was allowed to send found.
+    pub fn record(&mut self, was_sent: bool) {
+        self.skipped = 0;
+        self.sent_in_a_row = if was_sent { self.sent_in_a_row.saturating_add(1) } else { 0 };
+    }
+}
+
 /// True when the app now in front is the one that was asked for, or at least a different
 /// one from before. App names differ from what people call them ("Code" for Visual Studio
 /// Code), so a change of app also counts.
@@ -174,6 +205,26 @@ mod tests {
         assert!(has_app_come_forward("Notes", Some("Terminal"), Some("Notes")));
         assert!(!has_app_come_forward("Notes", Some("Terminal"), Some("Terminal")));
         assert!(!has_app_come_forward("Notes", Some("Terminal"), None));
+    }
+
+    #[test]
+    fn a_screen_that_keeps_changing_is_sent_less_often() {
+        let mut pace = WatchPace::default();
+        for _ in 0..3 {
+            assert!(pace.may_send());
+            pace.record(true);
+        }
+        // Slowed down: two checks are skipped, the third may send.
+        assert!(!pace.may_send());
+        assert!(!pace.may_send());
+        assert!(pace.may_send());
+        pace.record(true);
+        assert!(!pace.may_send());
+        assert!(!pace.may_send());
+        assert!(pace.may_send());
+        // A quiet check restores the full pace.
+        pace.record(false);
+        assert!(pace.may_send());
     }
 
     #[test]

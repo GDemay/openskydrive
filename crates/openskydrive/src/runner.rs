@@ -67,6 +67,7 @@ pub(crate) fn release_input_on_interrupt(executor: Option<SharedExecutor>) -> an
     let cancel = executor.as_ref().map(|executor| lock(executor).cancel_flag());
     ctrlc::set_handler(move || {
         IS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+        crate::session_log::record("end", "stopped by a signal");
         if let (Some(executor), Some(cancel)) = (&executor, &cancel) {
             cancel.store(true, Ordering::Relaxed);
             if let Err(error) = lock(executor).release_all() {

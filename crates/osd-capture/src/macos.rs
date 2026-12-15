@@ -1,6 +1,6 @@
 //! Capture of the primary display through ScreenCaptureKit.
 
-use crate::{CaptureError, Frame, picture_size};
+use crate::{CaptureError, Frame, PixelLayout, picture_size, thumbnail};
 use block2::RcBlock;
 use objc2::AnyThread;
 use objc2::rc::Retained;
@@ -106,8 +106,8 @@ impl ScreenCapturer {
                 Some(&handler),
             );
         }
-        let jpeg = receiver.recv_timeout(TIMEOUT).map_err(|_| CaptureError::TimedOut)??;
-        Ok(Frame { jpeg, width: self.width, height: self.height })
+        let (jpeg, thumbnail) = receiver.recv_timeout(TIMEOUT).map_err(|_| CaptureError::TimedOut)??;
+        Ok(Frame { jpeg, width: self.width, height: self.height, thumbnail })
     }
 }
 
@@ -160,8 +160,10 @@ fn filter_for_primary(
     }
 }
 
-fn encode_jpeg(image: &CGImage) -> Result<Vec<u8>, CaptureError> {
+/// Encodes the picture as JPEG and builds its brightness map.
+fn encode_jpeg(image: &CGImage) -> Result<(Vec<u8>, Vec<u8>), CaptureError> {
     let bitmap = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), image);
+    let cells = brightness_map(&bitmap);
     // SAFETY: the key is a valid AppKit constant and the value is the NSNumber it expects.
     let data = unsafe {
         let properties = NSDictionary::from_slices(
@@ -170,5 +172,24 @@ fn encode_jpeg(image: &CGImage) -> Result<Vec<u8>, CaptureError> {
         );
         bitmap.representationUsingType_properties(NSBitmapImageFileType::JPEG, &properties)
     };
-    data.map(|data| data.to_vec()).ok_or(CaptureError::Encoding)
+    data.map(|data| (data.to_vec(), cells)).ok_or(CaptureError::Encoding)
+}
+
+/// The picture's coarse brightness map, or an empty one when the pixels cannot be read.
+fn brightness_map(bitmap: &NSBitmapImageRep) -> Vec<u8> {
+    let to_size = |value: isize| usize::try_from(value).unwrap_or(0);
+    let layout = PixelLayout {
+        width: to_size(bitmap.pixelsWide()),
+        height: to_size(bitmap.pixelsHigh()),
+        bytes_per_row: to_size(bitmap.bytesPerRow()),
+        bytes_per_pixel: to_size(bitmap.bitsPerPixel()) / 8,
+    };
+    let data = bitmap.bitmapData();
+    if data.is_null() || layout.height == 0 {
+        return Vec::new();
+    }
+    // SAFETY: `bitmapData` points to `bytesPerRow * pixelsHigh` bytes owned by the bitmap,
+    // which outlives this borrow; `thumbnail` checks every other dimension against the length.
+    let pixels = unsafe { std::slice::from_raw_parts(data, layout.bytes_per_row * layout.height) };
+    thumbnail(pixels, layout)
 }
