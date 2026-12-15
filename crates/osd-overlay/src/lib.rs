@@ -1,0 +1,107 @@
+//! The on-screen overlay: annotations the model draws and the agent cursor.
+//!
+//! [`Scene`] is the platform-independent bookkeeping. On macOS, [`install`] creates the
+//! click-through window on the main thread and returns an [`OverlayHandle`] that any thread can
+//! use to draw.
+
+mod scene;
+
+#[cfg(target_os = "macos")]
+mod window;
+
+pub use scene::{Scene, SceneChange, ShapeKey};
+
+#[cfg(target_os = "macos")]
+pub use handle::{OverlayHandle, install};
+
+#[cfg(target_os = "macos")]
+mod handle {
+    use crate::window::OverlayWindow;
+    use dispatch2::DispatchQueue;
+    use objc2::MainThreadMarker;
+    use osd_command::{Command, Point};
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// How long to wait for the main thread to render a snapshot.
+    const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    thread_local! {
+        /// The overlay lives on the main thread, where AppKit requires windows to be used.
+        static OVERLAY: RefCell<Option<OverlayWindow>> = const { RefCell::new(None) };
+    }
+
+    /// Creates the overlay window on the main thread and shows it.
+    ///
+    /// `points_per_pixel` is how many screen points one picture pixel covers. Returns `None`
+    /// when there is no screen to draw on.
+    pub fn install(mtm: MainThreadMarker, points_per_pixel: f64) -> Option<OverlayHandle> {
+        let window = OverlayWindow::new(mtm, points_per_pixel)?;
+        let window_number = window.window_number();
+        OVERLAY.with(|overlay| overlay.replace(Some(window)));
+        Some(OverlayHandle { window_number })
+    }
+
+    /// A handle for drawing on the overlay from any thread.
+    ///
+    /// Every call is forwarded to the main thread and returns immediately.
+    #[derive(Debug, Clone, Copy)]
+    pub struct OverlayHandle {
+        window_number: isize,
+    }
+
+    impl OverlayHandle {
+        /// The overlay's window number, used to keep it out of screen captures.
+        pub fn window_number(&self) -> isize {
+            self.window_number
+        }
+
+        /// Applies a drawing command. Commands that are not annotations are ignored.
+        pub fn apply(&self, command: Command) {
+            Self::on_main(move |overlay| overlay.apply(&command));
+        }
+
+        /// Moves the agent cursor to a picture position.
+        pub fn set_cursor(&self, point: Point) {
+            Self::on_main(move |overlay| overlay.set_cursor(point));
+        }
+
+        /// Hides the agent cursor.
+        pub fn hide_cursor(&self) {
+            Self::on_main(OverlayWindow::hide_cursor);
+        }
+
+        /// Updates how many screen points one picture pixel covers.
+        pub fn set_points_per_pixel(&self, points_per_pixel: f64) {
+            Self::on_main(move |overlay| overlay.set_points_per_pixel(points_per_pixel));
+        }
+
+        /// Renders the overlay to a PNG file and waits until it is written.
+        ///
+        /// Must not be called from the main thread, which is where the rendering happens.
+        ///
+        /// # Errors
+        /// Returns a description of the failure, including the main thread not answering.
+        pub fn snapshot_png(&self, path: PathBuf) -> Result<(), String> {
+            let (sender, receiver) = mpsc::channel();
+            Self::on_main(move |overlay| {
+                // The receiver only disappears if the caller gave up waiting.
+                let _ = sender.send(overlay.snapshot_png(&path));
+            });
+            receiver
+                .recv_timeout(SNAPSHOT_TIMEOUT)
+                .map_err(|_| "the main thread did not render the snapshot in time".to_owned())?
+        }
+
+        fn on_main(work: impl FnOnce(&mut OverlayWindow) + Send + 'static) {
+            DispatchQueue::main().exec_async(move || {
+                OVERLAY.with(|overlay| match overlay.borrow_mut().as_mut() {
+                    Some(window) => work(window),
+                    None => tracing::warn!("overlay command dropped: the overlay is not installed"),
+                });
+            });
+        }
+    }
+}

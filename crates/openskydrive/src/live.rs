@@ -1,0 +1,588 @@
+//! The `start` subcommand: a live session with the realtime model.
+//!
+//! Threads: the main thread runs AppKit for the overlay and owns the audio streams; a network
+//! thread runs the connection; a conductor thread reacts to the model's events; a worker thread
+//! executes commands one at a time and takes pictures.
+//!
+//! Interruption works through turns. Every time the person starts speaking the turn number
+//! goes up. Each batch of commands belongs to the turn in which it began, and work from an
+//! earlier turn is never executed.
+
+use crate::StartOptions;
+use crate::batch::{self, CallLog};
+use crate::doctor::{MicrophoneAccess, microphone_access};
+use crate::runner::{self, IS_SHUTTING_DOWN, SharedExecutor, lock};
+use anyhow::Context;
+use core_graphics::display::CGDisplay;
+use objc2::MainThreadMarker;
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+use osd_capture::macos::ScreenCapturer;
+use osd_command::{Command, MoveTarget, Point, parse_line};
+use osd_engine::protocol::SessionSettings;
+use osd_engine::realtime::{ApiKey, RealtimeConfig};
+use osd_engine::{EngineEvent, EngineInput, SAMPLE_RATE, instructions};
+use osd_input::macos::{CgSink, main_display_geometry};
+use osd_input::{Executor, ExecutorConfig, PictureGeometry};
+use osd_overlay::OverlayHandle;
+use std::collections::HashMap;
+use std::io::Write;
+use std::process::Command as Process;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+/// Time for the screen to settle after the last command before the follow-up picture.
+const SETTLE: Duration = Duration::from_millis(350);
+/// How long the service may take to accept the session's configuration.
+const READY_TIMEOUT: Duration = Duration::from_secs(20);
+/// Longest wait for queued speech to finish playing before `--exit-when-idle` exits.
+const MAX_PLAYBACK_WAIT: Duration = Duration::from_secs(120);
+
+/// Work for the worker thread. `turn` is the turn the work belongs to.
+enum Work {
+    Line {
+        call_id: String,
+        line: String,
+        turn: u64,
+    },
+    Finish {
+        call_id: String,
+        turn: u64,
+        is_complete: bool,
+    },
+    /// The batch was cut off; drop its state and release what it held.
+    Abort {
+        call_id: String,
+    },
+    Picture,
+    /// Send typed text, after any picture queued before it.
+    Say(String),
+}
+
+/// State shared between the conductor and the worker.
+struct Shared {
+    inputs: UnboundedSender<EngineInput>,
+    turn: AtomicU64,
+    /// Set while the executor should stop what it is doing.
+    cancel: Arc<AtomicBool>,
+}
+
+impl Shared {
+    fn turn(&self) -> u64 {
+        self.turn.load(Ordering::SeqCst)
+    }
+
+    fn send(&self, input: EngineInput) {
+        // A closed channel means the session is over and the process is about to exit.
+        let _ = self.inputs.send(input);
+    }
+}
+
+/// Runs a live session until the connection ends or the process is interrupted.
+///
+/// # Errors
+/// Returns an error when a permission, the API key, the screen or an audio device is missing.
+pub fn run(options: StartOptions) -> anyhow::Result<()> {
+    let mtm = MainThreadMarker::new().context("the session must be started on the main thread")?;
+    let api_key = load_api_key(&options.keychain_service, &options.keychain_account)?;
+    if !osd_capture::macos::has_capture_permission() {
+        anyhow::bail!("Screen Recording permission is missing; run `openskydrive doctor --request`");
+    }
+    if !options.no_audio && microphone_access() == MicrophoneAccess::Denied {
+        anyhow::bail!(
+            "Microphone access is denied; turn on OpenSkyDrive in System Settings > Privacy & Security > Microphone, or pass --no-audio"
+        );
+    }
+
+    let bounds = CGDisplay::main().bounds();
+    let (width, height) =
+        osd_capture::picture_size(bounds.size.width, bounds.size.height, options.picture_width);
+    let geometry = main_display_geometry(f64::from(width), f64::from(height));
+    let sink = CgSink::new().context("cannot post input; run `openskydrive doctor --request`")?;
+    let executor = Executor::new(sink, geometry, ExecutorConfig::default());
+    let cancel = executor.cancel_flag();
+    let executor: SharedExecutor = Arc::new(Mutex::new(executor));
+    runner::release_input_on_interrupt(Some(Arc::clone(&executor)))?;
+
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let overlay = osd_overlay::install(mtm, geometry.points_per_pixel)
+        .context("there is no screen to draw the overlay on")?;
+
+    let (inputs, engine_inputs) = unbounded_channel();
+    let (engine_events, events) = unbounded_channel();
+    let shared = Arc::new(Shared { inputs, turn: AtomicU64::new(0), cancel });
+
+    let is_ready = Arc::new(AtomicBool::new(false));
+    // The streams stop when dropped, so they are held until the app exits.
+    let audio = if options.no_audio { None } else { Some(start_audio(&shared, Arc::clone(&is_ready))?) };
+    let playback = audio.as_ref().map(osd_audio::AudioIo::playback);
+
+    let config = RealtimeConfig {
+        api_key,
+        model: options.model.clone(),
+        settings: SessionSettings {
+            instructions: instructions::build(width, height),
+            voice: options.voice.clone(),
+        },
+    };
+    spawn_network(config, engine_inputs, engine_events, Arc::clone(&executor), Arc::clone(&shared.cancel));
+    exit_unless_ready_in_time(Arc::clone(&is_ready));
+
+    let (work, work_queue) = mpsc::channel();
+    let worker = Worker {
+        geometry,
+        executor: Arc::clone(&executor),
+        overlay,
+        shared: Arc::clone(&shared),
+        picture_width: options.picture_width,
+    };
+    std::thread::spawn(move || worker.run(work_queue));
+    let conductor = Conductor {
+        shared,
+        work,
+        playback,
+        executor,
+        options,
+        is_ready,
+        call_turns: HashMap::new(),
+        is_reply_active: false,
+        is_reply_interrupted: false,
+    };
+    std::thread::spawn(move || conductor.run(events));
+
+    app.run();
+    drop(audio);
+    Ok(())
+}
+
+/// Reads the API key from the environment, or from the macOS keychain through the system's
+/// own `security` tool, which the keychain already trusts to read the item.
+fn load_api_key(service: &str, account: &str) -> anyhow::Result<ApiKey> {
+    if let Ok(key) = std::env::var("OPENAI_API_KEY") {
+        let key = ApiKey::new(&key);
+        if !key.is_empty() {
+            return Ok(key);
+        }
+    }
+    let output = Process::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", service, "-a", account, "-w"])
+        .output()
+        .context("could not run /usr/bin/security")?;
+    let key = ApiKey::new(&String::from_utf8_lossy(&output.stdout));
+    if !output.status.success() || key.is_empty() {
+        anyhow::bail!(
+            "no OpenAI API key: set OPENAI_API_KEY, or store one in the keychain under service `{service}`, account `{account}`"
+        );
+    }
+    Ok(key)
+}
+
+/// Starts the microphone and speaker. While the model is speaking the microphone sends
+/// silence, because without echo cancellation the model would hear and interrupt itself.
+/// Nothing is sent before the session is ready, so speech can never reach a session that
+/// does not have its instructions yet.
+fn start_audio(shared: &Arc<Shared>, is_ready: Arc<AtomicBool>) -> anyhow::Result<osd_audio::AudioIo> {
+    let playback_slot: Arc<Mutex<Option<osd_audio::Playback>>> = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&playback_slot);
+    let inputs = shared.inputs.clone();
+    let audio = osd_audio::start(SAMPLE_RATE, move |samples| {
+        if !is_ready.load(Ordering::SeqCst) {
+            return;
+        }
+        let is_speaking = slot.lock().ok().and_then(|slot| slot.as_ref().map(osd_audio::Playback::is_active));
+        let samples = if is_speaking == Some(true) { vec![0; samples.len()] } else { samples };
+        // A closed channel means the session is over; the audio thread just stops sending.
+        let _ = inputs.send(EngineInput::Audio(samples));
+    })
+    .context("could not start audio; check the Microphone permission")?;
+    if let Ok(mut slot) = playback_slot.lock() {
+        *slot = Some(audio.playback());
+    }
+    Ok(audio)
+}
+
+/// Runs the connection on its own thread and exits the process when it ends.
+fn spawn_network(
+    config: RealtimeConfig,
+    inputs: UnboundedReceiver<EngineInput>,
+    events: UnboundedSender<EngineEvent>,
+    executor: SharedExecutor,
+    cancel: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| osd_engine::EngineError::Connection(error.to_string()))
+            .and_then(|runtime| runtime.block_on(osd_engine::realtime::run(config, inputs, events)));
+        // With no session behind them, running and queued commands must stop at once.
+        IS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+        cancel.store(true, Ordering::SeqCst);
+        release(&executor);
+        match result {
+            Ok(()) => {
+                tracing::info!("session ended");
+                std::process::exit(0);
+            }
+            Err(error) => {
+                tracing::error!(%error, "session failed");
+                std::process::exit(1);
+            }
+        }
+    });
+}
+
+/// Exits if the service has not accepted the session's configuration in time, so a rejected
+/// setup never leaves a half-working session running.
+fn exit_unless_ready_in_time(is_ready: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        std::thread::sleep(READY_TIMEOUT);
+        if !is_ready.load(Ordering::SeqCst) {
+            tracing::error!("the service did not accept the session in time");
+            std::process::exit(1);
+        }
+    });
+}
+
+/// Lifts every held key and button.
+fn release(executor: &SharedExecutor) {
+    if let Err(error) = lock(executor).release_all() {
+        tracing::error!(%error, "could not release held input");
+    }
+}
+
+/// The name of the frontmost app when it is one that holds secrets.
+fn protected_frontmost_app() -> Option<String> {
+    osd_inspect::macos::frontmost_app()
+        .filter(|app| batch::is_protected_app(app.bundle_id.as_deref()))
+        .map(|app| app.name)
+}
+
+/// Reacts to the model's events.
+struct Conductor {
+    shared: Arc<Shared>,
+    work: mpsc::Sender<Work>,
+    playback: Option<osd_audio::Playback>,
+    executor: SharedExecutor,
+    options: StartOptions,
+    is_ready: Arc<AtomicBool>,
+    /// The turn in which each open batch began.
+    call_turns: HashMap<String, u64>,
+    /// True while the model is producing a reply.
+    is_reply_active: bool,
+    /// True from an interruption until the interrupted reply has ended. Batches that begin
+    /// in between belong to that reply and must not run.
+    is_reply_interrupted: bool,
+}
+
+impl Conductor {
+    fn run(mut self, mut events: UnboundedReceiver<EngineEvent>) {
+        let mut spoken = String::new();
+        let mut had_call = false;
+        while let Some(event) = events.blocking_recv() {
+            match event {
+                EngineEvent::Ready => {
+                    self.is_ready.store(true, Ordering::SeqCst);
+                    tracing::info!("ready");
+                    self.send_work(Work::Picture);
+                    if let Some(text) = self.options.say.clone() {
+                        self.send_work(Work::Say(text));
+                    }
+                }
+                EngineEvent::SpeechStarted => self.interrupt(),
+                EngineEvent::SpeechStopped => {}
+                // Audio still arriving from a reply the person interrupted is not played.
+                EngineEvent::Audio(_) if self.is_reply_interrupted => {}
+                EngineEvent::Audio(samples) => {
+                    if let Some(playback) = &self.playback {
+                        playback.push(&samples);
+                    }
+                }
+                EngineEvent::AssistantText(text) => spoken.push_str(&text),
+                EngineEvent::UserText(text) => print_line("You", text.trim()),
+                EngineEvent::CommandLine { call_id, line } => {
+                    had_call = true;
+                    let turn = self.turn_of(&call_id);
+                    self.send_work(Work::Line { call_id, line, turn });
+                }
+                EngineEvent::CallFinished { call_id, is_complete } => {
+                    had_call = true;
+                    let turn = self.turn_of(&call_id);
+                    self.call_turns.remove(&call_id);
+                    self.send_work(Work::Finish { call_id, turn, is_complete });
+                }
+                EngineEvent::ResponseStarted { is_cancelled } => {
+                    self.is_reply_active = true;
+                    // A reply requested before the interruption is cancelled as it starts;
+                    // anything it still sends belongs to the turn before.
+                    self.is_reply_interrupted |= is_cancelled;
+                }
+                EngineEvent::CallAborted { call_id } => {
+                    self.call_turns.remove(&call_id);
+                    self.send_work(Work::Abort { call_id });
+                }
+                EngineEvent::ResponseDone { status, is_followup_requested } => {
+                    self.is_reply_active = false;
+                    self.is_reply_interrupted = false;
+                    if !spoken.trim().is_empty() {
+                        print_line("OpenSkyDrive", spoken.trim());
+                    }
+                    spoken.clear();
+                    tracing::debug!(status, "reply ended");
+                    // A reply without commands means the model is done and waiting for the person.
+                    let is_idle = !had_call && !is_followup_requested && status == "completed";
+                    if self.options.exit_when_idle && is_idle {
+                        self.exit_after_playback();
+                    }
+                    had_call = false;
+                }
+                EngineEvent::Error(message) if !self.is_ready.load(Ordering::SeqCst) => {
+                    tracing::error!(message, "the service rejected the session");
+                    std::process::exit(1);
+                }
+                EngineEvent::Error(message) => {
+                    tracing::warn!(message, "the service reported an error");
+                    // With nothing running, no reply will end and trigger the exit below.
+                    if self.options.exit_when_idle && !self.is_reply_active {
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The turn a batch belongs to: the turn in which its first line arrived. A batch that
+    /// begins while an interrupted reply is still winding down belongs to the turn before.
+    fn turn_of(&mut self, call_id: &str) -> u64 {
+        let current = self.shared.turn();
+        let turn = if self.is_reply_interrupted { current.wrapping_sub(1) } else { current };
+        *self.call_turns.entry(call_id.to_owned()).or_insert(turn)
+    }
+
+    /// The person started speaking: stop talking, stop acting, let go of everything.
+    fn interrupt(&mut self) {
+        // Only a reply that is running can be interrupted. When the model is idle, the reply
+        // that follows this speech belongs to the new turn and must run.
+        self.is_reply_interrupted = self.is_reply_active;
+        self.shared.turn.fetch_add(1, Ordering::SeqCst);
+        self.shared.cancel.store(true, Ordering::SeqCst);
+        if let Some(playback) = &self.playback {
+            playback.clear();
+        }
+        // Drops a reply that is owed or on its way, so the model does not talk over the person.
+        self.shared.send(EngineInput::Cancel);
+        // The cancel flag makes a running command return at once, which frees the lock.
+        release(&self.executor);
+        // The model should see the screen as it is when the person speaks.
+        self.send_work(Work::Picture);
+    }
+
+    /// Waits for the spoken answer to finish playing, lingers, and exits.
+    fn exit_after_playback(&self) -> ! {
+        let deadline = Instant::now() + MAX_PLAYBACK_WAIT;
+        while self.playback.as_ref().is_some_and(osd_audio::Playback::is_active) && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_secs_f64(self.options.linger.min(600.0)));
+        std::process::exit(0);
+    }
+
+    fn send_work(&self, work: Work) {
+        // The worker only stops when the process exits.
+        let _ = self.work.send(work);
+    }
+}
+
+fn print_line(speaker: &str, text: &str) {
+    // Text from the service goes to a terminal; control characters could drive it.
+    let text: String = text.chars().filter(|character| !character.is_control()).collect();
+    // A closed stdout only loses the transcript.
+    let _ = writeln!(std::io::stdout().lock(), "{speaker}: {text}");
+}
+
+/// Executes commands and takes pictures, one thing at a time.
+struct Worker {
+    geometry: PictureGeometry,
+    executor: SharedExecutor,
+    overlay: OverlayHandle,
+    shared: Arc<Shared>,
+    picture_width: u32,
+}
+
+impl Worker {
+    fn run(self, queue: mpsc::Receiver<Work>) {
+        let mut capturer: Option<ScreenCapturer> = None;
+        let mut calls: HashMap<String, CallLog> = HashMap::new();
+        for work in queue {
+            match work {
+                Work::Picture => {
+                    if let Some(jpeg) = self.capture(&mut capturer) {
+                        self.shared.send(EngineInput::Picture(jpeg));
+                    }
+                }
+                Work::Say(text) => self.shared.send(EngineInput::Text(text)),
+                Work::Line { call_id, line, turn } => {
+                    let log = calls.entry(call_id).or_default();
+                    if self.is_stale(turn) {
+                        log.fail(batch::INTERRUPTED);
+                    } else {
+                        self.run_line(&line, turn, log);
+                    }
+                }
+                Work::Abort { call_id } => {
+                    calls.remove(&call_id);
+                    release(&self.executor);
+                }
+                Work::Finish { call_id, turn, is_complete } => {
+                    let mut log = calls.remove(&call_id).unwrap_or_default();
+                    if !is_complete {
+                        log.fail(batch::CUT_OFF);
+                    }
+                    self.finish(call_id, turn, log, &mut capturer);
+                }
+            }
+        }
+    }
+
+    /// Reports a finished batch to the model, with a picture taken after the screen settles.
+    fn finish(&self, call_id: String, turn: u64, mut log: CallLog, capturer: &mut Option<ScreenCapturer>) {
+        release(&self.executor);
+        if !self.is_stale(turn) {
+            std::thread::sleep(SETTLE);
+        }
+        let mut picture = if self.is_stale(turn) { None } else { self.capture(capturer) };
+        // The person may have started speaking during the settle or the capture. Their words
+        // decide what happens next, so the model must not start replying over them.
+        let is_stale = self.is_stale(turn);
+        if is_stale {
+            log.fail(batch::INTERRUPTED);
+            picture = None;
+        }
+        let pointer = lock(&self.executor).pointer_in_picture().ok();
+        self.shared.send(EngineInput::CallResult {
+            call_id,
+            report: log.report(pointer, picture.is_some()),
+            picture,
+            should_reply: !is_stale,
+        });
+    }
+
+    fn is_stale(&self, turn: u64) -> bool {
+        turn != self.shared.turn()
+    }
+
+    /// Takes a picture, unless an app that holds secrets is frontmost: its window must never
+    /// be sent to the model. The capturer is created on first use and again after a failure.
+    fn capture(&self, capturer: &mut Option<ScreenCapturer>) -> Option<Vec<u8>> {
+        if let Some(app) = protected_frontmost_app() {
+            tracing::info!(app, "no picture taken while a protected app is frontmost");
+            return None;
+        }
+        self.exit_if_display_changed();
+        if capturer.is_none() {
+            match ScreenCapturer::new(self.picture_width, batch::is_protected_bundle) {
+                Ok(created) => *capturer = Some(created),
+                Err(error) => tracing::error!(%error, "screen capture is unavailable"),
+            }
+        }
+        match capturer.as_ref()?.capture() {
+            Ok(frame) => Some(frame.jpeg),
+            Err(error) => {
+                tracing::error!(%error, "could not take a picture");
+                // Start afresh next time, in case the capturer itself went bad.
+                *capturer = None;
+                None
+            }
+        }
+    }
+
+    /// Ends the session if the main display is no longer the one the session was set up for.
+    /// Coordinates, the model's instructions and the picture size all depend on it, and
+    /// carrying on would put clicks in the wrong place.
+    fn exit_if_display_changed(&self) {
+        let bounds = CGDisplay::main().bounds();
+        let expected = self.geometry;
+        let is_same = (bounds.origin.x - expected.display_origin.x).abs() < 0.5
+            && (bounds.origin.y - expected.display_origin.y).abs() < 0.5
+            && (bounds.size.width - expected.width * expected.points_per_pixel).abs() < 1.0
+            && (bounds.size.height - expected.height * expected.points_per_pixel).abs() < 2.0;
+        if !is_same {
+            release(&self.executor);
+            tracing::error!("the main display changed; start a new session");
+            std::process::exit(1);
+        }
+    }
+
+    fn run_line(&self, line: &str, turn: u64, log: &mut CallLog) {
+        if log.has_failed() {
+            return;
+        }
+        tracing::info!(command = %batch::loggable(line), "command");
+        let command = match parse_line(line) {
+            Ok(command) => command,
+            Err(error) => {
+                release(&self.executor);
+                return log.fail(&format!("`{line}`: {error}"));
+            }
+        };
+        if let Err(reason) = self.execute(&command, turn, log) {
+            release(&self.executor);
+            log.fail(&format!("`{line}`: {reason}"));
+        } else {
+            log.record_success();
+        }
+    }
+
+    fn execute(&self, command: &Command, turn: u64, log: &mut CallLog) -> Result<(), String> {
+        if command.is_annotation() {
+            self.overlay.apply(command.clone());
+            return Ok(());
+        }
+        if matches!(command, Command::Stop) {
+            return Err("stopped as requested".to_owned());
+        }
+        if let Some(app) = protected_frontmost_app() {
+            return Err(format!("{app} is protected; OpenSkyDrive does not control or read it"));
+        }
+        if matches!(command, Command::Inspect) {
+            let text = runner::inspect_text(self.geometry).map_err(|error| error.to_string())?;
+            log.add_note(&text);
+            return Ok(());
+        }
+
+        let mut executor = lock(&self.executor);
+        // An interruption from an earlier turn is over once work from the current turn starts.
+        // Checking again after clearing closes the gap in which a new interruption, or the
+        // process shutting down, could set the flag just before it is cleared here.
+        self.shared.cancel.store(false, Ordering::SeqCst);
+        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            self.shared.cancel.store(true, Ordering::SeqCst);
+            return Err(batch::INTERRUPTED.to_owned());
+        }
+        let before = executor.pointer_in_picture().map_err(|error| error.to_string())?;
+        if batch::has_pointer_drifted(log.expected_pointer(), before) {
+            return Err("the user moved the mouse, so the remaining commands were not run".to_owned());
+        }
+        if let Some(target) = cursor_target(command) {
+            self.overlay.set_cursor(target);
+        }
+        executor.execute(command).map_err(|error| error.to_string())?;
+        let after = executor.pointer_in_picture().map_err(|error| error.to_string())?;
+        self.overlay.set_cursor(after);
+        log.set_expected_pointer(after);
+        Ok(())
+    }
+}
+
+/// Where a command will leave the pointer, when that is known in advance.
+fn cursor_target(command: &Command) -> Option<Point> {
+    match command {
+        Command::Move { target: MoveTarget::Absolute(point), .. } => Some(*point),
+        Command::Click { at: Some(point), .. } => Some(*point),
+        Command::Drag { path, .. } => path.last().copied(),
+        _ => None,
+    }
+}

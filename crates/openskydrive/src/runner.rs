@@ -1,0 +1,249 @@
+//! The `run` subcommand: executes commands read from standard input.
+
+use crate::RunOptions;
+use anyhow::Context;
+use core_graphics::display::CGDisplay;
+use objc2::MainThreadMarker;
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+use osd_command::{Command, MoveTarget, parse_line};
+use osd_input::macos::{CgSink, main_display_geometry};
+use osd_input::{Executor, ExecutorConfig, InputError, PictureGeometry, ScreenPoint};
+use osd_overlay::OverlayHandle;
+use std::io::BufRead;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+/// Exit status used when the run is interrupted by a signal, following shell convention.
+const INTERRUPTED_EXIT_CODE: i32 = 130;
+
+/// Set once the process is exiting on a signal. Nothing may clear the executor's cancel flag
+/// after this.
+pub(crate) static IS_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// The executor is shared with the signal handler so held input can be released on interrupt.
+pub(crate) type SharedExecutor = Arc<Mutex<Executor<CgSink>>>;
+
+/// Runs the overlay on the main thread and executes stdin commands on a worker thread.
+///
+/// # Errors
+/// Returns an error when not on the main thread, when there is no screen, or when input is
+/// requested without Accessibility permission.
+pub fn run(options: RunOptions) -> anyhow::Result<()> {
+    let mtm = MainThreadMarker::new().context("the overlay must be started on the main thread")?;
+    let geometry = picture_geometry(options.picture_width);
+    let executor = if options.no_input {
+        None
+    } else {
+        let sink = CgSink::new().context("cannot post input; run `openskydrive doctor`")?;
+        Some(Arc::new(Mutex::new(Executor::new(sink, geometry, ExecutorConfig::default()))))
+    };
+    release_input_on_interrupt(executor.clone())?;
+
+    let app = NSApplication::sharedApplication(mtm);
+    // An accessory app shows windows but has no Dock icon and never takes focus.
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let overlay = osd_overlay::install(mtm, geometry.points_per_pixel)
+        .context("there is no screen to draw the overlay on")?;
+
+    let linger = Duration::from_secs_f64(options.linger.min(3600.0));
+    let snapshot = options.snapshot;
+    std::thread::spawn(move || {
+        let worker = Worker { geometry, executor, overlay };
+        let succeeded = worker.run_stdin();
+        write_snapshot(&overlay, snapshot);
+        std::thread::sleep(linger);
+        std::process::exit(if succeeded { 0 } else { 1 });
+    });
+    app.run();
+    Ok(())
+}
+
+/// On Ctrl-C or termination, stops execution and lifts every held key and button before exiting.
+pub(crate) fn release_input_on_interrupt(executor: Option<SharedExecutor>) -> anyhow::Result<()> {
+    // The flag is fetched now, while nothing else holds the lock: at interrupt time a running
+    // command may be holding it, and setting the flag is what makes that command let go.
+    let cancel = executor.as_ref().map(|executor| lock(executor).cancel_flag());
+    ctrlc::set_handler(move || {
+        IS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+        if let (Some(executor), Some(cancel)) = (&executor, &cancel) {
+            cancel.store(true, Ordering::Relaxed);
+            if let Err(error) = lock(executor).release_all() {
+                tracing::error!(%error, "could not release held input");
+            }
+        }
+        std::process::exit(INTERRUPTED_EXIT_CODE);
+    })
+    .context("could not install the interrupt handler")
+}
+
+/// Locks the executor, continuing even if another thread panicked while holding the lock:
+/// releasing held input matters more than the poisoned state.
+pub(crate) fn lock(executor: &SharedExecutor) -> MutexGuard<'_, Executor<CgSink>> {
+    executor.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write_snapshot(overlay: &OverlayHandle, path: Option<PathBuf>) {
+    let Some(path) = path else {
+        return;
+    };
+    match overlay.snapshot_png(path.clone()) {
+        Ok(()) => tracing::info!(path = %path.display(), "overlay snapshot written"),
+        Err(error) => tracing::error!(error, "overlay snapshot failed"),
+    }
+}
+
+/// Geometry for a picture that covers the main display at the requested pixel width.
+fn picture_geometry(picture_width: Option<f64>) -> PictureGeometry {
+    let bounds = CGDisplay::main().bounds();
+    let width =
+        picture_width.filter(|width| width.is_finite() && *width >= 64.0).unwrap_or(bounds.size.width);
+    let height = width * bounds.size.height / bounds.size.width;
+    main_display_geometry(width, height)
+}
+
+/// Refuses to go on while an app that holds secrets is frontmost.
+///
+/// # Errors
+/// Returns [`InputError::ProtectedApp`] naming the app.
+pub fn refuse_protected_app() -> Result<(), InputError> {
+    match osd_inspect::macos::frontmost_app() {
+        Some(app) if crate::batch::is_protected_app(app.bundle_id.as_deref()) => {
+            Err(InputError::ProtectedApp(app.name))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The frontmost app's interface as a text outline, with frames in picture pixels.
+///
+/// # Errors
+/// Returns an error when the frontmost app is protected, Accessibility permission is missing,
+/// or no app is frontmost.
+pub fn inspect_text(geometry: PictureGeometry) -> anyhow::Result<String> {
+    refuse_protected_app()?;
+    let snapshot = osd_inspect::macos::snapshot_frontmost()?;
+    // The frontmost app can change between the check above and the read, so what was actually
+    // read is checked too, and thrown away if it came from a protected app.
+    if crate::batch::is_protected_app(snapshot.bundle_id.as_deref()) {
+        return Err(InputError::ProtectedApp(snapshot.app_name).into());
+    }
+    let to_picture = |frame: osd_inspect::Frame| {
+        let top_left = geometry.to_picture(ScreenPoint { x: frame.x, y: frame.y });
+        let bottom_right =
+            geometry.to_picture(ScreenPoint { x: frame.x + frame.width, y: frame.y + frame.height });
+        let is_inside = bottom_right.x > 0.0
+            && bottom_right.y > 0.0
+            && top_left.x < geometry.width
+            && top_left.y < geometry.height;
+        is_inside.then(|| {
+            [top_left.x, top_left.y, bottom_right.x, bottom_right.y].map(|value| value.round() as i64)
+        })
+    };
+    Ok(osd_inspect::render(&snapshot, to_picture, osd_inspect::RenderLimits::default()))
+}
+
+/// Geometry for the `inspect` subcommand and other one-off uses.
+pub fn default_geometry(picture_width: Option<f64>) -> PictureGeometry {
+    picture_geometry(picture_width)
+}
+
+struct Worker {
+    geometry: PictureGeometry,
+    executor: Option<SharedExecutor>,
+    overlay: OverlayHandle,
+}
+
+impl Worker {
+    /// Executes stdin line by line and stops at the first line that fails, so later input can
+    /// never land somewhere the earlier commands did not set up. Returns true if every line ran.
+    fn run_stdin(&self) -> bool {
+        let succeeded = self.run_lines();
+        if let Some(executor) = &self.executor
+            && let Err(error) = lock(executor).release_all()
+        {
+            tracing::error!(%error, "could not release held input");
+        }
+        succeeded
+    }
+
+    fn run_lines(&self) -> bool {
+        for line in std::io::stdin().lock().lines() {
+            let line = match line {
+                Ok(line) => line,
+                Err(error) => {
+                    tracing::error!(%error, "could not read standard input");
+                    return false;
+                }
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let command = match parse_line(&line) {
+                Ok(Command::Stop) => return true,
+                Ok(command) => command,
+                Err(error) => {
+                    tracing::error!(%error, line, "stopped: invalid command");
+                    return false;
+                }
+            };
+            if let Err(error) = self.execute(&command) {
+                tracing::error!(%error, line, "stopped: command failed");
+                return false;
+            }
+        }
+        true
+    }
+
+    fn execute(&self, command: &Command) -> Result<(), InputError> {
+        if command.is_annotation() {
+            self.overlay.apply(command.clone());
+            return Ok(());
+        }
+        if matches!(command, Command::Inspect) {
+            match inspect_text(self.geometry) {
+                Ok(text) => {
+                    use std::io::Write;
+                    // A closed stdout only loses this report; the run itself can continue.
+                    let _ = std::io::stdout().lock().write_all(text.as_bytes());
+                }
+                Err(error) => tracing::error!(%error, "inspect failed"),
+            }
+            return Ok(());
+        }
+        self.show_cursor_target(command);
+        let Some(executor) = &self.executor else {
+            if let Command::Sleep { milliseconds } = command {
+                std::thread::sleep(Duration::from_millis(*milliseconds));
+            }
+            return Ok(());
+        };
+        refuse_protected_app()?;
+        let mut executor = lock(executor);
+        match executor.execute(command) {
+            Ok(()) => {
+                self.overlay.set_cursor(executor.pointer_in_picture()?);
+                Ok(())
+            }
+            Err(InputError::NotInput) => {
+                tracing::info!(?command, "not supported by `run` yet");
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Shows the agent cursor at a command's target before the pointer gets there.
+    fn show_cursor_target(&self, command: &Command) {
+        let target = match command {
+            Command::Move { target: MoveTarget::Absolute(point), .. } => Some(*point),
+            Command::Click { at: Some(point), .. } => Some(*point),
+            Command::Drag { path, .. } => path.last().copied(),
+            _ => None,
+        };
+        if let Some(point) = target {
+            self.overlay.set_cursor(point);
+        }
+    }
+}

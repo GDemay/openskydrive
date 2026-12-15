@@ -1,0 +1,174 @@
+//! Capture of the primary display through ScreenCaptureKit.
+
+use crate::{CaptureError, Frame, picture_size};
+use block2::RcBlock;
+use objc2::AnyThread;
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImageCompressionFactor};
+use objc2_core_graphics::{CGImage, CGMainDisplayID};
+use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber};
+use objc2_screen_capture_kit::{
+    SCContentFilter, SCRunningApplication, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
+};
+use std::sync::mpsc;
+use std::time::Duration;
+
+/// How long to wait for macOS to answer a capture request.
+const TIMEOUT: Duration = Duration::from_secs(5);
+/// JPEG quality, 0 to 1. High enough to keep small interface text legible.
+const JPEG_QUALITY: f64 = 0.7;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+}
+
+/// True when this process may record the screen.
+pub fn has_capture_permission() -> bool {
+    // SAFETY: takes no arguments, has no preconditions and only reads system state.
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+/// Decides, from an app's bundle identifier, whether its windows are left out of pictures.
+pub type HiddenApp = fn(&str) -> bool;
+
+/// Lets a content filter cross to the thread that waits for a completion handler.
+struct Handoff(Retained<SCContentFilter>);
+// SAFETY: the filter is immutable, is created on the system's callback queue and is then owned
+// by exactly one thread; nothing retains a second reference.
+unsafe impl Send for Handoff {}
+
+/// Takes pictures of the primary display. Windows that opt out of screen sharing, such as the
+/// OpenSkyDrive overlay, do not appear in them, and neither do the windows of hidden apps.
+pub struct ScreenCapturer {
+    configuration: Retained<SCStreamConfiguration>,
+    is_hidden: HiddenApp,
+    width: u32,
+    height: u32,
+}
+
+impl ScreenCapturer {
+    /// Prepares capture of the primary display, scaled to at most `max_width` pixels wide.
+    /// Windows of apps for which `is_hidden` returns true are never captured.
+    ///
+    /// # Errors
+    /// Returns an error when permission is missing or macOS reports no display.
+    pub fn new(max_width: u32, is_hidden: HiddenApp) -> Result<Self, CaptureError> {
+        if !has_capture_permission() {
+            return Err(CaptureError::PermissionDenied);
+        }
+        let (_, display_width, display_height) = primary_display_filter(is_hidden)?;
+        let (width, height) = picture_size(display_width, display_height, max_width);
+        // SAFETY: plain property setters on a configuration object this function owns.
+        let configuration = unsafe {
+            let configuration = SCStreamConfiguration::new();
+            configuration.setWidth(width as usize);
+            configuration.setHeight(height as usize);
+            configuration.setShowsCursor(true);
+            configuration
+        };
+        Ok(Self { configuration, is_hidden, width, height })
+    }
+
+    /// Picture size in pixels.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Takes one picture. Blocks until macOS returns it.
+    ///
+    /// The list of running apps is read again for every picture, so an app that should be
+    /// hidden is left out even if it was opened after this capturer was created.
+    ///
+    /// # Errors
+    /// Returns an error when macOS fails, does not answer in time, or encoding fails.
+    pub fn capture(&self) -> Result<Frame, CaptureError> {
+        let (filter, _, _) = primary_display_filter(self.is_hidden)?;
+        let (sender, receiver) = mpsc::channel();
+        let handler = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
+            // SAFETY: ScreenCaptureKit passes either a valid image or null, and either a valid
+            // error or null, both alive for the duration of this call.
+            let result = match unsafe { (image.as_ref(), error.as_ref()) } {
+                (Some(image), _) => encode_jpeg(image),
+                (None, Some(error)) => Err(CaptureError::System(error.localizedDescription().to_string())),
+                (None, None) => Err(CaptureError::System("no picture was returned".to_owned())),
+            };
+            // The receiver is gone only if the caller already timed out.
+            let _ = sender.send(result);
+        });
+        // SAFETY: the filter and configuration are valid objects owned here; the handler is a
+        // heap block that ScreenCaptureKit copies and calls once.
+        unsafe {
+            SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
+                &filter,
+                &self.configuration,
+                Some(&handler),
+            );
+        }
+        let jpeg = receiver.recv_timeout(TIMEOUT).map_err(|_| CaptureError::TimedOut)??;
+        Ok(Frame { jpeg, width: self.width, height: self.height })
+    }
+}
+
+/// Finds the primary display and returns a filter for it, without the hidden apps, together
+/// with the display's size in points.
+fn primary_display_filter(
+    is_hidden: HiddenApp,
+) -> Result<(Retained<SCContentFilter>, f64, f64), CaptureError> {
+    let (sender, receiver) = mpsc::channel();
+    let handler = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
+        // SAFETY: as in `capture`: valid or null, alive for this call.
+        let result = match unsafe { (content.as_ref(), error.as_ref()) } {
+            (Some(content), _) => filter_for_primary(content, is_hidden),
+            (None, Some(error)) => Err(CaptureError::System(error.localizedDescription().to_string())),
+            (None, None) => Err(CaptureError::NoDisplay),
+        };
+        let _ = sender.send(result.map(|(filter, width, height)| (Handoff(filter), width, height)));
+    });
+    // SAFETY: the handler is a heap block that ScreenCaptureKit copies and calls once.
+    unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&handler) };
+    let (filter, width, height) = receiver.recv_timeout(TIMEOUT).map_err(|_| CaptureError::TimedOut)??;
+    Ok((filter.0, width, height))
+}
+
+fn filter_for_primary(
+    content: &SCShareableContent,
+    is_hidden: HiddenApp,
+) -> Result<(Retained<SCContentFilter>, f64, f64), CaptureError> {
+    let primary_id = CGMainDisplayID();
+    // SAFETY: property reads and an initialiser on valid ScreenCaptureKit objects.
+    unsafe {
+        let displays = content.displays();
+        let display = displays
+            .iter()
+            .find(|display| display.displayID() == primary_id)
+            .or_else(|| displays.firstObject())
+            .ok_or(CaptureError::NoDisplay)?;
+        let hidden: Vec<Retained<SCRunningApplication>> = content
+            .applications()
+            .iter()
+            .filter(|application| is_hidden(&application.bundleIdentifier().to_string()))
+            .collect();
+        let filter = SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+            SCContentFilter::alloc(),
+            &display,
+            &NSArray::from_retained_slice(&hidden),
+            &NSArray::new(),
+        );
+        Ok((filter, display.width() as f64, display.height() as f64))
+    }
+}
+
+fn encode_jpeg(image: &CGImage) -> Result<Vec<u8>, CaptureError> {
+    let bitmap = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), image);
+    // SAFETY: the key is a valid AppKit constant and the value is the NSNumber it expects.
+    let data = unsafe {
+        let properties = NSDictionary::from_slices(
+            &[NSImageCompressionFactor],
+            &[AsRef::<AnyObject>::as_ref(&*NSNumber::new_f64(JPEG_QUALITY))],
+        );
+        bitmap.representationUsingType_properties(NSBitmapImageFileType::JPEG, &properties)
+    };
+    data.map(|data| data.to_vec()).ok_or(CaptureError::Encoding)
+}

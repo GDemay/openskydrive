@@ -1,0 +1,91 @@
+//! The `doctor` subcommand: reports permission status.
+
+use osd_input::macos::{can_post_events, is_accessibility_trusted, request_input_permission};
+use std::io::Write;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
+}
+
+// Linked so the `AVCaptureDevice` class exists at run time.
+#[link(name = "AVFoundation", kind = "framework")]
+unsafe extern "C" {}
+
+/// Whether this app may use the microphone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicrophoneAccess {
+    /// macOS has not asked yet; it will on first use.
+    NotAsked,
+    /// The person or a policy refused.
+    Denied,
+    /// Allowed.
+    Granted,
+}
+
+/// Reads the Microphone permission without triggering a prompt.
+pub fn microphone_access() -> MicrophoneAccess {
+    let audio = objc2_foundation::ns_string!("soun");
+    // SAFETY: a class method taking the audio media type constant and returning the
+    // AVAuthorizationStatus integer; it only reads system state.
+    let status: isize =
+        unsafe { objc2::msg_send![objc2::class!(AVCaptureDevice), authorizationStatusForMediaType: audio] };
+    match status {
+        0 => MicrophoneAccess::NotAsked,
+        3 => MicrophoneAccess::Granted,
+        _ => MicrophoneAccess::Denied,
+    }
+}
+
+/// Prints which permissions are granted. With `should_request`, first asks macOS to show its
+/// prompts for the missing ones, which also adds this app to the lists in System Settings.
+///
+/// # Errors
+/// Returns an error if standard output cannot be written.
+pub fn report(should_request: bool) -> anyhow::Result<()> {
+    if should_request {
+        request_missing();
+    }
+    // SAFETY: takes no arguments, has no preconditions and only reads system state.
+    let can_capture = unsafe { CGPreflightScreenCaptureAccess() };
+    let checks = [
+        ("Accessibility (read and control other apps)", is_accessibility_trusted(), "Accessibility"),
+        ("Posting mouse and keyboard events", can_post_events(), "Accessibility"),
+        ("Screen recording (seeing the screen)", can_capture, "Screen & System Audio Recording"),
+    ];
+    let mut out = std::io::stdout().lock();
+    for (label, is_granted, pane) in checks {
+        writeln!(out, "{label}: {}", if is_granted { "granted" } else { "missing" })?;
+        if !is_granted {
+            writeln!(out, "  Turn on OpenSkyDrive in System Settings > Privacy & Security > {pane}.")?;
+        }
+    }
+    let microphone = match microphone_access() {
+        MicrophoneAccess::Granted => "granted",
+        MicrophoneAccess::NotAsked => "not asked yet; macOS will ask when a voice session first starts",
+        MicrophoneAccess::Denied => {
+            "denied\n  Turn on OpenSkyDrive in System Settings > Privacy & Security > Microphone."
+        }
+    };
+    writeln!(out, "Microphone (hearing you): {microphone}")?;
+    if checks.iter().any(|(_, is_granted, _)| !is_granted) {
+        writeln!(
+            out,
+            "Permissions belong to the app that launched this command; quit and reopen it after changing them."
+        )?;
+    }
+    Ok(())
+}
+
+fn request_missing() {
+    if !can_post_events() {
+        request_input_permission();
+    }
+    // SAFETY: both take no arguments and have no preconditions; the second may show a dialog.
+    unsafe {
+        if !CGPreflightScreenCaptureAccess() {
+            CGRequestScreenCaptureAccess();
+        }
+    }
+}

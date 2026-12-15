@@ -1,0 +1,192 @@
+//! Bookkeeping for one batch of commands from the model, and the checks that stop a batch.
+
+use osd_command::Point;
+
+/// The failure recorded when the person starts speaking while commands are running.
+pub const INTERRUPTED: &str = "the user started speaking, so the remaining commands were not run";
+
+/// The failure recorded when a batch's text arrived cut off or malformed.
+pub const CUT_OFF: &str =
+    "the commands text was cut off or contained an invalid escape, so the lines after this point were lost";
+
+/// A command line as it may appear in logs: typed text is replaced by its length, because
+/// it can be something private the person dictated.
+pub fn loggable(line: &str) -> String {
+    let trimmed = line.trim_start();
+    match trimmed.split_once(char::is_whitespace) {
+        Some((verb, rest)) if verb.eq_ignore_ascii_case("text") => {
+            format!("text <{} characters>", rest.chars().count())
+        }
+        _ => trimmed.to_owned(),
+    }
+}
+
+/// How far, in picture pixels, the pointer may be from where the last command left it before
+/// the person is assumed to have taken the mouse.
+const DRIFT_TOLERANCE: f64 = 24.0;
+/// Most characters of `inspect` output returned to the model for one batch.
+const MAX_NOTES: usize = 20_000;
+
+/// Bundle-identifier prefixes of apps that hold secrets. Commands are refused while one of
+/// them is frontmost, so the model can never type into or read from a password store.
+const PROTECTED_APPS: &[&str] = &[
+    "com.apple.keychainaccess",
+    "com.apple.Passwords",
+    "com.apple.SecurityAgent",
+    "com.1password.",
+    "com.agilebits.onepassword",
+    "com.bitwarden.",
+    "com.dashlane.",
+    "com.lastpass.",
+    "com.nordsec.nordpass",
+    "me.proton.pass",
+    "org.keepassxc.",
+];
+
+/// True when the frontmost app must not be controlled.
+pub fn is_protected_app(bundle_id: Option<&str>) -> bool {
+    bundle_id.is_some_and(|id| PROTECTED_APPS.iter().any(|prefix| id.starts_with(prefix)))
+}
+
+/// The same check for an app known only by its bundle identifier.
+pub fn is_protected_bundle(bundle_id: &str) -> bool {
+    is_protected_app(Some(bundle_id))
+}
+
+/// True when the pointer is no longer where the previous command left it.
+pub fn has_pointer_drifted(expected: Option<Point>, actual: Point) -> bool {
+    expected.is_some_and(|expected| (expected.x - actual.x).hypot(expected.y - actual.y) > DRIFT_TOLERANCE)
+}
+
+/// What happened while running one batch.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct CallLog {
+    succeeded: usize,
+    failure: Option<String>,
+    notes: String,
+    expected_pointer: Option<Point>,
+}
+
+impl CallLog {
+    /// True once a command has failed; later commands in the batch are skipped.
+    pub fn has_failed(&self) -> bool {
+        self.failure.is_some()
+    }
+
+    /// Records the first failure. Later failures are ignored.
+    pub fn fail(&mut self, reason: &str) {
+        if self.failure.is_none() {
+            self.failure = Some(reason.to_owned());
+        }
+    }
+
+    /// Counts one command that ran.
+    pub fn record_success(&mut self) {
+        self.succeeded += 1;
+    }
+
+    /// Adds output for the model, such as an `inspect` result.
+    pub fn add_note(&mut self, note: &str) {
+        let room = MAX_NOTES.saturating_sub(self.notes.chars().count());
+        self.notes.extend(note.chars().take(room));
+    }
+
+    /// Where the last command left the pointer.
+    pub fn expected_pointer(&self) -> Option<Point> {
+        self.expected_pointer
+    }
+
+    /// Remembers where a command left the pointer.
+    pub fn set_expected_pointer(&mut self, point: Point) {
+        self.expected_pointer = Some(point);
+    }
+
+    /// The report sent back to the model.
+    pub fn report(&self, pointer: Option<Point>, has_picture: bool) -> String {
+        let mut report = match &self.failure {
+            None => format!("All {} commands ran.", self.succeeded),
+            Some(reason) => format!(
+                "{} commands ran, then this failed: {reason}. The rest were skipped and all held keys and buttons were released.",
+                self.succeeded
+            ),
+        };
+        if let Some(pointer) = pointer {
+            report.push_str(&format!(" Pointer at {:.0},{:.0}.", pointer.x, pointer.y));
+        }
+        report.push_str(if has_picture {
+            " A new picture follows; check it before continuing."
+        } else {
+            " No new picture is available, so earlier pictures may be out of date; do not act on their coordinates."
+        });
+        if !self.notes.is_empty() {
+            report.push_str("\n\n");
+            report.push_str(&self.notes);
+        }
+        report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_text_is_not_logged() {
+        assert_eq!(loggable("text 4111 1111"), "text <9 characters>");
+        assert_eq!(loggable("  TEXT hi"), "text <2 characters>");
+        assert_eq!(loggable("click 1,2"), "click 1,2");
+        assert_eq!(loggable("textual"), "textual");
+    }
+
+    #[test]
+    fn password_stores_are_protected() {
+        assert!(is_protected_bundle("com.bitwarden.desktop"));
+        assert!(is_protected_app(Some("com.1password.1password")));
+        assert!(is_protected_app(Some("com.apple.Passwords")));
+        assert!(!is_protected_app(Some("com.apple.TextEdit")));
+        assert!(!is_protected_app(None));
+    }
+
+    #[test]
+    fn drift_needs_a_previous_position_and_a_real_move() {
+        let at = Point::new(100.0, 100.0);
+        assert!(!has_pointer_drifted(None, at));
+        assert!(!has_pointer_drifted(Some(at), Point::new(110.0, 110.0)));
+        assert!(has_pointer_drifted(Some(at), Point::new(100.0, 130.0)));
+    }
+
+    #[test]
+    fn report_for_a_clean_batch() {
+        let mut log = CallLog::default();
+        log.record_success();
+        log.record_success();
+        assert_eq!(
+            log.report(Some(Point::new(10.4, 20.6)), true),
+            "All 2 commands ran. Pointer at 10,21. A new picture follows; check it before continuing."
+        );
+    }
+
+    #[test]
+    fn report_keeps_the_first_failure_and_the_notes() {
+        let mut log = CallLog::default();
+        log.record_success();
+        log.fail("`click 9999,1`: outside the picture");
+        log.fail("second");
+        log.add_note("Frontmost app: Notes\n");
+        let report = log.report(None, false);
+        assert!(log.has_failed());
+        assert!(report.starts_with("1 commands ran, then this failed: `click 9999,1`: outside the picture."));
+        assert!(!report.contains("second"));
+        assert!(report.ends_with("\n\nFrontmost app: Notes\n"));
+        assert!(report.contains("No new picture is available"));
+        assert!(!report.contains("A new picture follows"));
+    }
+
+    #[test]
+    fn notes_are_capped() {
+        let mut log = CallLog::default();
+        log.add_note(&"x".repeat(MAX_NOTES + 50));
+        log.add_note("more");
+        assert_eq!(log.notes.chars().count(), MAX_NOTES);
+    }
+}

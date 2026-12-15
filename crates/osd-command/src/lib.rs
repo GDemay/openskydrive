@@ -1,0 +1,143 @@
+//! The OpenSkyDrive command language.
+//!
+//! The engine controls the Mac by emitting plain text, one command per line.
+//! This crate turns those lines into typed [`Command`] values. It is pure and
+//! platform independent, so it can be tested anywhere.
+//!
+//! Coordinates are pixels in the picture the model was last shown, with the
+//! origin at the top-left corner.
+//!
+//! ```
+//! use osd_command::{parse_line, Command, MouseButton};
+//!
+//! let command = parse_line("click right 640,360").unwrap();
+//! assert!(matches!(command, Command::Click { button: MouseButton::Right, .. }));
+//! ```
+
+mod color;
+mod draw;
+mod key;
+mod parse;
+
+pub use color::Color;
+pub use draw::{Shape, ShapeKind, Style};
+pub use key::{Key, KeyChord, Modifiers, NamedKey};
+pub use parse::{ParseError, parse_batch, parse_line};
+
+/// A point in picture pixels, origin top-left.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Point {
+    /// Horizontal position in picture pixels.
+    pub x: f64,
+    /// Vertical position in picture pixels.
+    pub y: f64,
+}
+
+impl Point {
+    /// Creates a point from its two coordinates.
+    pub const fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+}
+
+/// Where a pointer move ends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MoveTarget {
+    /// An absolute position in the picture.
+    Absolute(Point),
+    /// An offset from the current pointer position, in picture pixels.
+    Relative {
+        /// Horizontal offset.
+        dx: f64,
+        /// Vertical offset.
+        dy: f64,
+    },
+}
+
+/// A mouse button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MouseButton {
+    /// The primary button.
+    Left,
+    /// The secondary button.
+    Right,
+    /// The middle button.
+    Middle,
+}
+
+/// Something that can be held down until `release`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HoldTarget {
+    /// A mouse button.
+    Button(MouseButton),
+    /// A key or a modifier chord.
+    Key(KeyChord),
+}
+
+/// One parsed command.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    /// Move the pointer. `speed` is screen points per second; `None` uses the session preset.
+    Move {
+        /// Where the move ends.
+        target: MoveTarget,
+        /// Optional speed override in screen points per second.
+        speed: Option<f64>,
+    },
+    /// Click a mouse button, optionally moving to `at` first.
+    Click {
+        /// Which button to click.
+        button: MouseButton,
+        /// Number of clicks: 1 single, 2 double, 3 triple.
+        count: u8,
+        /// Optional position to click at; `None` clicks where the pointer is.
+        at: Option<Point>,
+    },
+    /// Press at the first point, move through the rest, release at the last.
+    Drag {
+        /// Which button is held during the drag.
+        button: MouseButton,
+        /// At least two points.
+        path: Vec<Point>,
+    },
+    /// Scroll by whole pixels. Positive `dy` scrolls the content down.
+    Scroll {
+        /// Vertical amount in pixels.
+        dy: i32,
+        /// Horizontal amount in pixels.
+        dx: i32,
+    },
+    /// Press and release a key chord.
+    Press(KeyChord),
+    /// Hold a key, modifier chord or mouse button until `release`.
+    Hold(HoldTarget),
+    /// Release everything currently held.
+    Release,
+    /// Type literal text.
+    Text(String),
+    /// Trigger a named system shortcut, for example `spotlight`.
+    Hotkey(String),
+    /// Pause for the given number of milliseconds.
+    Sleep {
+        /// Pause length in milliseconds.
+        milliseconds: u64,
+    },
+    /// Ask for a text snapshot of the accessibility tree.
+    Inspect,
+    /// End the current turn.
+    Stop,
+    /// Draw or replace an annotation on the overlay.
+    Draw(Shape),
+    /// Remove annotations: one by id, or all when `id` is `None`.
+    Clear {
+        /// The annotation to remove; `None` removes all of them.
+        id: Option<String>,
+    },
+}
+
+impl Command {
+    /// True for commands that only change the overlay and never touch input.
+    pub fn is_annotation(&self) -> bool {
+        matches!(self, Command::Draw(_) | Command::Clear { .. })
+    }
+}

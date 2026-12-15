@@ -1,0 +1,17 @@
+[package]
+name = "osd-input"
+description = "Turns OpenSkyDrive commands into macOS mouse and keyboard input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+osd-command = { path = "../osd-command" }
+thiserror = "2.0.21"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = { version = "0.25.0", features = ["highsierra"] }

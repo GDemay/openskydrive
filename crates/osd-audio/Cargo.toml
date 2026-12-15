@@ -1,0 +1,15 @@
+[package]
+name = "osd-audio"
+description = "Microphone capture and speaker playback for OpenSkyDrive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cpal = "0.18.2"
+thiserror = "2.0.21"
+tracing = "0.1.45"

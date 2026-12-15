@@ -1,0 +1,365 @@
+//! The transparent, click-through window that annotations and the agent cursor are drawn in.
+//!
+//! Each annotation is one Core Animation layer, so drawing is composited by the system and
+//! strokes can animate on without any per-frame work here.
+
+use crate::scene::{Scene, SceneChange, ShapeKey};
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSBackingStoreType, NSBitmapImageFileType, NSBitmapImageRep, NSColor, NSScreen, NSScreenSaverWindowLevel,
+    NSWindow, NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
+};
+use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColor, CGColorSpace, CGContext, CGImageAlphaInfo,
+    CGMutablePath,
+};
+use objc2_foundation::{NSDictionary, NSNumber, NSString, ns_string};
+use objc2_quartz_core::{
+    CABasicAnimation, CALayer, CAMediaTiming, CAShapeLayer, CATextLayer, CATransaction, kCALineCapRound,
+    kCALineJoinRound,
+};
+use osd_command::{Color, Command, Point, Shape, ShapeKind};
+use std::collections::HashMap;
+use std::path::Path;
+
+/// How long a stroke takes to draw itself on.
+const STROKE_ANIMATION_SECONDS: f64 = 0.22;
+/// How long the agent cursor takes to glide to a new position.
+const CURSOR_ANIMATION_SECONDS: f64 = 0.06;
+/// Radius of the agent cursor dot, in points.
+const CURSOR_RADIUS: CGFloat = 9.0;
+/// Padding around label text, in points.
+const LABEL_PADDING: CGFloat = 5.0;
+
+/// The overlay window and everything drawn in it. Lives on the main thread.
+pub struct OverlayWindow {
+    window: Retained<NSWindow>,
+    root: Retained<CALayer>,
+    cursor: Retained<CAShapeLayer>,
+    layers: HashMap<ShapeKey, Retained<CALayer>>,
+    scene: Scene,
+    /// Screen points covered by one picture pixel.
+    points_per_pixel: f64,
+    /// Height of the overlay in points, used to flip the y axis.
+    height: f64,
+    backing_scale: CGFloat,
+}
+
+impl OverlayWindow {
+    /// Creates the overlay over the primary display and shows it.
+    ///
+    /// Returns `None` when there is no screen to draw on.
+    pub fn new(mtm: MainThreadMarker, points_per_pixel: f64) -> Option<Self> {
+        // The first screen is the primary display, the same one input coordinates are mapped
+        // to. `mainScreen` would follow keyboard focus to another display.
+        let screen = NSScreen::screens(mtm).firstObject()?;
+        let frame = screen.frame();
+        // SAFETY: called on the main thread with a valid frame; these are the designated
+        // initializer's ordinary arguments.
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                frame,
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        // SAFETY: the window is owned by `Retained`, so AppKit must not also release it on close.
+        unsafe { window.setReleasedWhenClosed(false) };
+        window.setOpaque(false);
+        window.setBackgroundColor(Some(&NSColor::clearColor()));
+        window.setHasShadow(false);
+        // Clicks must pass straight through to whatever is underneath.
+        window.setIgnoresMouseEvents(true);
+        // Keep the overlay out of screen captures: the model should see the real screen, not
+        // its own drawings on top of it.
+        window.setSharingType(NSWindowSharingType::None);
+        window.setLevel(NSScreenSaverWindowLevel);
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
+
+        let view = window.contentView()?;
+        view.setWantsLayer(true);
+        let root = CALayer::new();
+        let bounds = CGRect::new(CGPoint::new(0.0, 0.0), frame.size);
+        root.setFrame(bounds);
+        view.layer()?.addSublayer(&root);
+
+        let cursor = make_cursor_layer();
+        cursor.setHidden(true);
+        root.addSublayer(&cursor);
+
+        window.orderFrontRegardless();
+        Some(Self {
+            backing_scale: window.backingScaleFactor(),
+            window,
+            root,
+            cursor,
+            layers: HashMap::new(),
+            scene: Scene::default(),
+            points_per_pixel,
+            height: frame.size.height,
+        })
+    }
+
+    /// Updates the picture scale, for example after the capture size changes.
+    pub fn set_points_per_pixel(&mut self, points_per_pixel: f64) {
+        self.points_per_pixel = points_per_pixel;
+    }
+
+    /// The window number, used to keep the overlay out of screen captures.
+    pub fn window_number(&self) -> isize {
+        self.window.windowNumber()
+    }
+
+    /// Applies a drawing command. Commands that are not annotations are ignored.
+    pub fn apply(&mut self, command: &Command) {
+        for change in self.scene.apply(command) {
+            match change {
+                SceneChange::Upsert { key, shape } => {
+                    let layer = self.layer_for(&shape);
+                    if let Some(previous) = self.layers.insert(key, layer.clone()) {
+                        previous.removeFromSuperlayer();
+                    }
+                    self.root.addSublayer(&layer);
+                    // Keep the cursor above every annotation.
+                    self.cursor.removeFromSuperlayer();
+                    self.root.addSublayer(&self.cursor);
+                }
+                SceneChange::Remove(key) => {
+                    if let Some(layer) = self.layers.remove(&key) {
+                        layer.removeFromSuperlayer();
+                    }
+                }
+                SceneChange::RemoveAll => {
+                    for (_, layer) in self.layers.drain() {
+                        layer.removeFromSuperlayer();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Moves the agent cursor to a picture position and makes it visible.
+    pub fn set_cursor(&mut self, point: Point) {
+        let position = self.to_overlay(point);
+        CATransaction::begin();
+        CATransaction::setAnimationDuration(CURSOR_ANIMATION_SECONDS);
+        self.cursor.setHidden(false);
+        self.cursor.setPosition(position);
+        CATransaction::commit();
+    }
+
+    /// Hides the agent cursor.
+    pub fn hide_cursor(&mut self) {
+        self.cursor.setHidden(true);
+    }
+
+    /// Renders the overlay's current contents to a PNG file, on a dark background.
+    ///
+    /// This draws the layers directly, so it works without Screen Recording permission. It is
+    /// meant for checking what the overlay shows.
+    ///
+    /// # Errors
+    /// Returns a description of the step that failed.
+    pub fn snapshot_png(&self, path: &Path) -> Result<(), String> {
+        let bounds = self.root.bounds();
+        let scale = self.backing_scale;
+        let width = (bounds.size.width * scale).round() as usize;
+        let height = (bounds.size.height * scale).round() as usize;
+        let color_space = CGColorSpace::new_device_rgb().ok_or("could not create a colour space")?;
+        // SAFETY: a null data pointer asks CoreGraphics to allocate the buffer itself; the sizes
+        // and pixel format describe an ordinary 8-bit RGBA bitmap.
+        let context = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                width,
+                height,
+                8,
+                0,
+                Some(&color_space),
+                CGImageAlphaInfo::PremultipliedLast.0,
+            )
+        }
+        .ok_or("could not create a bitmap")?;
+        CGContext::scale_ctm(Some(&context), scale, scale);
+        CGContext::set_rgb_fill_color(Some(&context), 0.16, 0.17, 0.2, 1.0);
+        CGContext::fill_rect(Some(&context), bounds);
+        self.root.renderInContext(&context);
+        let image = CGBitmapContextCreateImage(Some(&context)).ok_or("could not read the bitmap")?;
+        let bitmap = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &image);
+        // SAFETY: PNG takes no properties, so an empty dictionary is valid.
+        let data = unsafe {
+            bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+        }
+        .ok_or("could not encode the PNG")?;
+        std::fs::write(path, data.to_vec())
+            .map_err(|error| format!("could not write {}: {error}", path.display()))
+    }
+
+    /// Converts picture pixels (origin top-left) to overlay points (origin bottom-left).
+    fn to_overlay(&self, point: Point) -> CGPoint {
+        CGPoint::new(point.x * self.points_per_pixel, self.height - point.y * self.points_per_pixel)
+    }
+
+    fn layer_for(&self, shape: &Shape) -> Retained<CALayer> {
+        match &shape.kind {
+            ShapeKind::Label { origin, text, size } => self.label_layer(*origin, text, *size, shape),
+            kind => self.shape_layer(kind, shape),
+        }
+    }
+
+    fn shape_layer(&self, kind: &ShapeKind, shape: &Shape) -> Retained<CALayer> {
+        let path = CGMutablePath::new();
+        self.add_to_path(&path, kind);
+        let layer = CAShapeLayer::new();
+        layer.setFrame(self.root.bounds());
+        layer.setPath(Some(&path));
+        layer.setFillColor(shape.style.fill.map(cg_color).as_deref());
+        layer.setStrokeColor(shape.style.stroke.map(cg_color).as_deref());
+        layer.setLineWidth((shape.style.width * self.points_per_pixel).max(1.0));
+        // SAFETY: both are constant strings exported by QuartzCore.
+        unsafe {
+            layer.setLineCap(kCALineCapRound);
+            layer.setLineJoin(kCALineJoinRound);
+        }
+        if shape.style.stroke.is_some() {
+            animate_stroke(&layer);
+        }
+        Retained::into_super(layer)
+    }
+
+    fn add_to_path(&self, path: &CGMutablePath, kind: &ShapeKind) {
+        let scale = self.points_per_pixel;
+        let transform = std::ptr::null();
+        // SAFETY: `path` is a valid mutable path, the transform pointer is allowed to be null,
+        // and every number passed is finite because the parser rejects non-finite input.
+        unsafe {
+            match kind {
+                ShapeKind::Rect { top_left, bottom_right } => {
+                    let corner = self.to_overlay(Point::new(top_left.x, bottom_right.y));
+                    let size = CGSize::new(
+                        (bottom_right.x - top_left.x) * scale,
+                        (bottom_right.y - top_left.y) * scale,
+                    );
+                    CGMutablePath::add_rect(Some(path), transform, CGRect::new(corner, size));
+                }
+                ShapeKind::Circle { center, radius } => {
+                    let center = self.to_overlay(*center);
+                    let radius = radius * scale;
+                    let rect = CGRect::new(
+                        CGPoint::new(center.x - radius, center.y - radius),
+                        CGSize::new(radius * 2.0, radius * 2.0),
+                    );
+                    CGMutablePath::add_ellipse_in_rect(Some(path), transform, rect);
+                }
+                ShapeKind::Line { from, to } => self.add_polyline(path, &[*from, *to]),
+                ShapeKind::Polyline { points } => self.add_polyline(path, points),
+                ShapeKind::Arc { center, radius, start_degrees, end_degrees } => {
+                    let center = self.to_overlay(*center);
+                    // Picture angles grow clockwise on screen; with the y axis pointing up that
+                    // is a negative angle drawn clockwise.
+                    CGMutablePath::add_arc(
+                        Some(path),
+                        transform,
+                        center.x,
+                        center.y,
+                        radius * scale,
+                        -start_degrees.to_radians(),
+                        -end_degrees.to_radians(),
+                        true,
+                    );
+                }
+                ShapeKind::Label { .. } => {}
+            }
+        }
+    }
+
+    fn add_polyline(&self, path: &CGMutablePath, points: &[Point]) {
+        let transform = std::ptr::null();
+        for (index, point) in points.iter().enumerate() {
+            let position = self.to_overlay(*point);
+            // SAFETY: `path` is valid, a null transform is allowed, and coordinates are finite.
+            unsafe {
+                if index == 0 {
+                    CGMutablePath::move_to_point(Some(path), transform, position.x, position.y);
+                } else {
+                    CGMutablePath::add_line_to_point(Some(path), transform, position.x, position.y);
+                }
+            }
+        }
+    }
+
+    fn label_layer(&self, origin: Point, text: &str, size: f64, shape: &Shape) -> Retained<CALayer> {
+        let text_layer = CATextLayer::new();
+        let string = NSString::from_str(text);
+        let string_object: &AnyObject = &string;
+        // SAFETY: `setString` accepts an NSString or NSAttributedString; this is an NSString.
+        unsafe { text_layer.setString(Some(string_object)) };
+        text_layer.setFontSize((size * self.points_per_pixel).max(9.0));
+        text_layer.setForegroundColor(Some(&cg_color(shape.style.stroke.unwrap_or(Color::DEFAULT))));
+        // Without this the text is rendered at 1x and looks blurry on Retina displays.
+        text_layer.setContentsScale(self.backing_scale);
+        let text_size = text_layer.preferredFrameSize();
+
+        let container = CALayer::new();
+        let background = shape.style.fill.unwrap_or(Color { r: 0, g: 0, b: 0, a: 150 });
+        container.setBackgroundColor(Some(&cg_color(background)));
+        container.setCornerRadius(LABEL_PADDING);
+        let top_left = self.to_overlay(origin);
+        let container_size =
+            CGSize::new(text_size.width + LABEL_PADDING * 2.0, text_size.height + LABEL_PADDING * 2.0);
+        // The label's origin is its top-left corner; layers are positioned from the bottom-left.
+        container.setFrame(CGRect::new(
+            CGPoint::new(top_left.x, top_left.y - container_size.height),
+            container_size,
+        ));
+        text_layer.setFrame(CGRect::new(CGPoint::new(LABEL_PADDING, LABEL_PADDING), text_size));
+        container.addSublayer(&text_layer);
+        container
+    }
+}
+
+fn cg_color(color: Color) -> CFRetained<CGColor> {
+    let channel = |value: u8| CGFloat::from(value) / 255.0;
+    CGColor::new_srgb(channel(color.r), channel(color.g), channel(color.b), channel(color.a))
+}
+
+fn make_cursor_layer() -> Retained<CAShapeLayer> {
+    let diameter = CURSOR_RADIUS * 2.0;
+    let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(diameter, diameter));
+    let path = CGMutablePath::new();
+    // SAFETY: `path` is valid, a null transform is allowed, and the rectangle is finite.
+    unsafe { CGMutablePath::add_ellipse_in_rect(Some(&path), std::ptr::null(), bounds) };
+    let layer = CAShapeLayer::new();
+    layer.setBounds(bounds);
+    layer.setPath(Some(&path));
+    layer.setFillColor(Some(&cg_color(Color { r: 0, g: 122, b: 255, a: 200 })));
+    layer.setStrokeColor(Some(&cg_color(Color::rgb(255, 255, 255))));
+    layer.setLineWidth(2.0);
+    layer
+}
+
+/// Makes a stroke draw itself from start to end.
+fn animate_stroke(layer: &CAShapeLayer) {
+    let animation = CABasicAnimation::animationWithKeyPath(Some(ns_string!("strokeEnd")));
+    let from = NSNumber::new_f64(0.0);
+    let to = NSNumber::new_f64(1.0);
+    let from_object: &AnyObject = &from;
+    let to_object: &AnyObject = &to;
+    // SAFETY: `strokeEnd` is a numeric property, and both values are NSNumbers.
+    unsafe {
+        animation.setFromValue(Some(from_object));
+        animation.setToValue(Some(to_object));
+    }
+    animation.setDuration(STROKE_ANIMATION_SECONDS);
+    layer.addAnimation_forKey(&animation, Some(ns_string!("draw-on")));
+}

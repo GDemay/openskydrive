@@ -1,0 +1,103 @@
+//! The engine: a realtime voice model that listens, looks at pictures of the screen, speaks,
+//! and issues command-language lines.
+//!
+//! [`session::Session`] holds the protocol logic with no I/O, so it is tested directly.
+//! [`realtime::run`] connects it to the OpenAI Realtime API over a WebSocket.
+
+pub mod instructions;
+pub mod line_stream;
+pub mod protocol;
+pub mod realtime;
+pub mod session;
+
+/// Samples per second of all audio exchanged with the engine: mono, signed 16-bit.
+pub const SAMPLE_RATE: u32 = 24_000;
+
+/// Something the app sends to the engine.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EngineInput {
+    /// Microphone audio at [`SAMPLE_RATE`].
+    Audio(Vec<i16>),
+    /// A fresh picture of the screen, as JPEG bytes.
+    Picture(Vec<u8>),
+    /// The outcome of one batch of commands, with a picture taken afterwards.
+    CallResult {
+        /// The call this answers.
+        call_id: String,
+        /// What happened, in plain text for the model.
+        report: String,
+        /// The screen after the commands ran.
+        picture: Option<Vec<u8>>,
+        /// Whether the model should reply now. False when the person interrupted and is
+        /// already speaking, so their words decide what happens next.
+        should_reply: bool,
+    },
+    /// Typed text from the person, used instead of speech.
+    Text(String),
+    /// Stop whatever the model is currently saying or doing.
+    Cancel,
+}
+
+/// Something the engine tells the app.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EngineEvent {
+    /// The session is configured and ready for audio.
+    Ready,
+    /// The person started speaking. Playback and any running commands should stop.
+    SpeechStarted,
+    /// The person stopped speaking.
+    SpeechStopped,
+    /// Speech from the model at [`SAMPLE_RATE`].
+    Audio(Vec<i16>),
+    /// A piece of what the model is saying, as text.
+    AssistantText(String),
+    /// What the person said, as text.
+    UserText(String),
+    /// One complete command-language line, to execute now.
+    CommandLine {
+        /// The call the line belongs to.
+        call_id: String,
+        /// The line, without its line ending.
+        line: String,
+    },
+    /// The model finished sending a batch of commands and is waiting for its result.
+    CallFinished {
+        /// The call that finished.
+        call_id: String,
+        /// False when the batch's text was cut off or malformed, so lines after the last
+        /// [`EngineEvent::CommandLine`] were lost.
+        is_complete: bool,
+    },
+    /// A batch was cut off before it was complete, because its reply was cancelled. No result
+    /// is expected; held input should be released.
+    CallAborted {
+        /// The call that was cut off.
+        call_id: String,
+    },
+    /// The model started a reply.
+    ResponseStarted {
+        /// True when the reply was requested before the person interrupted and is being
+        /// cancelled straight away; whatever it still sends must be ignored.
+        is_cancelled: bool,
+    },
+    /// The model finished a reply. `status` is `completed`, `cancelled`, `failed` or `incomplete`.
+    ResponseDone {
+        /// How the reply ended.
+        status: String,
+        /// True when another reply has already been requested, so the model is not idle.
+        is_followup_requested: bool,
+    },
+    /// The service reported a problem. The session continues.
+    Error(String),
+}
+
+/// Why a session ended abnormally.
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    /// The API key contains characters that cannot be sent in a header.
+    #[error("The API key is not valid for an HTTP header.")]
+    InvalidKey,
+    /// The connection could not be opened or broke.
+    #[error("Connection to the realtime service failed: {0}")]
+    Connection(String),
+}

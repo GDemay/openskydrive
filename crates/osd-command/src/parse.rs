@@ -1,0 +1,793 @@
+//! Text → [`Command`] parsing.
+
+use crate::{Color, Command, HoldTarget, KeyChord, MouseButton, MoveTarget, Point, Shape, ShapeKind, Style};
+
+/// Longest pause a single `sleep` may request, so a bad command cannot stall a session.
+const MAX_SLEEP_MILLISECONDS: u64 = 60_000;
+/// Pause used by a bare `sleep`.
+const DEFAULT_SLEEP_MILLISECONDS: u64 = 250;
+/// Font size used by `label` when no size is given.
+const DEFAULT_LABEL_SIZE: f64 = 18.0;
+
+/// Why a line could not be parsed. The messages are written to be sent back to the model.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum ParseError {
+    /// The line had no command on it.
+    #[error("Expected a command.")]
+    Empty,
+    /// The first word is not a known command.
+    #[error("Unsupported command `{0}`.")]
+    UnknownCommand(String),
+    /// The command is known but its arguments are wrong.
+    #[error("Invalid `{command}` command. Usage: {usage}")]
+    Usage {
+        /// The command that was being parsed.
+        command: &'static str,
+        /// The accepted form of the command.
+        usage: &'static str,
+    },
+    /// A line inside a batch failed; nothing in the batch should be executed.
+    #[error("Line {line}: {source}")]
+    Batch {
+        /// One-based line number inside the batch.
+        line: usize,
+        /// The underlying error.
+        #[source]
+        source: Box<ParseError>,
+    },
+}
+
+/// Parses several commands, one per line. Blank lines are skipped.
+///
+/// # Errors
+/// Returns [`ParseError::Batch`] for the first invalid line. The batch is all-or-nothing so a
+/// half-understood reply is never partly executed.
+pub fn parse_batch(text: &str) -> Result<Vec<Command>, ParseError> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(index, line)| {
+            parse_line(line).map_err(|source| ParseError::Batch { line: index + 1, source: Box::new(source) })
+        })
+        .collect()
+}
+
+/// Parses one command line.
+///
+/// # Errors
+/// Returns a [`ParseError`] describing what was wrong and the accepted usage.
+pub fn parse_line(line: &str) -> Result<Command, ParseError> {
+    let line = line.trim_start();
+    let (verb, raw_rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    if verb.is_empty() {
+        return Err(ParseError::Empty);
+    }
+    if verb.eq_ignore_ascii_case("text") {
+        // Text is typed exactly as written after the one separator, so indentation and
+        // trailing spaces survive. Only a line ending is removed.
+        return parse_text(raw_rest.trim_end_matches(['\r', '\n']));
+    }
+    let rest = raw_rest.trim();
+    match verb.to_ascii_lowercase().as_str() {
+        "move" => parse_move(rest),
+        "click" => parse_click(rest),
+        "drag" => parse_drag(rest),
+        "scroll" => parse_scroll(rest),
+        "press" => parse_press(rest),
+        "hold" => parse_hold(rest),
+        "release" => no_arguments(rest, Command::Release, "release", "release"),
+        "hotkey" => parse_hotkey(rest),
+        "sleep" => parse_sleep(rest),
+        "inspect" => no_arguments(rest, Command::Inspect, "inspect", "inspect"),
+        "stop" => no_arguments(rest, Command::Stop, "stop", "stop"),
+        "clear" => parse_clear(rest),
+        "rect" => parse_rect(rest),
+        "circle" => parse_circle(rest),
+        "line" => parse_line_shape(rest),
+        "polyline" => parse_polyline(rest),
+        "arc" => parse_arc(rest),
+        "label" => parse_label(rest),
+        _ => Err(ParseError::UnknownCommand(verb.to_owned())),
+    }
+}
+
+fn usage(command: &'static str, usage: &'static str) -> ParseError {
+    ParseError::Usage { command, usage }
+}
+
+fn no_arguments(
+    rest: &str,
+    command: Command,
+    name: &'static str,
+    form: &'static str,
+) -> Result<Command, ParseError> {
+    if rest.is_empty() { Ok(command) } else { Err(usage(name, form)) }
+}
+
+/// Largest magnitude accepted for any coordinate, radius, angle or speed. Far beyond any
+/// screen, and small enough that later arithmetic can never overflow to infinity.
+const MAX_NUMBER: f64 = 100_000.0;
+/// Largest stroke width or text size accepted.
+const MAX_SIZE: f64 = 400.0;
+/// Most characters accepted in a label.
+const MAX_LABEL_CHARS: usize = 400;
+
+/// Parses comma-separated finite numbers such as `10,20.5`.
+fn parse_numbers(token: &str) -> Option<Vec<f64>> {
+    token
+        .split(',')
+        .map(|part| part.trim().parse::<f64>().ok().filter(|value| value.abs() <= MAX_NUMBER))
+        .collect()
+}
+
+/// Parses `X,Y` as a point inside the picture (both coordinates non-negative).
+fn parse_point(token: &str) -> Option<Point> {
+    match parse_numbers(token)?.as_slice() {
+        [x, y] if *x >= 0.0 && *y >= 0.0 => Some(Point::new(*x, *y)),
+        _ => None,
+    }
+}
+
+fn parse_button(token: &str) -> Option<MouseButton> {
+    match token.to_ascii_lowercase().as_str() {
+        "left" => Some(MouseButton::Left),
+        "right" => Some(MouseButton::Right),
+        "middle" => Some(MouseButton::Middle),
+        _ => None,
+    }
+}
+
+fn parse_move(rest: &str) -> Result<Command, ParseError> {
+    const USAGE: &str = "move X,Y [SPEED], or a signed offset such as move +40,-10 or move 0,-50; SPEED is at least 1 screen point per second";
+    let error = || usage("move", USAGE);
+    let mut tokens = rest.split_whitespace();
+    let target_token = tokens.next().ok_or_else(error)?;
+    // A sign on either number marks an offset; picture positions are never negative.
+    let is_relative = target_token.split(',').any(|part| part.trim().starts_with(['+', '-']));
+    let target = if is_relative {
+        match parse_numbers(target_token).ok_or_else(error)?.as_slice() {
+            [dx, dy] => MoveTarget::Relative { dx: *dx, dy: *dy },
+            _ => return Err(error()),
+        }
+    } else {
+        MoveTarget::Absolute(parse_point(target_token).ok_or_else(error)?)
+    };
+    let speed = match tokens.next() {
+        None => None,
+        Some(token) => {
+            let value: f64 = token.parse().map_err(|_| error())?;
+            if !value.is_finite() || value < 1.0 {
+                return Err(error());
+            }
+            Some(value)
+        }
+    };
+    if tokens.next().is_some() {
+        return Err(error());
+    }
+    Ok(Command::Move { target, speed })
+}
+
+fn parse_click(rest: &str) -> Result<Command, ParseError> {
+    const USAGE: &str = "click [left|right|middle] [double|triple] [X,Y]";
+    let error = || usage("click", USAGE);
+    let mut button = None;
+    let mut count = None;
+    let mut at = None;
+    for token in rest.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if let Some(parsed) = parse_button(&lower) {
+            if button.replace(parsed).is_some() {
+                return Err(error());
+            }
+        } else if lower == "double" || lower == "triple" {
+            let clicks = if lower == "double" { 2 } else { 3 };
+            if count.replace(clicks).is_some() {
+                return Err(error());
+            }
+        } else if at.replace(parse_point(token).ok_or_else(error)?).is_some() {
+            return Err(error());
+        }
+    }
+    Ok(Command::Click { button: button.unwrap_or(MouseButton::Left), count: count.unwrap_or(1), at })
+}
+
+fn parse_drag(rest: &str) -> Result<Command, ParseError> {
+    const USAGE: &str = "drag [left|right|middle] X1,Y1 X2,Y2 [X3,Y3 ...]";
+    let error = || usage("drag", USAGE);
+    let mut tokens = rest.split_whitespace().peekable();
+    let button = match tokens.peek().and_then(|token| parse_button(token)) {
+        Some(button) => {
+            tokens.next();
+            button
+        }
+        None => MouseButton::Left,
+    };
+    let path = tokens.map(parse_point).collect::<Option<Vec<_>>>().ok_or_else(error)?;
+    if path.len() < 2 {
+        return Err(error());
+    }
+    Ok(Command::Drag { button, path })
+}
+
+fn parse_scroll(rest: &str) -> Result<Command, ParseError> {
+    const USAGE: &str = "scroll DY or scroll DY,DX with whole pixels; positive DY scrolls down";
+    let error = || usage("scroll", USAGE);
+    let amounts = rest
+        .split(',')
+        .map(|part| part.trim().parse::<i32>().ok())
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(error)?;
+    match amounts.as_slice() {
+        [dy] => Ok(Command::Scroll { dy: *dy, dx: 0 }),
+        [dy, dx] => Ok(Command::Scroll { dy: *dy, dx: *dx }),
+        _ => Err(error()),
+    }
+}
+
+fn parse_press(rest: &str) -> Result<Command, ParseError> {
+    const USAGE: &str = "press KEY, for example press return or press cmd+shift+s";
+    match KeyChord::parse(rest) {
+        Some(chord) if chord.key.is_some() => Ok(Command::Press(chord)),
+        _ => Err(usage("press", USAGE)),
+    }
+}
+
+fn parse_hold(rest: &str) -> Result<Command, ParseError> {
+    const USAGE: &str = "hold KEY or hold left|right|middle, for example hold shift";
+    if let Some(button) = parse_button(rest) {
+        return Ok(Command::Hold(HoldTarget::Button(button)));
+    }
+    KeyChord::parse(rest)
+        .map(|chord| Command::Hold(HoldTarget::Key(chord)))
+        .ok_or_else(|| usage("hold", USAGE))
+}
+
+fn parse_text(rest: &str) -> Result<Command, ParseError> {
+    if rest.is_empty() {
+        return Err(usage("text", "text TEXT"));
+    }
+    Ok(Command::Text(rest.to_owned()))
+}
+
+fn parse_hotkey(rest: &str) -> Result<Command, ParseError> {
+    let is_name = !rest.is_empty()
+        && rest.chars().all(|character| character.is_ascii_alphanumeric() || character == '_');
+    if !is_name {
+        return Err(usage("hotkey", "hotkey NAME, for example hotkey spotlight"));
+    }
+    Ok(Command::Hotkey(rest.to_ascii_lowercase()))
+}
+
+fn parse_sleep(rest: &str) -> Result<Command, ParseError> {
+    const USAGE: &str = "sleep [MILLISECONDS] with at most 60000 milliseconds";
+    if rest.is_empty() {
+        return Ok(Command::Sleep { milliseconds: DEFAULT_SLEEP_MILLISECONDS });
+    }
+    match rest.parse::<u64>() {
+        Ok(milliseconds) if milliseconds <= MAX_SLEEP_MILLISECONDS => Ok(Command::Sleep { milliseconds }),
+        _ => Err(usage("sleep", USAGE)),
+    }
+}
+
+fn parse_clear(rest: &str) -> Result<Command, ParseError> {
+    if rest.is_empty() {
+        return Ok(Command::Clear { id: None });
+    }
+    if rest.split_whitespace().count() != 1 {
+        return Err(usage("clear", "clear or clear ID"));
+    }
+    Ok(Command::Clear { id: Some(rest.to_owned()) })
+}
+
+/// Style options that follow a shape's geometry.
+struct Options {
+    id: Option<String>,
+    style: Style,
+    size: Option<f64>,
+}
+
+/// Parses `[COLOR] [fill C] [stroke C] [width N] [size N] [id NAME]` in any order.
+fn parse_options<'a>(tokens: impl Iterator<Item = &'a str>) -> Option<Options> {
+    let mut options = Options { id: None, style: Style::default(), size: None };
+    let mut tokens = tokens;
+    while let Some(token) = tokens.next() {
+        match token.to_ascii_lowercase().as_str() {
+            "fill" => options.style.fill = Some(Color::parse(tokens.next()?)?),
+            "stroke" => options.style.stroke = Some(Color::parse(tokens.next()?)?),
+            "width" => options.style.width = parse_positive(tokens.next()?)?,
+            "size" => options.size = Some(parse_positive(tokens.next()?)?),
+            "id" => options.id = Some(tokens.next()?.to_owned()),
+            _ => options.style.stroke = Some(Color::parse(token)?),
+        }
+    }
+    Some(options)
+}
+
+fn parse_positive(token: &str) -> Option<f64> {
+    token.parse::<f64>().ok().filter(|value| *value > 0.0 && *value <= MAX_SIZE)
+}
+
+/// Splits `rest` into a leading geometry token and the style options after it.
+fn geometry_and_options(rest: &str) -> Option<(Vec<f64>, Options)> {
+    let mut tokens = rest.split_whitespace();
+    let numbers = parse_numbers(tokens.next()?)?;
+    if numbers.iter().any(|value| *value < 0.0) {
+        return None;
+    }
+    Some((numbers, parse_options(tokens)?))
+}
+
+fn shape(kind: ShapeKind, options: Options) -> Command {
+    Command::Draw(Shape { id: options.id, kind, style: options.style })
+}
+
+fn parse_rect(rest: &str) -> Result<Command, ParseError> {
+    const USAGE: &str =
+        "rect X1,Y1,X2,Y2 [COLOR] [fill C] [stroke C] [width N] [id NAME] with top-left before bottom-right";
+    let (numbers, options) = geometry_and_options(rest).ok_or_else(|| usage("rect", USAGE))?;
+    match numbers.as_slice() {
+        [x1, y1, x2, y2] if x2 > x1 && y2 > y1 => Ok(shape(
+            ShapeKind::Rect { top_left: Point::new(*x1, *y1), bottom_right: Point::new(*x2, *y2) },
+            options,
+        )),
+        _ => Err(usage("rect", USAGE)),
+    }
+}
+
+fn parse_circle(rest: &str) -> Result<Command, ParseError> {
+    const USAGE: &str = "circle CX,CY,R [COLOR] [fill C] [stroke C] [width N] [id NAME]";
+    let (numbers, options) = geometry_and_options(rest).ok_or_else(|| usage("circle", USAGE))?;
+    match numbers.as_slice() {
+        [cx, cy, radius] if *radius > 0.0 => {
+            Ok(shape(ShapeKind::Circle { center: Point::new(*cx, *cy), radius: *radius }, options))
+        }
+        _ => Err(usage("circle", USAGE)),
+    }
+}
+
+fn parse_line_shape(rest: &str) -> Result<Command, ParseError> {
+    const USAGE: &str = "line X1,Y1,X2,Y2 [COLOR] [stroke C] [width N] [id NAME] with distinct endpoints";
+    let (numbers, options) = geometry_and_options(rest).ok_or_else(|| usage("line", USAGE))?;
+    match numbers.as_slice() {
+        [x1, y1, x2, y2] if (x1, y1) != (x2, y2) => {
+            Ok(shape(ShapeKind::Line { from: Point::new(*x1, *y1), to: Point::new(*x2, *y2) }, options))
+        }
+        _ => Err(usage("line", USAGE)),
+    }
+}
+
+fn parse_polyline(rest: &str) -> Result<Command, ParseError> {
+    const USAGE: &str = "polyline X1,Y1 X2,Y2 [X3,Y3 ...] [COLOR] [stroke C] [width N] [id NAME]";
+    let error = || usage("polyline", USAGE);
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let point_count = tokens.iter().take_while(|token| parse_point(token).is_some()).count();
+    if point_count < 2 {
+        return Err(error());
+    }
+    let points = tokens[..point_count].iter().filter_map(|token| parse_point(token)).collect();
+    let options = parse_options(tokens[point_count..].iter().copied()).ok_or_else(error)?;
+    Ok(shape(ShapeKind::Polyline { points }, options))
+}
+
+fn parse_arc(rest: &str) -> Result<Command, ParseError> {
+    const USAGE: &str = "arc CX,CY,R,START,END [COLOR] [stroke C] [width N] [id NAME] with angles in degrees";
+    let error = || usage("arc", USAGE);
+    let mut tokens = rest.split_whitespace();
+    // Angles may be negative, so this cannot use the non-negative geometry helper.
+    let numbers = tokens.next().and_then(parse_numbers).ok_or_else(error)?;
+    let options = parse_options(tokens).ok_or_else(error)?;
+    match numbers.as_slice() {
+        [cx, cy, radius, start, end] if *cx >= 0.0 && *cy >= 0.0 && *radius > 0.0 => Ok(shape(
+            ShapeKind::Arc {
+                center: Point::new(*cx, *cy),
+                radius: *radius,
+                start_degrees: *start,
+                end_degrees: *end,
+            },
+            options,
+        )),
+        _ => Err(error()),
+    }
+}
+
+fn parse_label(rest: &str) -> Result<Command, ParseError> {
+    const USAGE: &str = "label X,Y [COLOR] [size N] [id NAME] : TEXT";
+    let error = || usage("label", USAGE);
+    let (head, text) = rest.split_once(':').ok_or_else(error)?;
+    let text = text.trim();
+    if text.chars().count() > MAX_LABEL_CHARS {
+        return Err(error());
+    }
+    if text.is_empty() {
+        return Err(error());
+    }
+    let mut tokens = head.split_whitespace();
+    let origin = tokens.next().and_then(parse_point).ok_or_else(error)?;
+    let options = parse_options(tokens).ok_or_else(error)?;
+    let size = options.size.unwrap_or(DEFAULT_LABEL_SIZE);
+    Ok(shape(ShapeKind::Label { origin, text: text.to_owned(), size }, options))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Key, NamedKey};
+
+    fn parse(line: &str) -> Command {
+        parse_line(line).unwrap_or_else(|error| panic!("`{line}` should parse: {error}"))
+    }
+
+    fn is_usage_error(line: &str, command: &str) -> bool {
+        matches!(parse_line(line), Err(ParseError::Usage { command: name, .. }) if name == command)
+    }
+
+    #[test]
+    fn parses_absolute_and_relative_moves() {
+        assert_eq!(
+            parse("move 100,200"),
+            Command::Move { target: MoveTarget::Absolute(Point::new(100.0, 200.0)), speed: None }
+        );
+        assert_eq!(
+            parse("move +10,-5 800"),
+            Command::Move { target: MoveTarget::Relative { dx: 10.0, dy: -5.0 }, speed: Some(800.0) }
+        );
+        assert_eq!(
+            parse("move 0,-50"),
+            Command::Move { target: MoveTarget::Relative { dx: 0.0, dy: -50.0 }, speed: None }
+        );
+    }
+
+    #[test]
+    fn rejects_bad_moves() {
+        for line in ["move", "move 10", "move 10,20 0.5", "move 10,20 fast", "move 1,2 3 4", "move 10,nan"] {
+            assert!(is_usage_error(line, "move"), "{line}");
+        }
+    }
+
+    #[test]
+    fn parses_click_variants() {
+        assert_eq!(parse("click"), Command::Click { button: MouseButton::Left, count: 1, at: None });
+        assert_eq!(
+            parse("click right 5,6"),
+            Command::Click { button: MouseButton::Right, count: 1, at: Some(Point::new(5.0, 6.0)) }
+        );
+        assert_eq!(
+            parse("CLICK double 5,6"),
+            Command::Click { button: MouseButton::Left, count: 2, at: Some(Point::new(5.0, 6.0)) }
+        );
+    }
+
+    #[test]
+    fn rejects_bad_clicks() {
+        for line in ["click up", "click left right", "click 1,2 3,4", "click -1,5", "click double triple"] {
+            assert!(is_usage_error(line, "click"), "{line}");
+        }
+    }
+
+    #[test]
+    fn parses_drag_with_waypoints() {
+        assert_eq!(
+            parse("drag 1,2 3,4 5,6"),
+            Command::Drag {
+                button: MouseButton::Left,
+                path: vec![Point::new(1.0, 2.0), Point::new(3.0, 4.0), Point::new(5.0, 6.0)]
+            }
+        );
+        assert!(matches!(parse("drag right 1,2 3,4"), Command::Drag { button: MouseButton::Right, .. }));
+        assert!(is_usage_error("drag 1,2", "drag"));
+        assert!(is_usage_error("drag 1,2 oops", "drag"));
+    }
+
+    #[test]
+    fn parses_scroll() {
+        assert_eq!(parse("scroll -120"), Command::Scroll { dy: -120, dx: 0 });
+        assert_eq!(parse("scroll 40,-8"), Command::Scroll { dy: 40, dx: -8 });
+        assert!(is_usage_error("scroll", "scroll"));
+        assert!(is_usage_error("scroll 1.5", "scroll"));
+        assert!(is_usage_error("scroll 1,2,3", "scroll"));
+    }
+
+    #[test]
+    fn parses_keys() {
+        let Command::Press(chord) = parse("press cmd+c") else { panic!("expected press") };
+        assert!(chord.modifiers.command);
+        assert_eq!(chord.key, Some(Key::Char('c')));
+        assert!(matches!(
+            parse("press return"),
+            Command::Press(KeyChord { key: Some(Key::Named(NamedKey::Return)), .. })
+        ));
+        assert!(is_usage_error("press shift", "press"));
+        assert!(is_usage_error("press", "press"));
+    }
+
+    #[test]
+    fn parses_hold_and_release() {
+        assert_eq!(parse("hold left"), Command::Hold(HoldTarget::Button(MouseButton::Left)));
+        assert!(matches!(parse("hold shift"), Command::Hold(HoldTarget::Key(_))));
+        assert_eq!(parse("release"), Command::Release);
+        assert!(is_usage_error("release now", "release"));
+        assert!(is_usage_error("hold", "hold"));
+    }
+
+    #[test]
+    fn keeps_text_verbatim() {
+        assert_eq!(parse("text Hello,  World: 1+1"), Command::Text("Hello,  World: 1+1".to_owned()));
+        assert_eq!(parse("text     return x "), Command::Text("    return x ".to_owned()));
+        assert_eq!(parse("TEXT  \n"), Command::Text(" ".to_owned()));
+        assert!(is_usage_error("text", "text"));
+    }
+
+    #[test]
+    fn parses_simple_commands() {
+        assert_eq!(parse("hotkey Spotlight"), Command::Hotkey("spotlight".to_owned()));
+        assert_eq!(parse("sleep"), Command::Sleep { milliseconds: 250 });
+        assert_eq!(parse("sleep 40"), Command::Sleep { milliseconds: 40 });
+        assert_eq!(parse("inspect"), Command::Inspect);
+        assert_eq!(parse("stop"), Command::Stop);
+        assert_eq!(parse("clear"), Command::Clear { id: None });
+        assert_eq!(parse("clear box1"), Command::Clear { id: Some("box1".to_owned()) });
+        assert!(is_usage_error("sleep 60001", "sleep"));
+        assert!(is_usage_error("sleep -1", "sleep"));
+        assert!(is_usage_error("hotkey cmd+space", "hotkey"));
+    }
+
+    #[test]
+    fn parses_rect_with_options() {
+        let Command::Draw(shape) = parse("rect 10,20,110,220 blue fill #00000080 width 5 id box") else {
+            panic!("expected a shape")
+        };
+        assert_eq!(shape.id.as_deref(), Some("box"));
+        assert_eq!(shape.style.stroke, Color::parse("blue"));
+        assert_eq!(shape.style.fill, Some(Color { r: 0, g: 0, b: 0, a: 128 }));
+        assert_eq!(shape.style.width, 5.0);
+        assert_eq!(
+            shape.kind,
+            ShapeKind::Rect { top_left: Point::new(10.0, 20.0), bottom_right: Point::new(110.0, 220.0) }
+        );
+    }
+
+    #[test]
+    fn rejects_bad_shapes() {
+        assert!(is_usage_error("rect 10,20,5,220", "rect"));
+        assert!(is_usage_error("rect 10,20,30", "rect"));
+        assert!(is_usage_error("rect 1,2,3,4 notacolor", "rect"));
+        assert!(is_usage_error("rect 1,2,3,4 width", "rect"));
+        assert!(is_usage_error("circle 5,5,0", "circle"));
+        assert!(is_usage_error("line 1,1,1,1", "line"));
+        assert!(is_usage_error("polyline 1,1", "polyline"));
+        assert!(is_usage_error("arc 5,5,10,0", "arc"));
+        assert!(is_usage_error("label 5,5 red", "label"));
+        assert!(is_usage_error("label 5,5 :", "label"));
+    }
+
+    #[test]
+    fn parses_other_shapes() {
+        assert!(matches!(
+            parse("circle 50,60,25 green"),
+            Command::Draw(Shape { kind: ShapeKind::Circle { radius, .. }, .. }) if radius == 25.0
+        ));
+        assert!(matches!(
+            parse("polyline 1,1 2,2 3,1 width 2"),
+            Command::Draw(Shape { kind: ShapeKind::Polyline { points }, .. }) if points.len() == 3
+        ));
+        assert!(matches!(
+            parse("arc 50,50,20,-90,90"),
+            Command::Draw(Shape { kind: ShapeKind::Arc { start_degrees, .. }, .. }) if start_degrees == -90.0
+        ));
+        let Command::Draw(label) = parse("label 30,40 white size 24 id note : Click here: now") else {
+            panic!("expected a label")
+        };
+        assert_eq!(
+            label.kind,
+            ShapeKind::Label {
+                origin: Point::new(30.0, 40.0),
+                text: "Click here: now".to_owned(),
+                size: 24.0
+            }
+        );
+    }
+
+    #[test]
+    fn reports_unknown_and_empty() {
+        assert_eq!(parse_line("   "), Err(ParseError::Empty));
+        assert_eq!(parse_line("teleport 1,2"), Err(ParseError::UnknownCommand("teleport".to_owned())));
+    }
+
+    #[test]
+    fn batch_is_all_or_nothing() {
+        let commands = parse_batch("move 1,2\n\nclick\n").expect("valid batch");
+        assert_eq!(commands.len(), 2);
+        let error = parse_batch("move 1,2\n\nfly\nclick").expect_err("invalid batch");
+        assert!(matches!(error, ParseError::Batch { line: 3, .. }));
+    }
+
+    #[test]
+    fn annotation_commands_are_flagged() {
+        assert!(parse("clear").is_annotation());
+        assert!(parse("circle 1,1,1").is_annotation());
+        assert!(!parse("click").is_annotation());
+    }
+
+    #[test]
+    fn text_keeps_leading_and_trailing_spaces() {
+        assert_eq!(parse("text   padded   "), Command::Text("  padded   ".to_owned()));
+        assert_eq!(parse("text\tindented"), Command::Text("indented".to_owned()));
+        assert_eq!(parse("text a\r\n"), Command::Text("a".to_owned()));
+    }
+
+    #[test]
+    fn signed_zero_offsets_are_relative() {
+        let relative =
+            |dx: f64, dy: f64| Command::Move { target: MoveTarget::Relative { dx, dy }, speed: None };
+        assert_eq!(parse("move 0,-50"), relative(0.0, -50.0));
+        assert_eq!(parse("move +0,+0"), relative(0.0, 0.0));
+        assert_eq!(parse("move -0,5"), relative(-0.0, 5.0));
+        assert_eq!(parse("move 5,+0"), relative(5.0, 0.0));
+        assert!(matches!(parse("move 0,0"), Command::Move { target: MoveTarget::Absolute(_), .. }));
+    }
+
+    #[test]
+    fn non_finite_and_negative_coordinates_are_usage_errors() {
+        for line in [
+            "move NaN,1",
+            "move inf,1",
+            "move 1,-inf 5",
+            "move +inf,1",
+            "move 1e999,1",
+            "move +1,2,3",
+            "move +1",
+            "move 10,20 inf",
+            "move 10,20 NaN",
+            "move 10,20 -5",
+        ] {
+            assert!(is_usage_error(line, "move"), "{line}");
+        }
+        for line in ["click nan,1", "click inf,inf", "click -0.5,3", "click 1e999,1"] {
+            assert!(is_usage_error(line, "click"), "{line}");
+        }
+        assert!(is_usage_error("drag 1,2 -3,4", "drag"));
+        assert!(is_usage_error("drag 1,2 3,inf", "drag"));
+        assert!(is_usage_error("rect 1,2,NaN,4", "rect"));
+        assert!(is_usage_error("rect -1,2,3,4", "rect"));
+        assert!(is_usage_error("circle 5,5,inf", "circle"));
+        assert!(is_usage_error("circle -5,5,3", "circle"));
+        assert!(is_usage_error("arc 5,5,10,nan,90", "arc"));
+        assert!(is_usage_error("arc -5,5,10,0,90", "arc"));
+        assert!(is_usage_error("label -1,5 : hi", "label"));
+        assert!(is_usage_error("rect 1,2,3,4 width inf", "rect"));
+        assert!(is_usage_error("rect 1,2,3,4 width 0", "rect"));
+        assert!(is_usage_error("rect 1,2,3,4 width -2", "rect"));
+    }
+
+    #[test]
+    fn huge_or_malformed_sleeps_are_usage_errors() {
+        for line in [
+            "sleep 99999999999999999999999",
+            "sleep 18446744073709551615",
+            "sleep 1.5",
+            "sleep abc",
+            "sleep 10 20",
+            "sleep 60000.0",
+        ] {
+            assert!(is_usage_error(line, "sleep"), "{line}");
+        }
+        assert_eq!(parse("sleep 60000"), Command::Sleep { milliseconds: 60_000 });
+        assert_eq!(parse("sleep 0"), Command::Sleep { milliseconds: 0 });
+    }
+
+    #[test]
+    fn empty_arguments_are_usage_errors() {
+        for (line, command) in [
+            ("move", "move"),
+            ("drag", "drag"),
+            ("scroll", "scroll"),
+            ("scroll ,", "scroll"),
+            ("scroll 1,", "scroll"),
+            ("press", "press"),
+            ("hold", "hold"),
+            ("hotkey", "hotkey"),
+            ("text", "text"),
+            ("rect", "rect"),
+            ("circle", "circle"),
+            ("line", "line"),
+            ("polyline", "polyline"),
+            ("arc", "arc"),
+            ("label", "label"),
+            ("clear a b", "clear"),
+        ] {
+            assert!(is_usage_error(line, command), "{line}");
+        }
+    }
+
+    #[test]
+    fn scroll_rejects_values_outside_i32() {
+        assert!(is_usage_error("scroll 2147483648", "scroll"));
+        assert_eq!(parse("scroll 2147483647,-2147483648"), Command::Scroll { dy: i32::MAX, dx: i32::MIN });
+    }
+
+    #[test]
+    fn parse_line_never_panics_on_odd_input() {
+        let long_digits = "9".repeat(10_000);
+        let long_line = format!("move {long_digits},{long_digits}");
+        let many_points = format!("polyline {}", "1,1 ".repeat(5_000));
+        let mut samples: Vec<String> = vec![
+            String::new(),
+            " ".to_owned(),
+            "\u{0}".to_owned(),
+            "\u{7}\u{1b}[31m".to_owned(),
+            "text \u{0}\u{1}".to_owned(),
+            "move \u{0}".to_owned(),
+            "\u{feff}move 1,2".to_owned(),
+            "move\u{a0}1,2".to_owned(),
+            "move １２,３４".to_owned(),
+            "click 😀 😀".to_owned(),
+            "label 1,1 : 😀\u{200d}👨".to_owned(),
+            "label : :".to_owned(),
+            "label 1,1 id : x".to_owned(),
+            "hotkey é".to_owned(),
+            "press +".to_owned(),
+            "press ++".to_owned(),
+            "press cmd+".to_owned(),
+            "press +++a".to_owned(),
+            "hold +".to_owned(),
+            "hold cmd+cmd+cmd".to_owned(),
+            "drag ,, ,,".to_owned(),
+            "arc ,,,,".to_owned(),
+            "rect ,,,".to_owned(),
+            "ΜΟVΕ 1,2".to_owned(),
+            "İ".to_owned(),
+            "ß 1,2".to_owned(),
+            long_line,
+            many_points,
+            "a".repeat(100_000),
+            "move ".to_owned() + &"1,".repeat(50_000),
+            "\n\n\n".to_owned(),
+            "text\n".to_owned(),
+            "\r\n".to_owned(),
+        ];
+        for verb in [
+            "move", "click", "drag", "scroll", "press", "hold", "hotkey", "sleep", "clear", "rect", "circle",
+            "line", "polyline", "arc", "label", "text",
+        ] {
+            for tail in [
+                "",
+                " ",
+                " ,",
+                " ,,,",
+                " -",
+                " +",
+                " :",
+                " \u{0}",
+                " 1e",
+                " 1e-",
+                " .",
+                " -.",
+                " 0x10",
+                " \u{1F600}",
+                " \"\"",
+                " \\",
+            ] {
+                samples.push(format!("{verb}{tail}"));
+            }
+        }
+        for sample in &samples {
+            let _ = parse_line(sample);
+            let _ = parse_batch(sample);
+        }
+        // Every prefix of a valid line is handled too, including cuts inside a multi-byte character.
+        let valid = "label 30,40 white size 24 id note : Click é😀 here";
+        for (end, _) in valid.char_indices() {
+            let _ = parse_line(&valid[..end]);
+        }
+    }
+
+    #[test]
+    fn batch_numbers_lines_including_blank_ones() {
+        let error = parse_batch("\n\nmove 1\n").expect_err("invalid");
+        assert!(matches!(error, ParseError::Batch { line: 3, .. }));
+        assert_eq!(parse_batch("").expect("empty batch"), Vec::<Command>::new());
+        assert_eq!(parse_batch("  \n\t\n").expect("blank batch"), Vec::<Command>::new());
+        assert_eq!(parse_batch("text  a\r\nclick\r\n").expect("crlf").len(), 2);
+    }
+}

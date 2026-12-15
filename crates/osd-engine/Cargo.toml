@@ -1,0 +1,22 @@
+[package]
+name = "osd-engine"
+description = "The OpenSkyDrive engine: a realtime voice model that speaks and issues commands"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+futures-util = "0.3.34"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "sync", "macros", "time", "net"] }
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+osd-command = { path = "../osd-command" }

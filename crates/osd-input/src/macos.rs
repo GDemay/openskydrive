@@ -1,0 +1,189 @@
+//! The real macOS event sink, built on `CGEvent`.
+
+use crate::{EventSink, InputError, MouseAction, PictureGeometry, ScreenPoint};
+use core_graphics::display::CGDisplay;
+use core_graphics::event::{
+    CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField, ScrollEventUnit,
+};
+use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+use core_graphics::geometry::CGPoint;
+use osd_command::{Modifiers, MouseButton};
+use std::time::Duration;
+
+/// Marker stored in every event this crate posts, so an input monitor can tell the app's own
+/// events apart from the person's physical input.
+pub const SYNTHETIC_EVENT_TAG: i64 = 0x4F53_4431;
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+    fn CGPreflightPostEventAccess() -> bool;
+    fn CGRequestPostEventAccess() -> bool;
+}
+
+/// True when this process is trusted for Accessibility (reading other apps' interfaces).
+pub fn is_accessibility_trusted() -> bool {
+    // SAFETY: takes no arguments, has no preconditions and only reads system state.
+    unsafe { AXIsProcessTrusted() }
+}
+
+/// True when this process may post mouse and keyboard events.
+pub fn can_post_events() -> bool {
+    // SAFETY: takes no arguments, has no preconditions and only reads system state.
+    unsafe { CGPreflightPostEventAccess() }
+}
+
+/// True when this process may control the mouse and keyboard: both checks above pass.
+pub fn has_input_permission() -> bool {
+    is_accessibility_trusted() && can_post_events()
+}
+
+/// Asks macOS to show its permission prompt for posting events. Returns the current state.
+pub fn request_input_permission() -> bool {
+    // SAFETY: takes no arguments and has no preconditions; it may show a system dialog.
+    unsafe { CGRequestPostEventAccess() }
+}
+
+/// Geometry for a picture of the given pixel size that covers the whole main display.
+pub fn main_display_geometry(picture_width: f64, picture_height: f64) -> PictureGeometry {
+    let bounds = CGDisplay::main().bounds();
+    PictureGeometry {
+        display_origin: ScreenPoint { x: bounds.origin.x, y: bounds.origin.y },
+        points_per_pixel: bounds.size.width / picture_width,
+        width: picture_width,
+        height: picture_height,
+    }
+}
+
+/// Posts events to macOS through the HID event tap.
+pub struct CgSink {
+    source: CGEventSource,
+}
+
+// SAFETY: the only field is a CoreFoundation event source. It is never shared: the sink is
+// owned by one executor and used by one thread at a time (behind a mutex when it moves), which
+// is the access pattern CoreFoundation objects support.
+unsafe impl Send for CgSink {}
+
+impl CgSink {
+    /// Creates the sink.
+    ///
+    /// # Errors
+    /// Returns [`InputError::PermissionDenied`] without Accessibility permission, or
+    /// [`InputError::EventCreation`] if macOS refuses to create an event source.
+    pub fn new() -> Result<Self, InputError> {
+        if !has_input_permission() {
+            return Err(InputError::PermissionDenied);
+        }
+        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+            .map_err(|()| InputError::EventCreation("an event source"))?;
+        Ok(Self { source })
+    }
+
+    fn post(event: &CGEvent, modifiers: Modifiers) {
+        // Flags are always set explicitly so physically held modifiers never leak into our events.
+        event.set_flags(flags_for(modifiers));
+        event.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, SYNTHETIC_EVENT_TAG);
+        event.post(CGEventTapLocation::HID);
+    }
+}
+
+fn flags_for(modifiers: Modifiers) -> CGEventFlags {
+    let mut flags = CGEventFlags::empty();
+    flags.set(CGEventFlags::CGEventFlagCommand, modifiers.command);
+    flags.set(CGEventFlags::CGEventFlagShift, modifiers.shift);
+    flags.set(CGEventFlags::CGEventFlagAlternate, modifiers.option);
+    flags.set(CGEventFlags::CGEventFlagControl, modifiers.control);
+    flags.set(CGEventFlags::CGEventFlagSecondaryFn, modifiers.function);
+    flags
+}
+
+fn event_type(action: MouseAction, button: MouseButton) -> CGEventType {
+    match (action, button) {
+        (MouseAction::Move, _) => CGEventType::MouseMoved,
+        (MouseAction::Down, MouseButton::Left) => CGEventType::LeftMouseDown,
+        (MouseAction::Up, MouseButton::Left) => CGEventType::LeftMouseUp,
+        (MouseAction::Drag, MouseButton::Left) => CGEventType::LeftMouseDragged,
+        (MouseAction::Down, MouseButton::Right) => CGEventType::RightMouseDown,
+        (MouseAction::Up, MouseButton::Right) => CGEventType::RightMouseUp,
+        (MouseAction::Drag, MouseButton::Right) => CGEventType::RightMouseDragged,
+        (MouseAction::Down, MouseButton::Middle) => CGEventType::OtherMouseDown,
+        (MouseAction::Up, MouseButton::Middle) => CGEventType::OtherMouseUp,
+        (MouseAction::Drag, MouseButton::Middle) => CGEventType::OtherMouseDragged,
+    }
+}
+
+fn cg_button(button: MouseButton) -> CGMouseButton {
+    match button {
+        MouseButton::Left => CGMouseButton::Left,
+        MouseButton::Right => CGMouseButton::Right,
+        MouseButton::Middle => CGMouseButton::Center,
+    }
+}
+
+impl EventSink for CgSink {
+    fn pointer_position(&mut self) -> Result<ScreenPoint, InputError> {
+        let event = CGEvent::new(self.source.clone()).map_err(|()| InputError::PointerUnavailable)?;
+        let location = event.location();
+        Ok(ScreenPoint { x: location.x, y: location.y })
+    }
+
+    fn mouse(
+        &mut self,
+        action: MouseAction,
+        button: MouseButton,
+        at: ScreenPoint,
+        click_count: u8,
+        modifiers: Modifiers,
+    ) -> Result<(), InputError> {
+        let event = CGEvent::new_mouse_event(
+            self.source.clone(),
+            event_type(action, button),
+            CGPoint::new(at.x, at.y),
+            cg_button(button),
+        )
+        .map_err(|()| InputError::EventCreation("a mouse event"))?;
+        event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, i64::from(click_count));
+        Self::post(&event, modifiers);
+        Ok(())
+    }
+
+    fn key(&mut self, keycode: u16, is_down: bool, modifiers: Modifiers) -> Result<(), InputError> {
+        let event = CGEvent::new_keyboard_event(self.source.clone(), keycode, is_down)
+            .map_err(|()| InputError::EventCreation("a keyboard event"))?;
+        Self::post(&event, modifiers);
+        Ok(())
+    }
+
+    fn type_character(&mut self, character: char) -> Result<(), InputError> {
+        let mut buffer = [0u16; 2];
+        let units = character.encode_utf16(&mut buffer);
+        for is_down in [true, false] {
+            let event = CGEvent::new_keyboard_event(self.source.clone(), 0, is_down)
+                .map_err(|()| InputError::EventCreation("a keyboard event"))?;
+            event.set_string_from_utf16_unchecked(units);
+            Self::post(&event, Modifiers::default());
+        }
+        Ok(())
+    }
+
+    fn scroll(&mut self, dy: i32, dx: i32, modifiers: Modifiers) -> Result<(), InputError> {
+        // CoreGraphics treats positive wheel values as "up" and "left"; the command language
+        // treats positive values as "down" and "right".
+        let event = CGEvent::new_scroll_event(
+            self.source.clone(),
+            ScrollEventUnit::PIXEL,
+            2,
+            dy.saturating_neg(),
+            dx.saturating_neg(),
+            0,
+        )
+        .map_err(|()| InputError::EventCreation("a scroll event"))?;
+        Self::post(&event, modifiers);
+        Ok(())
+    }
+
+    fn pause(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
