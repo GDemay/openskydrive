@@ -114,6 +114,9 @@ struct StartOptions {
     /// renewing earlier keeps the conversation going, with the recent exchange carried over.
     #[arg(long, default_value_t = 55.0, value_parser = parse_seconds)]
     session_minutes: f64,
+    /// Do not write a log of this session.
+    #[arg(long)]
+    no_log: bool,
     /// Do not use echo cancellation. The microphone is then muted while the assistant speaks.
     #[arg(long)]
     no_echo_cancellation: bool,
@@ -234,5 +237,50 @@ mod tests {
         for bad in ["nan", "inf", "-1", "soon", ""] {
             assert!(parse_seconds(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_relative_path_with_parent_steps_is_joined_unchanged() {
+        use std::path::{Path, PathBuf};
+        assert_eq!(resolve(Some(Path::new("/work")), Path::new("../x.jpg")), PathBuf::from("/work/../x.jpg"));
+    }
+
+    #[test]
+    fn an_empty_relative_path_resolves_to_the_base_folder() {
+        use std::path::{Path, PathBuf};
+        assert_eq!(resolve(Some(Path::new("/work")), Path::new("")), PathBuf::from("/work/"));
+        assert_eq!(resolve(None, Path::new("")), PathBuf::from(""));
+    }
+
+    #[test]
+    fn an_absolute_path_ignores_an_empty_or_relative_base() {
+        use std::path::{Path, PathBuf};
+        assert_eq!(resolve(Some(Path::new("")), Path::new("/tmp/a")), PathBuf::from("/tmp/a"));
+        assert_eq!(resolve(Some(Path::new("rel")), Path::new("a")), PathBuf::from("rel/a"));
+    }
+
+    #[test]
+    fn seconds_accept_signs_exponents_and_negative_zero() {
+        assert_eq!(parse_seconds("+3"), Ok(3.0));
+        assert_eq!(parse_seconds("1e2"), Ok(100.0));
+        assert_eq!(parse_seconds(".5"), Ok(0.5));
+        assert_eq!(parse_seconds("-0"), Ok(-0.0));
+    }
+
+    #[test]
+    fn seconds_reject_whitespace_infinity_and_overflowing_numbers() {
+        for bad in [" 3", "3 ", "Infinity", "-inf", "NaN", "1e999", "-1e-9", "1,5", "0x10", "3s"] {
+            assert!(parse_seconds(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn seconds_accept_the_largest_finite_number() {
+        assert_eq!(parse_seconds("1.7976931348623157e308"), Ok(f64::MAX));
+    }
+
+    #[test]
+    fn the_seconds_error_message_says_what_is_expected() {
+        assert_eq!(parse_seconds("x"), Err("expected a number of seconds, zero or more".to_owned()));
     }
 }

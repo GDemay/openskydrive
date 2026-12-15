@@ -174,4 +174,70 @@ mod tests {
         assert!(verdict(-20.0, -58.0, -60.0).contains("barely hears"));
         assert!(verdict(-20.0, -40.0, -60.0).contains("Lower the volume"));
     }
+
+    #[test]
+    fn silence_and_tiny_energy_hit_the_floor() {
+        assert!((decibels(1e-20, 1) + 120.0).abs() < 1e-9);
+        assert!((decibels(0.0, 1) + 120.0).abs() < 1e-9);
+        assert!((decibels(-1.0, 4) + 120.0).abs() < 1e-9, "negative energy cannot give NaN");
+    }
+
+    #[test]
+    fn decibels_use_the_mean_not_the_sum() {
+        assert!((decibels(4.0, 4) - 0.0).abs() < 1e-9);
+        assert!((decibels(1.0, 100) + 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn decibels_are_never_nan_or_below_the_floor() {
+        for (energy, count) in [(0.0, 0), (f64::MAX, 1), (1e-300, u64::MAX), (1.0, u64::MAX)] {
+            let level = decibels(energy, count);
+            assert!(!level.is_nan() && level >= -120.0, "{energy} {count} {level}");
+        }
+    }
+
+    #[test]
+    fn the_verdict_boundary_is_inclusive_at_the_audible_margin() {
+        assert!(verdict(-20.0, -54.0, -60.0).contains("barely hears"), "exactly 6 dB above the room");
+        assert!(verdict(-20.0, -53.9, -60.0).contains("Lower the volume"));
+    }
+
+    #[test]
+    fn the_verdict_reports_the_removed_and_remaining_decibels_rounded() {
+        let text = verdict(-20.0, -40.0, -60.0);
+        assert!(text.contains("removes 20 dB"), "{text}");
+        assert!(text.contains("still 20 dB above the room"), "{text}");
+    }
+
+    #[test]
+    fn the_verdict_handles_a_cancelled_level_below_the_room() {
+        assert!(verdict(-20.0, -70.0, -60.0).contains("barely hears"));
+    }
+
+    #[test]
+    fn the_test_sound_stays_within_the_i16_range_and_is_not_silent() {
+        let sound = test_sound();
+        assert!(sound.iter().all(|sample| *sample >= -32_767), "no sample below -32767");
+        assert!(sound.iter().any(|sample| sample.abs() > 1000));
+        assert!(sound.iter().any(|sample| *sample > 0) && sound.iter().any(|sample| *sample < 0));
+    }
+
+    #[test]
+    fn the_test_sound_is_the_same_on_every_run() {
+        assert_eq!(test_sound(), test_sound());
+    }
+
+    #[test]
+    fn the_test_sound_rises_and_falls_like_syllables() {
+        let sound = test_sound();
+        let rate = SAMPLE_RATE as usize;
+        // The envelope is zero at the start of each third of a second and peaks in the middle.
+        let window = rate / 60;
+        let energy = |start: usize| -> f64 {
+            sound[start..start + window].iter().map(|sample| f64::from(*sample).powi(2)).sum()
+        };
+        let trough = energy(0);
+        let peak = energy(rate / 6 - window / 2);
+        assert!(peak > trough * 10.0, "peak {peak} trough {trough}");
+    }
 }

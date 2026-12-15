@@ -49,7 +49,7 @@ Drawing (visible to the user, not in your pictures)
 
 # Which app has the keyboard
 Keys and text go to the frontmost app, whatever you meant them for. Every result tells you which app is frontmost.
-- To switch apps use `open APP NAME`. It brings the app to the front, starting it if needed, and waits for it.
+- To switch apps use `open APP NAME`. It brings the app to the front, starting it if needed, and waits for it. It only knows apps in the Applications folders; for anything else use `hotkey spotlight`.
 - After `open`, end the call. Look at the result and the new picture, and only then type or press keys.
 - Before `text` or `press`, be sure the frontmost app is the one you intend. If it is not, do not type.
 - Never type into a terminal or a chat window unless the user asked you to.

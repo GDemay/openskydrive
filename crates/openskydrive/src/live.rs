@@ -123,9 +123,11 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
     let bounds = CGDisplay::main().bounds();
     let (width, height) =
         osd_capture::picture_size(bounds.size.width, bounds.size.height, options.picture_width);
-    match session_log::start() {
-        Ok(path) => tracing::info!(path = %path.display(), "session log"),
-        Err(error) => tracing::warn!(%error, "no session log will be written"),
+    if !options.no_log {
+        match session_log::start() {
+            Ok(path) => tracing::info!(path = %path.display(), "session log"),
+            Err(error) => tracing::warn!(%error, "no session log will be written"),
+        }
     }
     session_log::record(
         "start",
@@ -868,8 +870,11 @@ impl Worker {
         }
         if let Command::Open(name) = command {
             // Allowed even when a protected app is in front: it is the way out of one.
-            if self.is_stale(turn) {
+            if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
                 return Err(batch::INTERRUPTED.to_owned());
+            }
+            if self.shared.has_person_typed.load(Ordering::SeqCst) {
+                return Err(batch::PERSON_TYPED.to_owned());
             }
             let app = runner::open_app(name)?;
             log.add_note(&format!("Opened: the frontmost app is now {app}."));

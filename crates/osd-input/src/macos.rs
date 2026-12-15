@@ -23,6 +23,7 @@ unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn CGPreflightPostEventAccess() -> bool;
     fn CGRequestPostEventAccess() -> bool;
+    fn CGEventTapEnable(tap: *mut std::ffi::c_void, enable: bool);
 }
 
 /// True when this process is trusted for Accessibility (reading other apps' interfaces).
@@ -74,12 +75,26 @@ pub struct KeyMonitor {
 /// without Accessibility or Input Monitoring permission.
 pub fn monitor_keys(on_key: impl Fn(PersonKey) + Send + 'static) -> Result<KeyMonitor, InputError> {
     let watch = Mutex::new(KeyWatch::default());
+    // The tap's port, filled in once the tap exists, so the callback can switch it back on.
+    let port = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let callback_port = std::sync::Arc::clone(&port);
     let tap = CGEventTap::new(
         CGEventTapLocation::Session,
         CGEventTapPlacement::HeadInsertEventTap,
         CGEventTapOptions::ListenOnly,
         vec![CGEventType::KeyDown],
         move |_, event_type, event| {
+            if matches!(event_type, CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput) {
+                // macOS switches a tap off when it thinks it is slow. Without this the stop
+                // gesture would quietly stop working for the rest of the session.
+                let address = callback_port.load(std::sync::atomic::Ordering::SeqCst);
+                if address != 0 {
+                    // SAFETY: the address is the tap's own mach port, stored below right after
+                    // the tap was created; the tap, and so the port, lives until the app exits.
+                    unsafe { CGEventTapEnable(address as *mut std::ffi::c_void, true) };
+                }
+                return CallbackResult::Keep;
+            }
             if matches!(event_type, CGEventType::KeyDown) {
                 let key = KeyDown {
                     // Key codes are small; anything else cannot be Escape and reads as "a key".
@@ -105,6 +120,10 @@ pub fn monitor_keys(on_key: impl Fn(PersonKey) + Send + 'static) -> Result<KeyMo
     // SAFETY: `kCFRunLoopCommonModes` is a constant CoreFoundation string that lives for the
     // whole process; reading it has no preconditions.
     CFRunLoop::get_current().add_source(&source, unsafe { kCFRunLoopCommonModes });
+    {
+        use core_foundation::base::TCFType;
+        port.store(tap.mach_port().as_concrete_TypeRef() as usize, std::sync::atomic::Ordering::SeqCst);
+    }
     tap.enable();
     Ok(KeyMonitor { _tap: tap })
 }

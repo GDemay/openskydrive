@@ -157,4 +157,77 @@ mod tests {
     fn recording_without_a_session_does_nothing() {
         record("note", "nothing is open in tests");
     }
+
+    #[test]
+    fn leap_days_are_counted_for_2024_and_not_for_2100() {
+        // 2024-02-29 00:00:00 UTC and the first moment of March.
+        assert_eq!(utc_stamp(1_709_164_800), "20240229-000000Z");
+        assert_eq!(utc_stamp(1_709_251_200), "20240301-000000Z");
+        // 2100 is not a leap year: Feb 28 is followed by Mar 1.
+        assert_eq!(utc_stamp(4_107_456_000), "21000228-000000Z");
+        assert_eq!(utc_stamp(4_107_542_400), "21000301-000000Z");
+        // 2000 is a leap year (divisible by 400).
+        assert_eq!(utc_stamp(951_868_800), "20000301-000000Z");
+    }
+
+    #[test]
+    fn stamps_roll_over_year_boundaries() {
+        assert_eq!(utc_stamp(1_704_067_199), "20231231-235959Z");
+        assert_eq!(utc_stamp(1_704_067_200), "20240101-000000Z");
+        assert_eq!(utc_stamp(86_399), "19700101-235959Z");
+        assert_eq!(utc_stamp(86_400), "19700102-000000Z");
+    }
+
+    #[test]
+    fn civil_dates_match_known_day_counts() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(59), (1970, 3, 1));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+    }
+
+    #[test]
+    fn stamps_sort_in_time_order_as_text() {
+        assert!(utc_stamp(1_000_000_000) < utc_stamp(1_700_000_000));
+        assert!(utc_stamp(86_399) < utc_stamp(86_400));
+    }
+
+    #[test]
+    fn the_largest_second_count_does_not_overflow() {
+        assert_eq!(utc_stamp(u64::MAX).len(), "584554051223-11-09-070615Z".len() - 2);
+    }
+
+    #[test]
+    fn an_empty_detail_still_makes_one_line() {
+        let line = format_entry(0.0, "note", "");
+        assert!(line.starts_with("    0.000  note"));
+        assert_eq!(line.matches('\n').count(), 1);
+    }
+
+    #[test]
+    fn trailing_whitespace_and_control_characters_in_detail_are_trimmed() {
+        let line = format_entry(2.0, "you", "hello \t\r\n");
+        assert_eq!(line, "    2.000  you        hello\n");
+    }
+
+    #[test]
+    fn a_long_kind_is_not_cut_and_unicode_is_kept() {
+        let line = format_entry(12.3456, "a-very-long-kind", "caf\u{e9} \u{1f600}");
+        assert_eq!(line, "   12.346  a-very-long-kind caf\u{e9} \u{1f600}\n");
+    }
+
+    #[test]
+    fn the_detail_limit_counts_characters_not_bytes() {
+        let line = format_entry(0.0, "note", &"\u{e9}".repeat(MAX_DETAIL_CHARS + 5));
+        assert_eq!(line.matches('\u{e9}').count(), MAX_DETAIL_CHARS);
+    }
+
+    #[test]
+    fn pruning_nothing_from_an_empty_list_or_with_zero_kept() {
+        assert!(files_to_prune(&[], 30).is_empty());
+        let names: Vec<String> = vec!["b".to_owned(), "a".to_owned()];
+        assert_eq!(files_to_prune(&names, 0), names.as_slice());
+        assert_eq!(files_to_prune(&names, 1), ["a".to_owned()]);
+        assert!(files_to_prune(&names, usize::MAX).is_empty());
+    }
 }

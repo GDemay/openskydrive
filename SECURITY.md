@@ -8,12 +8,16 @@ this before running it on a machine that matters.
 While a session runs, the app sends to the model provider (OpenAI today):
 
 - your microphone audio,
-- pictures of your main display,
+- pictures of your main display: after each batch of actions, when you start speaking, and
+  whenever the screen changes by itself (checked every 3 seconds; `--watch-seconds 0` turns
+  that off),
 - the text outline of the frontmost app when the model asks for it.
 
 Nothing is sent anywhere else. The app keeps a log of each session on your Mac, in
 `~/Library/Logs/OpenSkyDrive` (the newest 30). It holds what was said and which commands
-ran. Text the model typed is recorded only as a length. Pictures and audio are not stored.
+ran. Text the model typed is recorded only as a length, but what you say is recorded as the
+service transcribed it, so anything you dictate is in the log. `--no-log` turns the log off.
+Pictures and audio are not stored.
 
 ## What the model can do
 
@@ -24,7 +28,8 @@ Anything you can do with a mouse and keyboard. The guards that exist:
 - Speaking, pressing Escape twice, pressing any key or moving the mouse stops the running
   batch and releases every held key and button.
 - The model has no shell, file or network tool of its own. The one command that starts a
-  program, `open`, only accepts the plain name of an installed app.
+  program, `open`, only accepts the plain name of an app in the system's or your own
+  Applications folders. That still includes Terminal.
 - Every result tells the model which app is frontmost, and it is instructed not to type
   until the app it means is in front.
 

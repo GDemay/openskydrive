@@ -121,7 +121,8 @@ Coordinates are pixels in the picture the model sees, origin at the top left.
   is frontmost, and those apps' windows are left out of every picture.
 - Speaking, Escape twice, moving the mouse or pressing a key stops the running batch.
 - A failed command skips the rest of its batch and releases all held keys and buttons.
-- Typed text is recorded in logs only as a length.
+- Text the assistant types is recorded in logs only as a length. What you say is recorded as
+  transcribed; `--no-log` turns the session log off.
 - Your screen and microphone audio go to the model provider while a session runs.
 
 This is not a sandbox: the model can click and type anywhere else on your Mac, and text on

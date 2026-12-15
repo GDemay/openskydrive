@@ -87,6 +87,15 @@ pub fn text_item(text: &str) -> Value {
     })
 }
 
+/// Adds background the model should know but that nobody said to it just now. It is sent
+/// as a system message so it never carries the user's authority.
+pub fn context_item(text: &str) -> Value {
+    json!({
+        "type": "conversation.item.create",
+        "item": { "type": "message", "role": "system", "content": [{ "type": "input_text", "text": text }] },
+    })
+}
+
 /// Returns the result of a tool call.
 pub fn call_output(call_id: &str, report: &str) -> Value {
     json!({

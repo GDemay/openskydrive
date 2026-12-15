@@ -821,4 +821,97 @@ mod tests {
         assert_eq!(parse_batch("  \n\t\n").expect("blank batch"), Vec::<Command>::new());
         assert_eq!(parse_batch("text  a\r\nclick\r\n").expect("crlf").len(), 2);
     }
+
+    #[test]
+    fn open_accepts_unicode_app_names() {
+        assert_eq!(
+            parse("open Caf\u{e9} \u{65e5}\u{672c}\u{8a9e}"),
+            Command::Open("Caf\u{e9} \u{65e5}\u{672c}\u{8a9e}".to_owned())
+        );
+    }
+
+    #[test]
+    fn open_counts_characters_not_bytes_at_the_limit() {
+        let exactly_eighty = "\u{e9}".repeat(80);
+        assert_eq!(parse(&format!("open {exactly_eighty}")), Command::Open(exactly_eighty));
+        assert!(is_usage_error(&format!("open {}", "\u{e9}".repeat(81)), "open"));
+        let eighty_ascii = "a".repeat(80);
+        assert_eq!(parse(&format!("open {eighty_ascii}")), Command::Open(eighty_ascii));
+    }
+
+    #[test]
+    fn open_trims_surrounding_whitespace_but_not_inside() {
+        assert_eq!(parse("open \t Safari \t"), Command::Open("Safari".to_owned()));
+        assert_eq!(parse("open Google  Chrome"), Command::Open("Google  Chrome".to_owned()));
+        assert_eq!(parse("open Safari\r\n"), Command::Open("Safari".to_owned()));
+    }
+
+    #[test]
+    fn open_rejects_control_characters_inside_the_name() {
+        for bad in [
+            "open Sa\tfari",
+            "open Sa\u{0}fari",
+            "open Sa\u{1b}fari",
+            "open Sa\u{7f}fari",
+            "open Sa\u{85}fari",
+        ] {
+            assert!(is_usage_error(bad, "open"), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn open_rejects_path_and_option_lookalikes() {
+        for bad in
+            ["open --args", "open -", "open .", "open ~", "open C:\\x", "open a\\b", "open a/b", "open   "]
+        {
+            assert!(is_usage_error(bad, "open"), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn open_keeps_option_words_after_the_first_character_as_part_of_the_name() {
+        // The whole text stays one app name; the caller must pass it as a single argument.
+        assert_eq!(parse("open Safari --args x"), Command::Open("Safari --args x".to_owned()));
+        assert_eq!(parse("open Safari -a"), Command::Open("Safari -a".to_owned()));
+    }
+
+    #[test]
+    fn open_is_case_insensitive_in_the_verb_only() {
+        assert_eq!(parse("OpEn SaFaRi"), Command::Open("SaFaRi".to_owned()));
+    }
+
+    #[test]
+    fn zoom_accepts_spaces_zero_and_decimals() {
+        assert_eq!(parse("zoom 0,0"), Command::Zoom(Point::new(0.0, 0.0)));
+        assert_eq!(parse("zoom  10.5 , 20 "), Command::Zoom(Point::new(10.5, 20.0)));
+        assert_eq!(parse("zoom\t1,2"), Command::Zoom(Point::new(1.0, 2.0)));
+        assert_eq!(parse("ZOOM 3,4"), Command::Zoom(Point::new(3.0, 4.0)));
+    }
+
+    #[test]
+    fn zoom_rejects_bad_coordinates() {
+        for bad in [
+            "zoom 5",
+            "zoom 1,2,3",
+            "zoom ,",
+            "zoom 1,",
+            "zoom ,2",
+            "zoom a,b",
+            "zoom NaN,1",
+            "zoom 1,inf",
+            "zoom -1,5",
+            "zoom 5,-1",
+            "zoom +5,5x",
+            "zoom 1 2",
+            "zoom 1e999,1",
+            "zoom 1,2 extra",
+        ] {
+            assert!(is_usage_error(bad, "zoom"), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn zoom_treats_a_negative_zero_as_zero() {
+        assert_eq!(parse("zoom -0,0"), Command::Zoom(Point::new(0.0, 0.0)));
+    }
 }

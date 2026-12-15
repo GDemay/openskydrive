@@ -127,4 +127,69 @@ mod tests {
         let second = start + Duration::from_millis(100);
         assert_eq!(watch.on_key_down(physical(ESCAPE_KEY_CODE), second), Some(PersonKey::Stop));
     }
+
+    #[test]
+    fn a_second_escape_exactly_at_the_window_is_a_stop() {
+        let mut watch = KeyWatch::default();
+        let start = Instant::now();
+        watch.on_key_down(physical(ESCAPE_KEY_CODE), start);
+        let second = start + STOP_GESTURE_WINDOW;
+        assert_eq!(watch.on_key_down(physical(ESCAPE_KEY_CODE), second), Some(PersonKey::Stop));
+    }
+
+    #[test]
+    fn a_second_escape_one_nanosecond_past_the_window_is_not_a_stop() {
+        let mut watch = KeyWatch::default();
+        let start = Instant::now();
+        watch.on_key_down(physical(ESCAPE_KEY_CODE), start);
+        let second = start + STOP_GESTURE_WINDOW + Duration::from_nanos(1);
+        assert_eq!(watch.on_key_down(physical(ESCAPE_KEY_CODE), second), Some(PersonKey::Pressed));
+    }
+
+    #[test]
+    fn a_repeated_escape_between_presses_is_ignored() {
+        let mut watch = KeyWatch::default();
+        let start = Instant::now();
+        watch.on_key_down(physical(ESCAPE_KEY_CODE), start);
+        let repeat = KeyDown { key_code: ESCAPE_KEY_CODE, is_synthetic: false, is_repeat: true };
+        assert_eq!(watch.on_key_down(repeat, start + Duration::from_millis(100)), None);
+        let second = start + Duration::from_millis(200);
+        assert_eq!(watch.on_key_down(physical(ESCAPE_KEY_CODE), second), Some(PersonKey::Stop));
+    }
+
+    #[test]
+    fn a_repeat_that_is_also_synthetic_is_ignored() {
+        let mut watch = KeyWatch::default();
+        let both = KeyDown { key_code: A_KEY, is_synthetic: true, is_repeat: true };
+        assert_eq!(watch.on_key_down(both, Instant::now()), None);
+    }
+
+    #[test]
+    fn time_going_backwards_counts_as_a_quick_second_escape() {
+        let mut watch = KeyWatch::default();
+        let start = Instant::now() + Duration::from_secs(10);
+        watch.on_key_down(physical(ESCAPE_KEY_CODE), start);
+        let earlier = start - Duration::from_secs(5);
+        assert_eq!(watch.on_key_down(physical(ESCAPE_KEY_CODE), earlier), Some(PersonKey::Stop));
+    }
+
+    #[test]
+    fn two_escapes_at_the_same_instant_stop() {
+        let mut watch = KeyWatch::default();
+        let now = Instant::now();
+        watch.on_key_down(physical(ESCAPE_KEY_CODE), now);
+        assert_eq!(watch.on_key_down(physical(ESCAPE_KEY_CODE), now), Some(PersonKey::Stop));
+    }
+
+    #[test]
+    fn the_window_is_measured_from_the_previous_escape_not_the_first() {
+        let mut watch = KeyWatch::default();
+        let start = Instant::now();
+        watch.on_key_down(physical(ESCAPE_KEY_CODE), start);
+        // Late: starts a new gesture at +700.
+        let late = start + Duration::from_millis(700);
+        watch.on_key_down(physical(ESCAPE_KEY_CODE), late);
+        let third = late + Duration::from_millis(600);
+        assert_eq!(watch.on_key_down(physical(ESCAPE_KEY_CODE), third), Some(PersonKey::Stop));
+    }
 }

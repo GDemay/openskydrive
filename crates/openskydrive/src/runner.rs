@@ -118,17 +118,24 @@ const OPEN_SETTLE: Duration = Duration::from_millis(400);
 /// # Errors
 /// Returns a message for the model when no such app exists or it does not come forward.
 pub fn open_app(name: &str) -> Result<String, String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let Some(app) =
+        crate::batch::app_locations(name, home.as_deref()).into_iter().find(|place| place.is_dir())
+    else {
+        return Err(format!("there is no app named `{name}` in the Applications folders"));
+    };
     let front = || osd_inspect::macos::frontmost_app().map(|app| app.name);
     let before = front();
     let status = std::process::Command::new("/usr/bin/open")
-        .args(["-a", name])
+        .arg("-a")
+        .arg(&app)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .map_err(|error| format!("could not run the system's open tool: {error}"))?;
     if !status.success() {
-        return Err(format!("there is no app named `{name}`"));
+        return Err(format!("`{name}` could not be opened"));
     }
     let deadline = std::time::Instant::now() + OPEN_TIMEOUT;
     loop {

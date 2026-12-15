@@ -149,6 +149,10 @@ pub const ZOOM_FACTOR: f64 = 3.0;
 /// [`ZOOM_FACTOR`]th of each side, centred on the point and moved to stay inside the picture.
 pub fn zoom_region(x: f64, y: f64, width: f64, height: f64) -> Region {
     let (region_width, region_height) = (width / ZOOM_FACTOR, height / ZOOM_FACTOR);
+    // A point that is not a number is read as the picture's centre; an infinite one is
+    // clamped to the nearest edge like any other point outside the picture.
+    let x = if x.is_nan() { width / 2.0 } else { x };
+    let y = if y.is_nan() { height / 2.0 } else { y };
     let left = (x - region_width / 2.0).clamp(0.0, (width - region_width).max(0.0));
     let top = (y - region_height / 2.0).clamp(0.0, (height - region_height).max(0.0));
     Region { left, top, right: left + region_width, bottom: top + region_height }
@@ -266,5 +270,163 @@ mod tests {
         assert!(thumbnail(&[0; 64], layout(4, 4)).is_empty());
         let short_rows = PixelLayout { width: 640, height: 400, bytes_per_row: 100, bytes_per_pixel: 4 };
         assert!(thumbnail(&vec![0; 640 * 400 * 4], short_rows).is_empty());
+    }
+
+    fn uniform(
+        width: usize,
+        height: usize,
+        bytes_per_row: usize,
+        bytes_per_pixel: usize,
+        value: u8,
+    ) -> (Vec<u8>, PixelLayout) {
+        let layout = PixelLayout { width, height, bytes_per_row, bytes_per_pixel };
+        (vec![value; bytes_per_row * (height - 1) + width * bytes_per_pixel], layout)
+    }
+
+    #[test]
+    fn the_smallest_picture_that_fits_gives_a_thumbnail() {
+        let (pixels, layout) = uniform(THUMBNAIL_COLUMNS, THUMBNAIL_ROWS, THUMBNAIL_COLUMNS * 4, 4, 90);
+        let cells = thumbnail(&pixels, layout);
+        assert_eq!(cells.len(), THUMBNAIL_COLUMNS * THUMBNAIL_ROWS);
+        assert!(cells.iter().all(|cell| *cell == 90));
+    }
+
+    #[test]
+    fn a_picture_one_pixel_below_the_minimum_gives_no_thumbnail() {
+        let (pixels, layout) = uniform(THUMBNAIL_COLUMNS - 1, THUMBNAIL_ROWS, 400, 4, 1);
+        assert!(thumbnail(&pixels, layout).is_empty());
+        let (pixels, layout) = uniform(THUMBNAIL_COLUMNS, THUMBNAIL_ROWS - 1, 400, 4, 1);
+        assert!(thumbnail(&pixels, layout).is_empty());
+    }
+
+    #[test]
+    fn zero_sized_or_zero_depth_layouts_give_no_thumbnail() {
+        assert!(thumbnail(&[], layout(0, 0)).is_empty());
+        let zero_depth = PixelLayout { width: 64, height: 40, bytes_per_row: 0, bytes_per_pixel: 0 };
+        assert!(thumbnail(&[0; 4096], zero_depth).is_empty());
+    }
+
+    #[test]
+    fn the_exact_data_length_is_enough_and_one_byte_less_is_not() {
+        let (pixels, layout) = uniform(128, 80, 128 * 4 + 16, 4, 50);
+        assert_eq!(thumbnail(&pixels, layout).len(), THUMBNAIL_COLUMNS * THUMBNAIL_ROWS);
+        assert!(thumbnail(&pixels[..pixels.len() - 1], layout).is_empty());
+    }
+
+    #[test]
+    fn three_byte_pixels_average_their_colour_channels() {
+        let (mut pixels, layout) = uniform(64, 40, 64 * 3, 3, 0);
+        for pixel in pixels.as_chunks_mut::<3>().0.iter_mut() {
+            pixel.copy_from_slice(&[30, 60, 90]);
+        }
+        let cells = thumbnail(&pixels, layout);
+        assert!(cells.iter().all(|cell| *cell == 60));
+    }
+
+    #[test]
+    fn one_byte_pixels_are_used_as_they_are() {
+        let (pixels, layout) = uniform(64, 40, 64, 1, 200);
+        let cells = thumbnail(&pixels, layout);
+        assert_eq!(cells.len(), THUMBNAIL_COLUMNS * THUMBNAIL_ROWS);
+        assert!(cells.iter().all(|cell| *cell == 200));
+    }
+
+    #[test]
+    fn the_fourth_byte_of_a_pixel_is_ignored() {
+        let (mut pixels, layout) = uniform(64, 40, 64 * 4, 4, 0);
+        for pixel in pixels.as_chunks_mut::<4>().0.iter_mut() {
+            pixel.copy_from_slice(&[10, 10, 10, 255]);
+        }
+        assert!(thumbnail(&pixels, layout).iter().all(|cell| *cell == 10));
+    }
+
+    #[test]
+    fn padding_at_the_end_of_each_row_is_never_sampled() {
+        let (width, height, bytes_per_row) = (64, 40, 64 * 4 + 32);
+        let mut pixels = vec![255_u8; bytes_per_row * height];
+        for row in 0..height {
+            pixels[row * bytes_per_row..row * bytes_per_row + width * 4].fill(20);
+        }
+        let layout = PixelLayout { width, height, bytes_per_row, bytes_per_pixel: 4 };
+        assert!(thumbnail(&pixels, layout).iter().all(|cell| *cell == 20));
+    }
+
+    #[test]
+    fn a_row_stride_smaller_than_the_row_gives_no_thumbnail() {
+        let layout = PixelLayout { width: 64, height: 40, bytes_per_row: 64 * 4 - 1, bytes_per_pixel: 4 };
+        assert!(thumbnail(&vec![0; 64 * 4 * 40], layout).is_empty());
+    }
+
+    #[test]
+    fn a_bright_pixel_value_does_not_overflow_the_average() {
+        let (pixels, layout) = uniform(64, 40, 64 * 4, 4, 255);
+        assert!(thumbnail(&pixels, layout).iter().all(|cell| *cell == 255));
+    }
+
+    #[test]
+    fn the_changed_share_boundary_is_exact() {
+        let cells = THUMBNAIL_COLUMNS * THUMBNAIL_ROWS;
+        // 1.5% of 2560 cells is 38.4, so 38 changed cells stay below and 39 reach it.
+        let mut after = vec![100_u8; cells];
+        after[..38].fill(200);
+        assert!(!has_changed(&vec![100; cells], &after));
+        after[38] = 200;
+        assert!(has_changed(&vec![100; cells], &after));
+    }
+
+    #[test]
+    fn a_cell_moving_exactly_the_threshold_is_not_changed_in_either_direction() {
+        let cells = 100;
+        assert!(!has_changed(&vec![100; cells], &vec![100 - CELL_THRESHOLD; cells]));
+        assert!(has_changed(&vec![100; cells], &vec![100 - CELL_THRESHOLD - 1; cells]));
+        assert!(has_changed(&vec![0; cells], &vec![255; cells]));
+    }
+
+    #[test]
+    fn mismatched_or_empty_thumbnails_count_as_changed() {
+        assert!(has_changed(&[], &[]));
+        assert!(has_changed(&[1, 2, 3], &[1, 2]));
+        assert!(has_changed(&[1], &[]));
+    }
+
+    #[test]
+    fn a_zoom_picture_smaller_than_a_region_stays_at_the_origin() {
+        let region = zoom_region(50.0, 50.0, 0.0, 0.0);
+        assert_eq!(region, Region { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 });
+        let tiny = zoom_region(1000.0, 1000.0, 3.0, 6.0);
+        assert_eq!(tiny, Region { left: 2.0, top: 4.0, right: 3.0, bottom: 6.0 });
+    }
+
+    #[test]
+    fn a_negative_picture_size_does_not_panic() {
+        let region = zoom_region(0.0, 0.0, -30.0, -30.0);
+        assert_eq!(region.left, 0.0);
+        assert_eq!(region.top, 0.0);
+    }
+
+    #[test]
+    fn nan_inputs_to_zoom_do_not_panic() {
+        let _ = zoom_region(f64::NAN, f64::NAN, 1200.0, 900.0);
+        let _ = zoom_region(1.0, 1.0, f64::NAN, f64::NAN);
+        let _ = zoom_region(f64::INFINITY, f64::NEG_INFINITY, 1200.0, 900.0);
+    }
+
+    #[test]
+    fn a_nan_zoom_point_gives_a_finite_region() {
+        let region = zoom_region(f64::NAN, 10.0, 1200.0, 900.0);
+        assert!(region.left.is_finite() && region.right.is_finite());
+    }
+
+    #[test]
+    fn an_infinite_zoom_point_is_clamped_inside_the_picture() {
+        let region = zoom_region(f64::INFINITY, f64::NEG_INFINITY, 1200.0, 900.0);
+        assert_eq!(region, Region { left: 800.0, top: 0.0, right: 1200.0, bottom: 300.0 });
+    }
+
+    #[test]
+    fn the_region_always_has_the_zoom_proportions() {
+        let region = zoom_region(300.0, 200.0, 900.0, 600.0);
+        assert_eq!(region.right - region.left, 300.0);
+        assert_eq!(region.bottom - region.top, 200.0);
     }
 }
