@@ -105,7 +105,7 @@ fn picture_geometry(picture_width: Option<f64>) -> PictureGeometry {
 }
 
 /// How long an opened app may take to come to the front.
-const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 /// Time for the app's window to appear once it is in front.
 const OPEN_SETTLE: Duration = Duration::from_millis(400);
 
@@ -124,8 +124,9 @@ pub fn open_app(name: &str) -> Result<String, String> {
     else {
         return Err(format!("there is no app named `{name}` in the Applications folders"));
     };
-    let front = || osd_inspect::macos::frontmost_app().map(|app| app.name);
-    let before = front();
+    let Some(wanted) = osd_inspect::macos::bundle_id_at(&app) else {
+        return Err(format!("`{name}` could not be identified as an app"));
+    };
     let status = std::process::Command::new("/usr/bin/open")
         .arg("-a")
         .arg(&app)
@@ -139,14 +140,17 @@ pub fn open_app(name: &str) -> Result<String, String> {
     }
     let deadline = std::time::Instant::now() + OPEN_TIMEOUT;
     loop {
-        let now = front();
-        if crate::batch::has_app_come_forward(name, before.as_deref(), now.as_deref()) {
+        let now = osd_inspect::macos::frontmost_app();
+        if crate::batch::is_app_in_front(&wanted, now.as_ref().and_then(|app| app.bundle_id.as_deref())) {
             std::thread::sleep(OPEN_SETTLE);
-            return Ok(front().or(now).unwrap_or_else(|| name.to_owned()));
+            return Ok(now.map_or_else(|| name.to_owned(), |app| app.name));
         }
         if std::time::Instant::now() >= deadline {
-            let current = now.unwrap_or_else(|| "unknown".to_owned());
-            return Err(format!("`{name}` did not come to the front; the frontmost app is still {current}"));
+            let current = now.map_or_else(|| "unknown".to_owned(), |app| app.name);
+            return Err(format!(
+                "`{name}` is still starting and is not in front yet; the frontmost app is {current}. \
+                 Wait, then check a new picture before typing, because it may come forward at any moment"
+            ));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -263,10 +267,8 @@ impl Worker {
         }
         if let Command::Open(name) = command {
             if self.executor.is_some() {
-                match open_app(name) {
-                    Ok(app) => tracing::info!(app, "opened"),
-                    Err(error) => tracing::error!(error, "open failed"),
-                }
+                let app = open_app(name).map_err(InputError::Other)?;
+                tracing::info!(app, "opened");
             }
             return Ok(());
         }

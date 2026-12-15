@@ -36,8 +36,6 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 /// Time for the screen to settle after the last command before the follow-up picture.
 const SETTLE: Duration = Duration::from_millis(350);
-/// How long the service may take to accept the session's configuration.
-const READY_TIMEOUT: Duration = Duration::from_secs(20);
 /// A connection that lasted at least this long counts as having worked; one that ended
 /// sooner counts as a failed attempt.
 const HEALTHY_CONNECTION: Duration = Duration::from_secs(30);
@@ -152,7 +150,6 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
         .context("there is no screen to draw the overlay on")?;
 
     let (inputs, engine_inputs) = unbounded_channel();
-    let (engine_events, events) = unbounded_channel();
     let shared = Arc::new(Shared {
         has_person_typed: AtomicBool::new(false),
         is_executing: AtomicBool::new(false),
@@ -182,17 +179,17 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
             voice: options.voice.clone(),
         },
         max_session: (options.session_minutes > 0.0)
-            .then(|| Duration::from_secs_f64((options.session_minutes * 60.0).clamp(10.0, 59.0 * 60.0))),
+            .then(|| Duration::from_secs_f64((options.session_minutes * 60.0).clamp(10.0, 55.0 * 60.0))),
     };
     spawn_network(
         config,
         engine_inputs,
-        engine_events,
+        // A scripted run has nobody to ask again, so it ends with an error instead.
+        !options.exit_when_idle,
         Arc::clone(&executor),
         Arc::clone(&shared.cancel),
         signals.clone(),
     );
-    exit_unless_ready_in_time(Arc::clone(&is_ready));
 
     let (work, work_queue) = mpsc::channel();
     let worker = Worker {
@@ -217,7 +214,6 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
         is_reply_active: false,
         is_reply_interrupted: false,
     };
-    forward_engine_events(events, signals.clone());
     let menu_executor = Arc::clone(&conductor.executor);
     let menu_cancel = Arc::clone(&conductor.shared.cancel);
     std::thread::spawn(move || conductor.run(signal_queue));
@@ -359,24 +355,13 @@ fn spawn_screen_watch(
     });
 }
 
-/// Passes the model's events on to the conductor.
-fn forward_engine_events(mut events: UnboundedReceiver<EngineEvent>, signals: mpsc::Sender<Signal>) {
-    std::thread::spawn(move || {
-        while let Some(event) = events.blocking_recv() {
-            if signals.send(Signal::Engine(event)).is_err() {
-                return;
-            }
-        }
-    });
-}
-
 /// Runs the connection on its own thread. When a session ends by itself (the service's
 /// time limit, a dropped network) a new one is started on the same channels; the process
 /// exits when the app closes its side or the connection keeps failing.
 fn spawn_network(
     config: RealtimeConfig,
     mut inputs: UnboundedReceiver<EngineInput>,
-    events: UnboundedSender<EngineEvent>,
+    should_renew: bool,
     executor: SharedExecutor,
     cancel: Arc<AtomicBool>,
     signals: mpsc::Sender<Signal>,
@@ -401,8 +386,16 @@ fn spawn_network(
         let mut failures = 0_u32;
         loop {
             let started = Instant::now();
-            let result =
-                runtime.block_on(osd_engine::realtime::run_session(config.clone(), &mut inputs, &events));
+            // Events go straight into the conductor's queue, so everything a session sent is
+            // ahead of the notice that it ended.
+            let event_signals = signals.clone();
+            let mut on_event = move |event| event_signals.send(Signal::Engine(event)).is_ok();
+            let result = runtime.block_on(osd_engine::realtime::run_session(
+                config.clone(),
+                &mut inputs,
+                &mut on_event,
+            ));
+            let is_planned = matches!(result, Ok(SessionEnd::TimeLimit));
             let reason = match result {
                 Ok(SessionEnd::InputsClosed) => {
                     session_log::record("end", "the app closed the session");
@@ -413,7 +406,7 @@ fn spawn_network(
                 Ok(SessionEnd::ServerClosed) => "the service closed the connection".to_owned(),
                 Err(error) => error.to_string(),
             };
-            if started.elapsed() >= HEALTHY_CONNECTION {
+            if is_planned || started.elapsed() >= HEALTHY_CONNECTION {
                 has_worked = true;
                 failures = 0;
             } else {
@@ -421,7 +414,11 @@ fn spawn_network(
             }
             // A session that never worked is a setup problem (a bad key, no network): retrying
             // would only delay the message.
-            let delay = if has_worked { batch::reconnect_delay(failures) } else { None };
+            let delay = match (should_renew, is_planned, has_worked) {
+                (false, _, _) | (true, false, false) => None,
+                (true, true, _) => Some(Duration::ZERO),
+                (true, false, true) => batch::reconnect_delay(failures),
+            };
             let Some(delay) = delay else {
                 session_log::record("error", &format!("session failed: {reason}"));
                 tracing::error!(reason, "session failed");
@@ -434,19 +431,6 @@ fn spawn_network(
             std::thread::sleep(delay);
             // What was queued for the old session means nothing to the new one.
             while inputs.try_recv().is_ok() {}
-        }
-    });
-}
-
-/// Exits if the service has not accepted the session's configuration in time, so a rejected
-/// setup never leaves a half-working session running.
-fn exit_unless_ready_in_time(is_ready: Arc<AtomicBool>) {
-    std::thread::spawn(move || {
-        std::thread::sleep(READY_TIMEOUT);
-        if !is_ready.load(Ordering::SeqCst) {
-            session_log::record("error", "the service did not accept the session in time");
-            tracing::error!("the service did not accept the session in time");
-            std::process::exit(1);
         }
     });
 }
@@ -750,7 +734,7 @@ impl Worker {
             let region =
                 osd_capture::zoom_region(point.x, point.y, self.geometry.width, self.geometry.height);
             let frame = self.capture_zoom(capturer, region)?;
-            log.add_note(&batch::zoom_note(region));
+            log.set_zoom_note(batch::zoom_note(region));
             Some(frame.jpeg)
         });
         let pointer = lock(&self.executor).pointer_in_picture().ok();

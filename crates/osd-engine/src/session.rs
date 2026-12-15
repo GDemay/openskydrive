@@ -6,7 +6,7 @@ use crate::line_stream::LineStream;
 use crate::protocol::{self, ServerEvent, SessionSettings};
 use crate::{EngineEvent, EngineInput};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// The service's error code for cancelling a reply that has already ended.
 const CANCEL_TOO_LATE: &str = "response_cancel_not_active";
@@ -27,6 +27,8 @@ struct OpenCall {
 pub struct Session {
     settings: SessionSettings,
     open_calls: HashMap<String, OpenCall>,
+    /// Calls whose commands were handed to the app and whose result has not come back.
+    awaiting_results: HashSet<String>,
     pictures: VecDeque<String>,
     next_picture: u64,
     is_response_active: bool,
@@ -39,11 +41,22 @@ pub struct Session {
 }
 
 impl Session {
+    /// True while the model is replying, a reply is on its way, or a batch of commands is
+    /// being sent or carried out. A session should not be ended while this holds.
+    pub fn is_busy(&self) -> bool {
+        self.is_response_active
+            || self.is_reply_requested
+            || self.is_reply_owed
+            || !self.open_calls.is_empty()
+            || !self.awaiting_results.is_empty()
+    }
+
     /// Creates the state for a new connection.
     pub fn new(settings: SessionSettings) -> Self {
         Self {
             settings,
             open_calls: HashMap::new(),
+            awaiting_results: HashSet::new(),
             pictures: VecDeque::new(),
             next_picture: 0,
             is_response_active: false,
@@ -59,6 +72,11 @@ impl Session {
             EngineInput::Audio(samples) => vec![protocol::audio_append(&samples)],
             EngineInput::Picture(jpeg) => self.picture(&jpeg),
             EngineInput::CallResult { call_id, report, picture, zoom, should_reply } => {
+                // A result for a call this connection never made belongs to an earlier
+                // session; the service would reject it.
+                if !self.awaiting_results.remove(&call_id) {
+                    return Vec::new();
+                }
                 let mut messages = vec![protocol::call_output(&call_id, &report)];
                 // The full picture first, so the enlarged one is the last thing the model sees.
                 for jpeg in [picture, zoom].into_iter().flatten() {
@@ -125,6 +143,7 @@ impl Session {
             ServerEvent::CallArgumentsDone { item_id } => match self.open_calls.remove(&item_id) {
                 Some(call) if call.is_ours => {
                     let is_complete = call.lines.is_done();
+                    self.awaiting_results.insert(call.call_id.clone());
                     (Vec::new(), vec![EngineEvent::CallFinished { call_id: call.call_id, is_complete }])
                 }
                 Some(call) => {
@@ -209,7 +228,14 @@ impl Session {
 mod tests {
     use super::*;
 
+    /// A session in which the model has already made the calls these tests answer.
     fn session() -> Session {
+        let mut session = fresh_session();
+        session.awaiting_results.extend(["c1", "c2", "stop"].map(str::to_owned));
+        session
+    }
+
+    fn fresh_session() -> Session {
         Session::new(SessionSettings { instructions: "x".to_owned(), voice: "marin".to_owned() })
     }
 
@@ -477,8 +503,52 @@ mod tests {
 mod reply_tests {
     use super::*;
 
+    /// A session in which the model has already made the calls these tests answer.
     fn session() -> Session {
+        let mut session = fresh_session();
+        session.awaiting_results.extend(["c1", "c2", "stop"].map(str::to_owned));
+        session
+    }
+
+    fn fresh_session() -> Session {
         Session::new(SessionSettings { instructions: "x".to_owned(), voice: "marin".to_owned() })
+    }
+
+    #[test]
+    fn a_result_for_a_call_of_an_earlier_session_is_dropped() {
+        let mut session = fresh_session();
+        let result = EngineInput::CallResult {
+            call_id: "old".to_owned(),
+            report: "ok".to_owned(),
+            picture: Some(vec![1]),
+            zoom: None,
+            should_reply: true,
+        };
+        assert!(session.outgoing(result).is_empty());
+        assert!(!session.is_busy());
+    }
+
+    #[test]
+    fn a_session_is_busy_from_the_request_until_the_result_is_answered() {
+        let mut session = fresh_session();
+        assert!(!session.is_busy());
+        session.outgoing(EngineInput::Text("go".to_owned()));
+        assert!(session.is_busy());
+        session.incoming(r#"{"type":"response.created"}"#);
+        session.incoming(r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"i1","call_id":"c9","name":"act"}}"#);
+        session.incoming(r#"{"type":"response.function_call_arguments.done","item_id":"i1"}"#);
+        session.incoming(r#"{"type":"response.done","response":{"status":"completed"}}"#);
+        // The reply is over, but the app is still carrying out the batch.
+        assert!(session.is_busy());
+        let result = EngineInput::CallResult {
+            call_id: "c9".to_owned(),
+            report: "ok".to_owned(),
+            picture: None,
+            zoom: None,
+            should_reply: false,
+        };
+        assert_eq!(session.outgoing(result).len(), 1);
+        assert!(!session.is_busy());
     }
 
     #[test]
@@ -633,6 +703,7 @@ mod reply_tests {
     fn the_enlarged_picture_is_never_evicted_by_its_own_result() {
         let mut session = session();
         for _ in 0..10 {
+            session.awaiting_results.insert("c1".to_owned());
             let messages = session.outgoing(result_with(Some(vec![1]), Some(vec![2]), false));
             let created = item_ids(&messages, "conversation.item.create");
             let deleted = item_ids(&messages, "conversation.item.delete");

@@ -50,6 +50,9 @@ pub enum InputError {
     /// Text or a hotkey was requested while something is held.
     #[error("Use release before {0} when keys or mouse buttons are held.")]
     ReleaseFirst(&'static str),
+    /// A step that is not a mouse or keyboard event failed; the text says what happened.
+    #[error("{0}")]
+    Other(String),
     /// The operating system refused to create or post an event.
     #[error("macOS could not create {0}.")]
     EventCreation(&'static str),

@@ -20,6 +20,11 @@ pub fn loggable(line: &str) -> String {
         Some((verb, rest)) if verb.eq_ignore_ascii_case("text") => {
             format!("text <{} characters>", rest.chars().count())
         }
+        // A line that is not a command is most likely the rest of some text the model broke
+        // over two lines, so it is as private as typed text.
+        _ if !trimmed.is_empty() && osd_command::parse_line(trimmed).is_err() => {
+            format!("<not a command, {} characters>", trimmed.chars().count())
+        }
         _ => trimmed.to_owned(),
     }
 }
@@ -170,16 +175,11 @@ pub fn app_locations(name: &str, home: Option<&std::path::Path>) -> Vec<std::pat
     folders.into_iter().map(|folder| folder.join(&bundle)).collect()
 }
 
-/// True when the app now in front is the one that was asked for, or at least a different
-/// one from before. App names differ from what people call them ("Code" for Visual Studio
-/// Code), so a change of app also counts.
-pub fn has_app_come_forward(requested: &str, before: Option<&str>, now: Option<&str>) -> bool {
-    let Some(now) = now.filter(|name| !name.trim().is_empty()) else { return false };
-    let (requested, current) = (requested.trim().to_lowercase(), now.to_lowercase());
-    if requested.is_empty() {
-        return false;
-    }
-    requested.contains(&current) || current.contains(&requested) || before != Some(now)
+/// True when the app in front is the one that was asked for. Bundle identifiers are
+/// compared, not names: "Mail" must not be satisfied by another app whose name contains it.
+pub fn is_app_in_front(wanted_bundle_id: &str, front_bundle_id: Option<&str>) -> bool {
+    !wanted_bundle_id.is_empty()
+        && front_bundle_id.is_some_and(|front| front.eq_ignore_ascii_case(wanted_bundle_id))
 }
 
 /// True when the pointer is no longer where the previous command left it.
@@ -195,6 +195,7 @@ pub struct CallLog {
     notes: String,
     expected_pointer: Option<Point>,
     zoom: Option<Point>,
+    zoom_note: Option<String>,
 }
 
 impl CallLog {
@@ -237,6 +238,12 @@ impl CallLog {
         self.zoom = Some(point);
     }
 
+    /// Says how to read the enlarged picture. Kept apart from the notes so a long `inspect`
+    /// outline can never push it out of the report.
+    pub fn set_zoom_note(&mut self, note: String) {
+        self.zoom_note = Some(note);
+    }
+
     /// The point an enlarged picture was asked for, if any.
     pub fn zoom(&self) -> Option<Point> {
         self.zoom
@@ -274,6 +281,10 @@ impl CallLog {
         } else {
             " No new picture is available, so earlier pictures may be out of date; do not act on their coordinates."
         });
+        if let Some(note) = &self.zoom_note {
+            report.push(' ');
+            report.push_str(note);
+        }
         if !self.notes.is_empty() {
             report.push_str("\n\n");
             report.push_str(&self.notes);
@@ -294,15 +305,6 @@ mod tests {
         assert_eq!(log.summary(), "1 commands ran.");
         log.fail("`text secret`: stopped");
         assert_eq!(log.summary(), "1 commands ran, then one failed.");
-    }
-
-    #[test]
-    fn an_app_has_come_forward_when_it_matches_or_the_front_app_changed() {
-        assert!(has_app_come_forward("Visual Studio Code", Some("Terminal"), Some("Code")));
-        assert!(has_app_come_forward("safari", Some("Safari"), Some("Safari")));
-        assert!(has_app_come_forward("Notes", Some("Terminal"), Some("Notes")));
-        assert!(!has_app_come_forward("Notes", Some("Terminal"), Some("Terminal")));
-        assert!(!has_app_come_forward("Notes", Some("Terminal"), None));
     }
 
     #[test]
@@ -383,11 +385,37 @@ mod tests {
     }
 
     #[test]
+    fn only_the_exact_app_counts_as_in_front() {
+        assert!(is_app_in_front("com.apple.mail", Some("com.apple.mail")));
+        assert!(is_app_in_front("com.apple.Safari", Some("com.apple.safari")));
+        assert!(!is_app_in_front("com.apple.mail", Some("ch.protonmail.desktop")));
+        assert!(!is_app_in_front("com.apple.Safari", Some("com.apple.SafariTechnologyPreview")));
+        assert!(!is_app_in_front("com.apple.mail", None));
+        assert!(!is_app_in_front("", Some("")));
+    }
+
+    #[test]
+    fn a_line_that_is_not_a_command_is_logged_only_as_a_length() {
+        assert_eq!(loggable("the account number is 1234"), "<not a command, 26 characters>");
+        assert_eq!(loggable("click 10,20"), "click 10,20");
+    }
+
+    #[test]
+    fn the_zoom_note_survives_a_full_notes_budget() {
+        let mut log = CallLog::default();
+        log.add_note(&"x".repeat(MAX_NOTES + 10));
+        log.set_zoom_note("The last picture is enlarged.".to_owned());
+        let report = log.report(None, true, Some("Notes"));
+        assert!(report.contains("The last picture is enlarged."));
+        assert!(report.find("enlarged") < report.find("xxxx"));
+    }
+
+    #[test]
     fn typed_text_is_not_logged() {
         assert_eq!(loggable("text 4111 1111"), "text <9 characters>");
         assert_eq!(loggable("  TEXT hi"), "text <2 characters>");
         assert_eq!(loggable("click 1,2"), "click 1,2");
-        assert_eq!(loggable("textual"), "textual");
+        assert_eq!(loggable("textual"), "<not a command, 7 characters>");
     }
 
     #[test]
@@ -443,31 +471,6 @@ mod tests {
         log.add_note(&"x".repeat(MAX_NOTES + 50));
         log.add_note("more");
         assert_eq!(log.notes.chars().count(), MAX_NOTES);
-    }
-
-    #[test]
-    fn an_empty_requested_name_never_counts_as_coming_forward() {
-        assert!(!has_app_come_forward("", Some("Terminal"), Some("Terminal")));
-        assert!(!has_app_come_forward("  ", Some("Terminal"), Some("Notes")));
-    }
-
-    #[test]
-    fn an_empty_front_app_name_does_not_count_as_coming_forward() {
-        assert!(!has_app_come_forward("Notes", Some("Terminal"), Some("")));
-    }
-
-    #[test]
-    fn app_names_are_compared_ignoring_case_including_unicode() {
-        assert!(has_app_come_forward("\u{c9}CRAN", Some("Terminal"), Some("\u{e9}cran")));
-        assert!(has_app_come_forward("Notes", Some("Notes"), Some("NOTES")));
-        assert!(!has_app_come_forward("\u{65e5}\u{672c}", Some("Terminal"), Some("Terminal")));
-        assert!(has_app_come_forward("\u{65e5}\u{672c}\u{8a9e}", Some("Terminal"), Some("\u{65e5}\u{672c}")));
-    }
-
-    #[test]
-    fn an_app_has_come_forward_when_nothing_was_in_front_before() {
-        assert!(has_app_come_forward("Notes", None, Some("Finder")));
-        assert!(!has_app_come_forward("Notes", None, None));
     }
 
     #[test]
@@ -542,7 +545,7 @@ mod tests {
 
     #[test]
     fn typed_text_is_not_logged_in_any_spelling() {
-        assert_eq!(loggable("text"), "text");
+        assert_eq!(loggable("text"), "<not a command, 4 characters>");
         assert_eq!(loggable("text "), "text <0 characters>");
         assert_eq!(loggable("text\thello"), "text <5 characters>");
         assert_eq!(loggable("text caf\u{e9}"), "text <4 characters>");
