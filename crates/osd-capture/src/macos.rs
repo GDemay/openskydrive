@@ -1,11 +1,12 @@
 //! Capture of the primary display through ScreenCaptureKit.
 
-use crate::{CaptureError, Frame, PixelLayout, picture_size, thumbnail};
+use crate::{CaptureError, Frame, PixelLayout, Region, picture_size, thumbnail};
 use block2::RcBlock;
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImageCompressionFactor};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGImage, CGMainDisplayID};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber};
 use objc2_screen_capture_kit::{
@@ -46,6 +47,8 @@ pub struct ScreenCapturer {
     is_hidden: HiddenApp,
     width: u32,
     height: u32,
+    /// Screen points per picture pixel.
+    points_per_pixel: f64,
 }
 
 impl ScreenCapturer {
@@ -68,7 +71,13 @@ impl ScreenCapturer {
             configuration.setShowsCursor(true);
             configuration
         };
-        Ok(Self { configuration, is_hidden, width, height })
+        Ok(Self {
+            configuration,
+            is_hidden,
+            width,
+            height,
+            points_per_pixel: display_width / f64::from(width),
+        })
     }
 
     /// Picture size in pixels.
@@ -84,6 +93,36 @@ impl ScreenCapturer {
     /// # Errors
     /// Returns an error when macOS fails, does not answer in time, or encoding fails.
     pub fn capture(&self) -> Result<Frame, CaptureError> {
+        self.capture_with(&self.configuration)
+    }
+
+    /// Takes an enlarged picture of `region` (in picture pixels). The result has the same
+    /// pixel size as a full picture, so the region appears larger and sharper.
+    ///
+    /// # Errors
+    /// As [`ScreenCapturer::capture`].
+    pub fn capture_region(&self, region: Region) -> Result<Frame, CaptureError> {
+        let scale = self.points_per_pixel;
+        let source = CGRect {
+            origin: CGPoint { x: region.left * scale, y: region.top * scale },
+            size: CGSize {
+                width: (region.right - region.left) * scale,
+                height: (region.bottom - region.top) * scale,
+            },
+        };
+        // SAFETY: plain property setters on a configuration object this function owns.
+        let configuration = unsafe {
+            let configuration = SCStreamConfiguration::new();
+            configuration.setSourceRect(source);
+            configuration.setWidth(self.width as usize);
+            configuration.setHeight(self.height as usize);
+            configuration.setShowsCursor(true);
+            configuration
+        };
+        self.capture_with(&configuration)
+    }
+
+    fn capture_with(&self, configuration: &SCStreamConfiguration) -> Result<Frame, CaptureError> {
         let (filter, _, _) = primary_display_filter(self.is_hidden)?;
         let (sender, receiver) = mpsc::channel();
         let handler = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
@@ -102,7 +141,7 @@ impl ScreenCapturer {
         unsafe {
             SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
                 &filter,
-                &self.configuration,
+                configuration,
                 Some(&handler),
             );
         }

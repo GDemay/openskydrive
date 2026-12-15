@@ -58,9 +58,10 @@ impl Session {
         match input {
             EngineInput::Audio(samples) => vec![protocol::audio_append(&samples)],
             EngineInput::Picture(jpeg) => self.picture(&jpeg),
-            EngineInput::CallResult { call_id, report, picture, should_reply } => {
+            EngineInput::CallResult { call_id, report, picture, zoom, should_reply } => {
                 let mut messages = vec![protocol::call_output(&call_id, &report)];
-                if let Some(jpeg) = picture {
+                // The full picture first, so the enlarged one is the last thing the model sees.
+                for jpeg in [picture, zoom].into_iter().flatten() {
                     messages.extend(self.picture(&jpeg));
                 }
                 if should_reply {
@@ -257,6 +258,7 @@ mod tests {
             call_id: "c1".to_owned(),
             report: "ok".to_owned(),
             picture: Some(vec![1]),
+            zoom: None,
             should_reply: true,
         };
         let messages = session.outgoing(result);
@@ -277,6 +279,7 @@ mod tests {
             call_id: "c1".to_owned(),
             report: "ok".to_owned(),
             picture: None,
+            zoom: None,
             should_reply: true,
         };
         assert_eq!(types(&session.outgoing(result)), vec!["conversation.item.create", "response.create"]);
@@ -284,6 +287,7 @@ mod tests {
             call_id: "c2".to_owned(),
             report: "interrupted".to_owned(),
             picture: None,
+            zoom: None,
             should_reply: false,
         };
         assert_eq!(types(&session.outgoing(quiet)), vec!["conversation.item.create"]);
@@ -413,6 +417,7 @@ mod tests {
             call_id: call_id.to_owned(),
             report: "ok".to_owned(),
             picture: None,
+            zoom: None,
             should_reply: true,
         };
         assert_eq!(types(&session.outgoing(result("c1"))), vec!["conversation.item.create"]);
@@ -510,6 +515,24 @@ mod reply_tests {
         // The owed reply is still requested when the running one ends.
         let (messages, _) = session.incoming(r#"{"type":"response.done","response":{"status":"completed"}}"#);
         assert_eq!(messages[0]["type"], "response.create");
+    }
+
+    #[test]
+    fn an_enlarged_picture_follows_the_full_one() {
+        let mut session = session();
+        let result = EngineInput::CallResult {
+            call_id: "c1".to_owned(),
+            report: "ok".to_owned(),
+            picture: Some(vec![1]),
+            zoom: Some(vec![2]),
+            should_reply: false,
+        };
+        let messages = session.outgoing(result);
+        let kinds: Vec<&str> =
+            messages.iter().filter_map(|message| message["item"]["type"].as_str()).collect();
+        assert_eq!(kinds, vec!["function_call_output", "message", "message"]);
+        assert_eq!(messages[1]["item"]["id"], "osd_picture_1");
+        assert_eq!(messages[2]["item"]["id"], "osd_picture_2");
     }
 
     #[test]

@@ -49,6 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     call_id,
                     report,
                     picture: None,
+                    zoom: None,
                     should_reply: true,
                 })?;
             }

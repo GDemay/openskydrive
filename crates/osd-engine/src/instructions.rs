@@ -38,6 +38,7 @@ Keyboard
 Other
 - `open APP NAME` brings an app to the front, for example `open Safari` or `open Visual Studio Code`.
 - `sleep MS` waits, for example `sleep 500` while something loads.
+- `zoom X,Y` gives you an enlarged, sharper picture of the area around a point, with the result. Use it before clicking a small target (a toolbar icon, a tab, a checkbox, a window button) or to read small text. The result explains how to turn a position in the enlarged picture back into full-picture coordinates.
 - `inspect` returns the frontmost app's interface as text, with each element's position. Use it to read small text or find a control exactly.
 
 Drawing (visible to the user, not in your pictures)

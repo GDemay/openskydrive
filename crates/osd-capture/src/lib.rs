@@ -129,6 +129,31 @@ fn round_to_even(value: f64) -> u32 {
     rounded - rounded % 2
 }
 
+/// A rectangle in picture pixels: left, top, right, bottom.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Region {
+    /// Left edge.
+    pub left: f64,
+    /// Top edge.
+    pub top: f64,
+    /// Right edge.
+    pub right: f64,
+    /// Bottom edge.
+    pub bottom: f64,
+}
+
+/// How many times larger a zoomed picture shows its area.
+pub const ZOOM_FACTOR: f64 = 3.0;
+
+/// The part of a `width` x `height` picture shown when zooming in on `(x, y)`: one
+/// [`ZOOM_FACTOR`]th of each side, centred on the point and moved to stay inside the picture.
+pub fn zoom_region(x: f64, y: f64, width: f64, height: f64) -> Region {
+    let (region_width, region_height) = (width / ZOOM_FACTOR, height / ZOOM_FACTOR);
+    let left = (x - region_width / 2.0).clamp(0.0, (width - region_width).max(0.0));
+    let top = (y - region_height / 2.0).clamp(0.0, (height - region_height).max(0.0));
+    Region { left, top, right: left + region_width, bottom: top + region_height }
+}
+
 /// Remembers the last picture the model was given, so pictures of an unchanged screen can
 /// be skipped.
 #[derive(Debug, Default)]
@@ -176,6 +201,16 @@ mod tests {
         assert_eq!(picture_size(1512.0, 982.0, 10).0, MIN_PICTURE_WIDTH);
         assert_eq!(picture_size(f64::NAN, 982.0, 1280), (MIN_PICTURE_WIDTH, MIN_PICTURE_WIDTH));
         assert_eq!(picture_size(0.0, 0.0, 1280), (MIN_PICTURE_WIDTH, MIN_PICTURE_WIDTH));
+    }
+
+    #[test]
+    fn a_zoom_region_is_centred_and_stays_inside() {
+        let centre = zoom_region(600.0, 300.0, 1200.0, 900.0);
+        assert_eq!(centre, Region { left: 400.0, top: 150.0, right: 800.0, bottom: 450.0 });
+        let corner = zoom_region(5.0, 895.0, 1200.0, 900.0);
+        assert_eq!(corner, Region { left: 0.0, top: 600.0, right: 400.0, bottom: 900.0 });
+        let beyond = zoom_region(5000.0, -20.0, 1200.0, 900.0);
+        assert_eq!(beyond, Region { left: 800.0, top: 0.0, right: 1200.0, bottom: 300.0 });
     }
 
     #[test]

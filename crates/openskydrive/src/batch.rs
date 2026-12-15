@@ -56,6 +56,21 @@ pub fn is_protected_bundle(bundle_id: &str) -> bool {
     is_protected_app(Some(bundle_id))
 }
 
+/// Tells the model how to read an enlarged picture: which part of the full picture it shows
+/// and how to turn a position in it back into full-picture coordinates.
+pub fn zoom_note(region: osd_capture::Region) -> String {
+    format!(
+        "The last picture is enlarged {factor:.0} times. It shows the part of the full picture from {left:.0},{top:.0} to {right:.0},{bottom:.0}. \
+         For a point at ZX,ZY in the enlarged picture, the full-picture position is X = {left:.0} + ZX / {factor:.0}, Y = {top:.0} + ZY / {factor:.0}. \
+         Commands always use full-picture coordinates.",
+        factor = osd_capture::ZOOM_FACTOR,
+        left = region.left,
+        top = region.top,
+        right = region.right,
+        bottom = region.bottom,
+    )
+}
+
 /// Decides which of the regular screen checks may send a picture. A screen that keeps
 /// changing (a video, a scrolling log) would otherwise send one on every check; after a few
 /// in a row only every third check may.
@@ -108,6 +123,7 @@ pub struct CallLog {
     failure: Option<String>,
     notes: String,
     expected_pointer: Option<Point>,
+    zoom: Option<Point>,
 }
 
 impl CallLog {
@@ -142,6 +158,17 @@ impl CallLog {
     /// Remembers where a command left the pointer.
     pub fn set_expected_pointer(&mut self, point: Point) {
         self.expected_pointer = Some(point);
+    }
+
+    /// Asks for an enlarged picture around `point` with the batch's result. The last request
+    /// in a batch wins.
+    pub fn request_zoom(&mut self, point: Point) {
+        self.zoom = Some(point);
+    }
+
+    /// The point an enlarged picture was asked for, if any.
+    pub fn zoom(&self) -> Option<Point> {
+        self.zoom
     }
 
     /// One line for the session log: how the batch ended, without any screen content.
@@ -225,6 +252,14 @@ mod tests {
         // A quiet check restores the full pace.
         pace.record(false);
         assert!(pace.may_send());
+    }
+
+    #[test]
+    fn the_zoom_note_gives_the_way_back_to_full_coordinates() {
+        let region = osd_capture::zoom_region(600.0, 300.0, 1200.0, 900.0);
+        let note = zoom_note(region);
+        assert!(note.contains("from 400,150 to 800,450"));
+        assert!(note.contains("X = 400 + ZX / 3, Y = 150 + ZY / 3"));
     }
 
     #[test]

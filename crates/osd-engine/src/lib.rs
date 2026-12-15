@@ -28,6 +28,8 @@ pub enum EngineInput {
         report: String,
         /// The screen after the commands ran.
         picture: Option<Vec<u8>>,
+        /// An enlarged picture of one area, when the batch asked for one.
+        zoom: Option<Vec<u8>>,
         /// Whether the model should reply now. False when the person interrupted and is
         /// already speaking, so their words decide what happens next.
         should_reply: bool,

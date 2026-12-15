@@ -639,6 +639,13 @@ impl Worker {
             log.fail(batch::INTERRUPTED);
             picture = None;
         }
+        let zoom = picture.as_ref().and(log.zoom()).and_then(|point| {
+            let region =
+                osd_capture::zoom_region(point.x, point.y, self.geometry.width, self.geometry.height);
+            let frame = self.capture_zoom(capturer, region)?;
+            log.add_note(&batch::zoom_note(region));
+            Some(frame.jpeg)
+        });
         let pointer = lock(&self.executor).pointer_in_picture().ok();
         let frontmost = osd_inspect::macos::frontmost_app().map(|app| app.name);
         session_log::record("front app", frontmost.as_deref().unwrap_or("unknown"));
@@ -653,8 +660,23 @@ impl Worker {
                 detector.remember(&frame);
                 frame.jpeg
             }),
+            zoom,
             should_reply: !is_stale,
         });
+    }
+
+    /// Takes an enlarged picture of `region`, under the same rule as [`Worker::capture`].
+    fn capture_zoom(&self, capturer: &Option<ScreenCapturer>, region: osd_capture::Region) -> Option<Frame> {
+        if protected_frontmost_app().is_some() {
+            return None;
+        }
+        match capturer.as_ref()?.capture_region(region) {
+            Ok(frame) => Some(frame),
+            Err(error) => {
+                tracing::error!(%error, "could not take an enlarged picture");
+                None
+            }
+        }
     }
 
     fn is_stale(&self, turn: u64) -> bool {
@@ -734,6 +756,10 @@ impl Worker {
         }
         if matches!(command, Command::Stop) {
             return Err("stopped as requested".to_owned());
+        }
+        if let Command::Zoom(point) = command {
+            log.request_zoom(*point);
+            return Ok(());
         }
         if let Command::Open(name) = command {
             // Allowed even when a protected app is in front: it is the way out of one.

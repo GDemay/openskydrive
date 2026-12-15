@@ -79,6 +79,9 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
         "hotkey" => parse_hotkey(rest),
         "sleep" => parse_sleep(rest),
         "open" => parse_open(rest),
+        "zoom" => parse_point(rest)
+            .map(Command::Zoom)
+            .ok_or_else(|| usage("zoom", "zoom X,Y, for example zoom 640,400")),
         "inspect" => no_arguments(rest, Command::Inspect, "inspect", "inspect"),
         "stop" => no_arguments(rest, Command::Stop, "stop", "stop"),
         "clear" => parse_clear(rest),
@@ -541,6 +544,9 @@ mod tests {
         assert_eq!(parse("sleep"), Command::Sleep { milliseconds: 250 });
         assert_eq!(parse("sleep 40"), Command::Sleep { milliseconds: 40 });
         assert_eq!(parse("inspect"), Command::Inspect);
+        assert_eq!(parse("zoom 640,400"), Command::Zoom(Point::new(640.0, 400.0)));
+        assert!(is_usage_error("zoom", "zoom"));
+        assert!(is_usage_error("zoom -5,10", "zoom"));
         assert_eq!(parse("open Visual Studio Code"), Command::Open("Visual Studio Code".to_owned()));
         assert_eq!(parse("OPEN  Safari "), Command::Open("Safari".to_owned()));
         for bad in
