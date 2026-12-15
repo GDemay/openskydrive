@@ -8,6 +8,8 @@ mod doctor;
 mod live;
 #[cfg(target_os = "macos")]
 mod runner;
+#[cfg(target_os = "macos")]
+mod session_log;
 
 use clap::{Parser, Subcommand};
 
@@ -53,6 +55,15 @@ enum CliCommand {
     },
     /// Start a live voice session with the model.
     Start(StartOptions),
+    /// Print the record of the latest live session.
+    Logs {
+        /// Print the file's path instead of its contents.
+        #[arg(long)]
+        path: bool,
+        /// List every kept session file, newest first.
+        #[arg(long)]
+        list: bool,
+    },
     /// Read commands from standard input, one per line, and carry them out.
     Run(RunOptions),
 }
@@ -124,6 +135,7 @@ fn main() -> anyhow::Result<()> {
         }
         CliCommand::Capture { path, max_width } => capture_once(&path, max_width),
         CliCommand::Start(options) => live::run(options),
+        CliCommand::Logs { path, list } => show_logs(path, list),
         CliCommand::Run(options) => runner::run(options),
     }
 }
@@ -133,6 +145,29 @@ fn main() -> anyhow::Result<()> {
 fn print_stdout(text: &str) {
     use std::io::Write;
     let _ = std::io::stdout().lock().write_all(text.as_bytes());
+}
+
+/// Prints the latest session's record, its path, or the list of kept records.
+#[cfg(target_os = "macos")]
+fn show_logs(path_only: bool, list: bool) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let directory = session_log::directory().context("the home folder is unknown")?;
+    let names = session_log::session_files(&directory);
+    if list {
+        let paths: Vec<String> =
+            names.iter().map(|name| directory.join(name).display().to_string()).collect();
+        print_stdout(&(paths.join("\n") + "\n"));
+        return Ok(());
+    }
+    let latest = directory.join(names.first().context("no session has been recorded yet")?);
+    if path_only {
+        print_stdout(&format!("{}\n", latest.display()));
+        return Ok(());
+    }
+    let text =
+        std::fs::read_to_string(&latest).with_context(|| format!("could not read {}", latest.display()))?;
+    print_stdout(&text);
+    Ok(())
 }
 
 /// Takes one picture of the screen and writes it to `path`.

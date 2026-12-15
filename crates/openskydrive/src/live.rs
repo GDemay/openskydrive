@@ -12,6 +12,7 @@ use crate::StartOptions;
 use crate::batch::{self, CallLog};
 use crate::doctor::{MicrophoneAccess, microphone_access};
 use crate::runner::{self, IS_SHUTTING_DOWN, SharedExecutor, lock};
+use crate::session_log;
 use anyhow::Context;
 use core_graphics::display::CGDisplay;
 use objc2::MainThreadMarker;
@@ -98,6 +99,20 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
     let bounds = CGDisplay::main().bounds();
     let (width, height) =
         osd_capture::picture_size(bounds.size.width, bounds.size.height, options.picture_width);
+    match session_log::start() {
+        Ok(path) => tracing::info!(path = %path.display(), "session log"),
+        Err(error) => tracing::warn!(%error, "no session log will be written"),
+    }
+    session_log::record(
+        "start",
+        &format!(
+            "version {} model {} voice {} picture {width}x{height} audio {}",
+            env!("CARGO_PKG_VERSION"),
+            options.model,
+            options.voice,
+            if options.no_audio { "off" } else { "on" }
+        ),
+    );
     let geometry = main_display_geometry(f64::from(width), f64::from(height));
     let sink = CgSink::new().context("cannot post input; run `openskydrive doctor --request`")?;
     let executor = Executor::new(sink, geometry, ExecutorConfig::default());
@@ -223,10 +238,12 @@ fn spawn_network(
         release(&executor);
         match result {
             Ok(()) => {
+                session_log::record("end", "the connection closed");
                 tracing::info!("session ended");
                 std::process::exit(0);
             }
             Err(error) => {
+                session_log::record("error", &format!("session failed: {error}"));
                 tracing::error!(%error, "session failed");
                 std::process::exit(1);
             }
@@ -240,6 +257,7 @@ fn exit_unless_ready_in_time(is_ready: Arc<AtomicBool>) {
     std::thread::spawn(move || {
         std::thread::sleep(READY_TIMEOUT);
         if !is_ready.load(Ordering::SeqCst) {
+            session_log::record("error", "the service did not accept the session in time");
             tracing::error!("the service did not accept the session in time");
             std::process::exit(1);
         }
@@ -286,8 +304,10 @@ impl Conductor {
                 EngineEvent::Ready => {
                     self.is_ready.store(true, Ordering::SeqCst);
                     tracing::info!("ready");
+                    session_log::record("ready", "");
                     self.send_work(Work::Picture);
                     if let Some(text) = self.options.say.clone() {
+                        session_log::record("typed", &text);
                         self.send_work(Work::Say(text));
                     }
                 }
@@ -301,7 +321,10 @@ impl Conductor {
                     }
                 }
                 EngineEvent::AssistantText(text) => spoken.push_str(&text),
-                EngineEvent::UserText(text) => print_line("You", text.trim()),
+                EngineEvent::UserText(text) => {
+                    session_log::record("you", text.trim());
+                    print_line("You", text.trim());
+                }
                 EngineEvent::CommandLine { call_id, line } => {
                     had_call = true;
                     let turn = self.turn_of(&call_id);
@@ -327,7 +350,11 @@ impl Conductor {
                     self.is_reply_active = false;
                     self.is_reply_interrupted = false;
                     if !spoken.trim().is_empty() {
+                        session_log::record("assistant", spoken.trim());
                         print_line("OpenSkyDrive", spoken.trim());
+                    }
+                    if status != "completed" {
+                        session_log::record("reply", &format!("ended as {status}"));
                     }
                     spoken.clear();
                     tracing::debug!(status, "reply ended");
@@ -339,10 +366,12 @@ impl Conductor {
                     had_call = false;
                 }
                 EngineEvent::Error(message) if !self.is_ready.load(Ordering::SeqCst) => {
+                    session_log::record("error", &format!("the service rejected the session: {message}"));
                     tracing::error!(message, "the service rejected the session");
                     std::process::exit(1);
                 }
                 EngineEvent::Error(message) => {
+                    session_log::record("error", &message);
                     tracing::warn!(message, "the service reported an error");
                     // With nothing running, no reply will end and trigger the exit below.
                     if self.options.exit_when_idle && !self.is_reply_active {
@@ -366,6 +395,7 @@ impl Conductor {
         // Only a reply that is running can be interrupted. When the model is idle, the reply
         // that follows this speech belongs to the new turn and must run.
         self.is_reply_interrupted = self.is_reply_active;
+        session_log::record("interrupt", if self.is_reply_active { "during a reply" } else { "while idle" });
         self.shared.turn.fetch_add(1, Ordering::SeqCst);
         self.shared.cancel.store(true, Ordering::SeqCst);
         if let Some(playback) = &self.playback {
@@ -462,6 +492,10 @@ impl Worker {
             picture = None;
         }
         let pointer = lock(&self.executor).pointer_in_picture().ok();
+        session_log::record(
+            "result",
+            &format!("{} picture {}", log.summary(), if picture.is_some() { "sent" } else { "not sent" }),
+        );
         self.shared.send(EngineInput::CallResult {
             call_id,
             report: log.report(pointer, picture.is_some()),
@@ -511,6 +545,7 @@ impl Worker {
             && (bounds.size.height - expected.height * expected.points_per_pixel).abs() < 2.0;
         if !is_same {
             release(&self.executor);
+            session_log::record("error", "the main display changed");
             tracing::error!("the main display changed; start a new session");
             std::process::exit(1);
         }
@@ -521,15 +556,18 @@ impl Worker {
             return;
         }
         tracing::info!(command = %batch::loggable(line), "command");
+        session_log::record("command", &batch::loggable(line));
         let command = match parse_line(line) {
             Ok(command) => command,
             Err(error) => {
                 release(&self.executor);
+                session_log::record("failed", &error.to_string());
                 return log.fail(&format!("`{line}`: {error}"));
             }
         };
         if let Err(reason) = self.execute(&command, turn, log) {
             release(&self.executor);
+            session_log::record("failed", &reason);
             log.fail(&format!("`{line}`: {reason}"));
         } else {
             log.record_success();

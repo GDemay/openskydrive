@@ -101,6 +101,14 @@ impl CallLog {
         self.expected_pointer = Some(point);
     }
 
+    /// One line for the session log: how the batch ended, without any screen content.
+    pub fn summary(&self) -> String {
+        match &self.failure {
+            None => format!("{} commands ran.", self.succeeded),
+            Some(_) => format!("{} commands ran, then one failed.", self.succeeded),
+        }
+    }
+
     /// The report sent back to the model.
     pub fn report(&self, pointer: Option<Point>, has_picture: bool) -> String {
         let mut report = match &self.failure {
@@ -129,6 +137,16 @@ impl CallLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_summary_holds_no_screen_content() {
+        let mut log = CallLog::default();
+        log.record_success();
+        log.add_note("Password field = hunter2");
+        assert_eq!(log.summary(), "1 commands ran.");
+        log.fail("`text secret`: stopped");
+        assert_eq!(log.summary(), "1 commands ran, then one failed.");
+    }
 
     #[test]
     fn typed_text_is_not_logged() {
