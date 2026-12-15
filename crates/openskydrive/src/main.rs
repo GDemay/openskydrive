@@ -1,6 +1,8 @@
 //! OpenSkyDrive: voice-first computer control for macOS.
 
 #[cfg(target_os = "macos")]
+mod audio_check;
+#[cfg(target_os = "macos")]
 mod batch;
 #[cfg(target_os = "macos")]
 mod doctor;
@@ -18,13 +20,21 @@ use clap::{Parser, Subcommand};
 struct Cli {
     #[command(subcommand)]
     command: CliCommand,
-    /// Set by `scripts/osd`: the directory relative paths are resolved against. An app started
-    /// through Launch Services otherwise runs in `/`.
+    /// Set by `scripts/osd`: the directory relative paths in the arguments are resolved
+    /// against. An app started through Launch Services runs in `/`.
     #[arg(long, global = true, hide = true)]
     working_dir: Option<std::path::PathBuf>,
     /// Set by `scripts/osd`: a token that lets the script find this exact process again.
     #[arg(long, global = true, hide = true)]
     launch_id: Option<String>,
+}
+
+/// `path` as given when it is absolute, otherwise inside `base`.
+fn resolve(base: Option<&std::path::Path>, path: &std::path::Path) -> std::path::PathBuf {
+    match base {
+        Some(base) if path.is_relative() => base.join(path),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// Parses a number of seconds: finite and not negative.
@@ -55,6 +65,8 @@ enum CliCommand {
     },
     /// Start a live voice session with the model.
     Start(StartOptions),
+    /// Play a short test sound and report how well echo cancellation works here.
+    AudioCheck,
     /// Print the record of the latest live session.
     Logs {
         /// Print the file's path instead of its contents.
@@ -92,6 +104,9 @@ struct StartOptions {
     /// Do not open the microphone or the speaker.
     #[arg(long)]
     no_audio: bool,
+    /// Do not use echo cancellation. The microphone is then muted while the assistant speaks.
+    #[arg(long)]
+    no_echo_cancellation: bool,
     /// Exit once the model finishes a reply without asking to act.
     #[arg(long)]
     exit_when_idle: bool,
@@ -122,21 +137,24 @@ struct RunOptions {
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_writer(std::io::stderr).init();
     let cli = Cli::parse();
-    if let Some(directory) = &cli.working_dir {
-        use anyhow::Context;
-        std::env::set_current_dir(directory)
-            .with_context(|| format!("could not use {} as the working directory", directory.display()))?;
-    }
+    // Paths are resolved by hand and the process stays in `/`. Moving the whole process into
+    // the caller's folder would make every system library that asks for the current folder
+    // wait on a privacy prompt when that folder is protected (Documents, Desktop, ...).
+    let base = cli.working_dir.as_deref();
     match cli.command {
         CliCommand::Doctor { request } => doctor::report(request),
         CliCommand::Inspect => {
             print_stdout(&runner::inspect_text(runner::default_geometry(None))?);
             Ok(())
         }
-        CliCommand::Capture { path, max_width } => capture_once(&path, max_width),
+        CliCommand::Capture { path, max_width } => capture_once(&resolve(base, &path), max_width),
         CliCommand::Start(options) => live::run(options),
         CliCommand::Logs { path, list } => show_logs(path, list),
-        CliCommand::Run(options) => runner::run(options),
+        CliCommand::AudioCheck => audio_check::run(),
+        CliCommand::Run(mut options) => {
+            options.snapshot = options.snapshot.map(|path| resolve(base, &path));
+            runner::run(options)
+        }
     }
 }
 
@@ -189,6 +207,15 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_paths_are_resolved_against_the_callers_folder() {
+        use std::path::{Path, PathBuf};
+        let base = Path::new("/work");
+        assert_eq!(resolve(Some(base), Path::new("a/b.jpg")), PathBuf::from("/work/a/b.jpg"));
+        assert_eq!(resolve(Some(base), Path::new("/tmp/b.jpg")), PathBuf::from("/tmp/b.jpg"));
+        assert_eq!(resolve(None, Path::new("b.jpg")), PathBuf::from("b.jpg"));
+    }
 
     #[test]
     fn seconds_must_be_finite_and_not_negative() {

@@ -5,6 +5,8 @@
 
 mod device;
 mod resample;
+#[cfg(target_os = "macos")]
+mod voice_processing;
 
 pub use device::{AudioIo, start};
 pub use resample::Resampler;

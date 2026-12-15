@@ -152,7 +152,11 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
 
     let is_ready = Arc::new(AtomicBool::new(false));
     // The streams stop when dropped, so they are held until the app exits.
-    let audio = if options.no_audio { None } else { Some(start_audio(&shared, Arc::clone(&is_ready))?) };
+    let audio = if options.no_audio {
+        None
+    } else {
+        Some(start_audio(&shared, Arc::clone(&is_ready), !options.no_echo_cancellation)?)
+    };
     let playback = audio.as_ref().map(osd_audio::AudioIo::playback);
 
     let config = RealtimeConfig {
@@ -217,15 +221,22 @@ fn load_api_key(service: &str, account: &str) -> anyhow::Result<ApiKey> {
     Ok(key)
 }
 
-/// Starts the microphone and speaker. While the model is speaking the microphone sends
-/// silence, because without echo cancellation the model would hear and interrupt itself.
+/// Starts the microphone and speaker. With echo cancellation the microphone stays open all
+/// the time. Without it the microphone sends silence while the model is speaking, because
+/// the model would otherwise hear and interrupt itself.
 /// Nothing is sent before the session is ready, so speech can never reach a session that
 /// does not have its instructions yet.
-fn start_audio(shared: &Arc<Shared>, is_ready: Arc<AtomicBool>) -> anyhow::Result<osd_audio::AudioIo> {
-    let playback_slot: Arc<Mutex<Option<osd_audio::Playback>>> = Arc::new(Mutex::new(None));
-    let slot = Arc::clone(&playback_slot);
+fn start_audio(
+    shared: &Arc<Shared>,
+    is_ready: Arc<AtomicBool>,
+    should_cancel_echo: bool,
+) -> anyhow::Result<osd_audio::AudioIo> {
+    // Filled in once the audio has started: the speaker's queue when the microphone must be
+    // muted while it plays, nothing when echo cancellation makes that unnecessary.
+    let mute_slot: Arc<Mutex<Option<osd_audio::Playback>>> = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&mute_slot);
     let inputs = shared.inputs.clone();
-    let audio = osd_audio::start(SAMPLE_RATE, move |samples| {
+    let audio = osd_audio::start(SAMPLE_RATE, should_cancel_echo, move |samples| {
         if !is_ready.load(Ordering::SeqCst) {
             return;
         }
@@ -235,9 +246,15 @@ fn start_audio(shared: &Arc<Shared>, is_ready: Arc<AtomicBool>) -> anyhow::Resul
         let _ = inputs.send(EngineInput::Audio(samples));
     })
     .context("could not start audio; check the Microphone permission")?;
-    if let Ok(mut slot) = playback_slot.lock() {
+    let is_echo_cancelled = audio.is_echo_cancelled();
+    if !is_echo_cancelled && let Ok(mut slot) = mute_slot.lock() {
         *slot = Some(audio.playback());
     }
+    session_log::record(
+        "audio",
+        if is_echo_cancelled { "echo cancellation on" } else { "echo cancellation off" },
+    );
+    tracing::info!(is_echo_cancelled, "audio started");
     Ok(audio)
 }
 
