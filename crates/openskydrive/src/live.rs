@@ -584,13 +584,15 @@ impl Worker {
             picture = None;
         }
         let pointer = lock(&self.executor).pointer_in_picture().ok();
+        let frontmost = osd_inspect::macos::frontmost_app().map(|app| app.name);
+        session_log::record("front app", frontmost.as_deref().unwrap_or("unknown"));
         session_log::record(
             "result",
             &format!("{} picture {}", log.summary(), if picture.is_some() { "sent" } else { "not sent" }),
         );
         self.shared.send(EngineInput::CallResult {
             call_id,
-            report: log.report(pointer, picture.is_some()),
+            report: log.report(pointer, picture.is_some(), frontmost.as_deref()),
             picture,
             should_reply: !is_stale,
         });
@@ -673,6 +675,15 @@ impl Worker {
         }
         if matches!(command, Command::Stop) {
             return Err("stopped as requested".to_owned());
+        }
+        if let Command::Open(name) = command {
+            // Allowed even when a protected app is in front: it is the way out of one.
+            if self.is_stale(turn) {
+                return Err(batch::INTERRUPTED.to_owned());
+            }
+            let app = runner::open_app(name)?;
+            log.add_note(&format!("Opened: the frontmost app is now {app}."));
+            return Ok(());
         }
         if let Some(app) = protected_frontmost_app() {
             return Err(format!("{app} is protected; OpenSkyDrive does not control or read it"));

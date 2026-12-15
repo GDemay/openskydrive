@@ -56,6 +56,15 @@ pub fn is_protected_bundle(bundle_id: &str) -> bool {
     is_protected_app(Some(bundle_id))
 }
 
+/// True when the app now in front is the one that was asked for, or at least a different
+/// one from before. App names differ from what people call them ("Code" for Visual Studio
+/// Code), so a change of app also counts.
+pub fn has_app_come_forward(requested: &str, before: Option<&str>, now: Option<&str>) -> bool {
+    let Some(now) = now else { return false };
+    let (requested, current) = (requested.to_lowercase(), now.to_lowercase());
+    requested.contains(&current) || current.contains(&requested) || before != Some(now)
+}
+
 /// True when the pointer is no longer where the previous command left it.
 pub fn has_pointer_drifted(expected: Option<Point>, actual: Point) -> bool {
     expected.is_some_and(|expected| (expected.x - actual.x).hypot(expected.y - actual.y) > DRIFT_TOLERANCE)
@@ -113,7 +122,10 @@ impl CallLog {
     }
 
     /// The report sent back to the model.
-    pub fn report(&self, pointer: Option<Point>, has_picture: bool) -> String {
+    ///
+    /// `frontmost` is the name of the app that has the keyboard now. It is always stated,
+    /// because typing into the wrong app is the costliest mistake the model can make.
+    pub fn report(&self, pointer: Option<Point>, has_picture: bool, frontmost: Option<&str>) -> String {
         let mut report = match &self.failure {
             None => format!("All {} commands ran.", self.succeeded),
             Some(reason) => format!(
@@ -123,6 +135,10 @@ impl CallLog {
         };
         if let Some(pointer) = pointer {
             report.push_str(&format!(" Pointer at {:.0},{:.0}.", pointer.x, pointer.y));
+        }
+        match frontmost {
+            Some(app) => report.push_str(&format!(" The frontmost app is {app}; keys and text go there.")),
+            None => report.push_str(" The frontmost app is unknown."),
         }
         report.push_str(if has_picture {
             " A new picture follows; check it before continuing."
@@ -149,6 +165,15 @@ mod tests {
         assert_eq!(log.summary(), "1 commands ran.");
         log.fail("`text secret`: stopped");
         assert_eq!(log.summary(), "1 commands ran, then one failed.");
+    }
+
+    #[test]
+    fn an_app_has_come_forward_when_it_matches_or_the_front_app_changed() {
+        assert!(has_app_come_forward("Visual Studio Code", Some("Terminal"), Some("Code")));
+        assert!(has_app_come_forward("safari", Some("Safari"), Some("Safari")));
+        assert!(has_app_come_forward("Notes", Some("Terminal"), Some("Notes")));
+        assert!(!has_app_come_forward("Notes", Some("Terminal"), Some("Terminal")));
+        assert!(!has_app_come_forward("Notes", Some("Terminal"), None));
     }
 
     #[test]
@@ -182,8 +207,8 @@ mod tests {
         log.record_success();
         log.record_success();
         assert_eq!(
-            log.report(Some(Point::new(10.4, 20.6)), true),
-            "All 2 commands ran. Pointer at 10,21. A new picture follows; check it before continuing."
+            log.report(Some(Point::new(10.4, 20.6)), true, Some("Notes")),
+            "All 2 commands ran. Pointer at 10,21. The frontmost app is Notes; keys and text go there. A new picture follows; check it before continuing."
         );
     }
 
@@ -194,12 +219,15 @@ mod tests {
         log.fail("`click 9999,1`: outside the picture");
         log.fail("second");
         log.add_note("Frontmost app: Notes\n");
-        let report = log.report(None, false);
+        let report = log.report(None, false, None);
         assert!(log.has_failed());
         assert!(report.starts_with("1 commands ran, then this failed: `click 9999,1`: outside the picture."));
         assert!(!report.contains("second"));
         assert!(report.ends_with("\n\nFrontmost app: Notes\n"));
         assert!(report.contains("No new picture is available"));
+        assert!(report.contains("The frontmost app is unknown."));
+        let named = CallLog::default().report(None, true, Some("Code"));
+        assert!(named.contains("The frontmost app is Code; keys and text go there."));
         assert!(!report.contains("A new picture follows"));
     }
 

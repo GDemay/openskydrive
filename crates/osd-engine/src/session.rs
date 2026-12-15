@@ -8,6 +8,8 @@ use crate::{EngineEvent, EngineInput};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 
+/// The service's error code for cancelling a reply that has already ended.
+const CANCEL_TOO_LATE: &str = "response_cancel_not_active";
 /// How many pictures stay in the conversation. Older ones are deleted so a long session does
 /// not fill the model's context with outdated screens.
 const PICTURES_KEPT: usize = 3;
@@ -150,6 +152,11 @@ impl Session {
                     is_followup_requested: self.is_reply_requested,
                 });
                 (messages, events)
+            }
+            // A cancel that arrives just after the reply ended on its own. Nothing went wrong
+            // and nothing is waiting, so it is not reported and no state changes.
+            ServerEvent::Error { code: Some(code), .. } if code == CANCEL_TOO_LATE => {
+                (Vec::new(), Vec::new())
             }
             ServerEvent::Error { code, message } => {
                 // The error may be the rejection of a reply request, which then never starts.
@@ -490,6 +497,19 @@ mod reply_tests {
         let (_, events) =
             session.incoming(r#"{"type":"response.function_call_arguments.done","item_id":"i1"}"#);
         assert_eq!(events, vec![EngineEvent::CallFinished { call_id: "c1".to_owned(), is_complete: false }]);
+    }
+
+    #[test]
+    fn a_cancel_that_arrives_too_late_is_not_an_error() {
+        let mut session = session();
+        session.incoming(r#"{"type":"response.created"}"#);
+        session.outgoing(EngineInput::Text("more".to_owned()));
+        let late = r#"{"type":"error","error":{"code":"response_cancel_not_active","message":"no active response"}}"#;
+        let (messages, events) = session.incoming(late);
+        assert!(messages.is_empty() && events.is_empty());
+        // The owed reply is still requested when the running one ends.
+        let (messages, _) = session.incoming(r#"{"type":"response.done","response":{"status":"completed"}}"#);
+        assert_eq!(messages[0]["type"], "response.create");
     }
 
     #[test]

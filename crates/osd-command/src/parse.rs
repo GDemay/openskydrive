@@ -78,6 +78,7 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
         "release" => no_arguments(rest, Command::Release, "release", "release"),
         "hotkey" => parse_hotkey(rest),
         "sleep" => parse_sleep(rest),
+        "open" => parse_open(rest),
         "inspect" => no_arguments(rest, Command::Inspect, "inspect", "inspect"),
         "stop" => no_arguments(rest, Command::Stop, "stop", "stop"),
         "clear" => parse_clear(rest),
@@ -257,6 +258,22 @@ fn parse_hotkey(rest: &str) -> Result<Command, ParseError> {
         return Err(usage("hotkey", "hotkey NAME, for example hotkey spotlight"));
     }
     Ok(Command::Hotkey(rest.to_ascii_lowercase()))
+}
+
+/// Most characters accepted in an app name.
+const MAX_APP_NAME_CHARS: usize = 80;
+
+/// Parses `open APP NAME`. Only a plain name is accepted: nothing that could be read as an
+/// option or a path, so the command can only ever name an installed app.
+fn parse_open(rest: &str) -> Result<Command, ParseError> {
+    let is_name = !rest.is_empty()
+        && rest.chars().count() <= MAX_APP_NAME_CHARS
+        && !rest.starts_with(['-', '.', '~'])
+        && rest.chars().all(|character| !character.is_control() && !matches!(character, '/' | ':' | '\\'));
+    if !is_name {
+        return Err(usage("open", "open APP NAME, for example open Safari"));
+    }
+    Ok(Command::Open(rest.to_owned()))
 }
 
 fn parse_sleep(rest: &str) -> Result<Command, ParseError> {
@@ -524,6 +541,14 @@ mod tests {
         assert_eq!(parse("sleep"), Command::Sleep { milliseconds: 250 });
         assert_eq!(parse("sleep 40"), Command::Sleep { milliseconds: 40 });
         assert_eq!(parse("inspect"), Command::Inspect);
+        assert_eq!(parse("open Visual Studio Code"), Command::Open("Visual Studio Code".to_owned()));
+        assert_eq!(parse("OPEN  Safari "), Command::Open("Safari".to_owned()));
+        for bad in
+            ["open", "open -a Terminal", "open /bin/sh", "open ../x", "open ~/x", "open a:b", "open .hidden"]
+        {
+            assert!(is_usage_error(bad, "open"), "{bad}");
+        }
+        assert!(is_usage_error(&format!("open {}", "a".repeat(81)), "open"));
         assert_eq!(parse("stop"), Command::Stop);
         assert_eq!(parse("clear"), Command::Clear { id: None });
         assert_eq!(parse("clear box1"), Command::Clear { id: Some("box1".to_owned()) });

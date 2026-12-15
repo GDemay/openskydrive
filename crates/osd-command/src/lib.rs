@@ -122,6 +122,8 @@ pub enum Command {
         /// Pause length in milliseconds.
         milliseconds: u64,
     },
+    /// Bring an app to the front by name, starting it if it is not running.
+    Open(String),
     /// Ask for a text snapshot of the accessibility tree.
     Inspect,
     /// End the current turn.

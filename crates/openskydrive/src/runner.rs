@@ -103,6 +103,47 @@ fn picture_geometry(picture_width: Option<f64>) -> PictureGeometry {
     main_display_geometry(width, height)
 }
 
+/// How long an opened app may take to come to the front.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time for the app's window to appear once it is in front.
+const OPEN_SETTLE: Duration = Duration::from_millis(400);
+
+/// Brings an app to the front by name, starting it if needed, and waits until it is there.
+/// Returns the name of the app that ended up in front.
+///
+/// The name comes from the model. It is passed as one argument to the system's own `open`
+/// tool, never through a shell, and the parser only lets plain names through.
+///
+/// # Errors
+/// Returns a message for the model when no such app exists or it does not come forward.
+pub fn open_app(name: &str) -> Result<String, String> {
+    let front = || osd_inspect::macos::frontmost_app().map(|app| app.name);
+    let before = front();
+    let status = std::process::Command::new("/usr/bin/open")
+        .args(["-a", name])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|error| format!("could not run the system's open tool: {error}"))?;
+    if !status.success() {
+        return Err(format!("there is no app named `{name}`"));
+    }
+    let deadline = std::time::Instant::now() + OPEN_TIMEOUT;
+    loop {
+        let now = front();
+        if crate::batch::has_app_come_forward(name, before.as_deref(), now.as_deref()) {
+            std::thread::sleep(OPEN_SETTLE);
+            return Ok(front().or(now).unwrap_or_else(|| name.to_owned()));
+        }
+        if std::time::Instant::now() >= deadline {
+            let current = now.unwrap_or_else(|| "unknown".to_owned());
+            return Err(format!("`{name}` did not come to the front; the frontmost app is still {current}"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Refuses to go on while an app that holds secrets is frontmost.
 ///
 /// # Errors
@@ -209,6 +250,15 @@ impl Worker {
                     let _ = std::io::stdout().lock().write_all(text.as_bytes());
                 }
                 Err(error) => tracing::error!(%error, "inspect failed"),
+            }
+            return Ok(());
+        }
+        if let Command::Open(name) = command {
+            if self.executor.is_some() {
+                match open_app(name) {
+                    Ok(app) => tracing::info!(app, "opened"),
+                    Err(error) => tracing::error!(error, "open failed"),
+                }
             }
             return Ok(());
         }
