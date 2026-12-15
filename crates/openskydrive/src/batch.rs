@@ -71,6 +71,51 @@ pub fn zoom_note(region: osd_capture::Region) -> String {
     )
 }
 
+/// The most recent things said, kept so a renewed session knows what the conversation was
+/// about.
+#[derive(Debug, Default)]
+pub struct Transcript {
+    lines: std::collections::VecDeque<String>,
+}
+
+impl Transcript {
+    /// How many lines are kept.
+    const LINES_KEPT: usize = 16;
+    /// Longest single line kept, in characters.
+    const MAX_LINE_CHARS: usize = 400;
+
+    /// Adds what `speaker` said. Empty text is ignored.
+    pub fn push(&mut self, speaker: &str, text: &str) {
+        let text: String = text.trim().chars().take(Self::MAX_LINE_CHARS).collect();
+        if text.is_empty() {
+            return;
+        }
+        if self.lines.len() == Self::LINES_KEPT {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(format!("{speaker}: {text}"));
+    }
+
+    /// The background message for a renewed session, or `None` when nothing was said yet.
+    pub fn as_context(&self) -> Option<String> {
+        if self.lines.is_empty() {
+            return None;
+        }
+        let lines: Vec<&str> = self.lines.iter().map(String::as_str).collect();
+        Some(format!(
+            "The connection was renewed. This is the end of the conversation so far, for context only; do not answer it again.\n{}",
+            lines.join("\n")
+        ))
+    }
+}
+
+/// How long to wait before the next connection attempt, or `None` when it is time to give
+/// up. `failures` counts attempts in a row that ended quickly.
+pub fn reconnect_delay(failures: u32) -> Option<std::time::Duration> {
+    const MAX_FAILURES: u32 = 5;
+    (failures <= MAX_FAILURES).then(|| std::time::Duration::from_secs(u64::from(failures.max(1)) * 2 - 1))
+}
+
 /// Decides which of the regular screen checks may send a picture. A screen that keeps
 /// changing (a video, a scrolling log) would otherwise send one on every check; after a few
 /// in a row only every third check may.
@@ -260,6 +305,34 @@ mod tests {
         let note = zoom_note(region);
         assert!(note.contains("from 400,150 to 800,450"));
         assert!(note.contains("X = 400 + ZX / 3, Y = 150 + ZY / 3"));
+    }
+
+    #[test]
+    fn the_transcript_keeps_the_latest_lines() {
+        let mut transcript = Transcript::default();
+        assert_eq!(transcript.as_context(), None);
+        transcript.push("User", "   ");
+        assert_eq!(transcript.as_context(), None);
+        for index in 0..20 {
+            transcript.push("User", &format!("line {index}"));
+        }
+        let context = transcript.as_context().unwrap_or_default();
+        assert!(context.starts_with("The connection was renewed."));
+        assert!(!context.contains("User: line 3\n"));
+        assert!(context.contains("User: line 4\n"));
+        assert!(context.ends_with("User: line 19"));
+        transcript.push("Assistant", &"x".repeat(1000));
+        assert!(transcript.as_context().unwrap_or_default().ends_with(&"x".repeat(400)));
+    }
+
+    #[test]
+    fn reconnecting_backs_off_and_then_gives_up() {
+        use std::time::Duration;
+        assert_eq!(reconnect_delay(0), Some(Duration::from_secs(1)));
+        assert_eq!(reconnect_delay(1), Some(Duration::from_secs(1)));
+        assert_eq!(reconnect_delay(3), Some(Duration::from_secs(5)));
+        assert_eq!(reconnect_delay(5), Some(Duration::from_secs(9)));
+        assert_eq!(reconnect_delay(6), None);
     }
 
     #[test]

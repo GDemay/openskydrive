@@ -45,6 +45,20 @@ pub struct RealtimeConfig {
     pub model: String,
     /// Instructions and voice.
     pub settings: SessionSettings,
+    /// End the session after this long, so the caller can start a fresh one before the
+    /// service's own limit cuts it off mid-sentence. `None` means no limit.
+    pub max_session: Option<std::time::Duration>,
+}
+
+/// Why a session ended without an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEnd {
+    /// The app closed its side: nothing more will be sent.
+    InputsClosed,
+    /// The service closed the connection.
+    ServerClosed,
+    /// The configured session length was reached.
+    TimeLimit,
 }
 
 /// Runs one session until `inputs` closes or the connection ends.
@@ -56,6 +70,19 @@ pub async fn run(
     mut inputs: UnboundedReceiver<EngineInput>,
     events: UnboundedSender<EngineEvent>,
 ) -> Result<(), EngineError> {
+    run_session(config, &mut inputs, &events).await.map(|_| ())
+}
+
+/// Runs one session and says why it ended. `inputs` is borrowed, so the caller can start
+/// another session on the same channel afterwards.
+///
+/// # Errors
+/// Returns an error when the connection cannot be opened or breaks.
+pub async fn run_session(
+    config: RealtimeConfig,
+    inputs: &mut UnboundedReceiver<EngineInput>,
+    events: &UnboundedSender<EngineEvent>,
+) -> Result<SessionEnd, EngineError> {
     if !config.model.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')) {
         return Err(EngineError::Connection("the model name has unexpected characters".to_owned()));
     }
@@ -75,12 +102,20 @@ pub async fn run(
         .map_err(|error| EngineError::Connection(error.to_string()))?;
     let (mut writer, mut reader) = socket.split();
     let mut session = Session::new(config.settings);
+    let time_limit = async {
+        match config.max_session {
+            Some(limit) => tokio::time::sleep(limit).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(time_limit);
 
-    loop {
+    let end = loop {
         let outgoing: Vec<Value> = tokio::select! {
+            () = &mut time_limit => break SessionEnd::TimeLimit,
             input = inputs.recv() => match input {
                 Some(input) => session.outgoing(input),
-                None => break,
+                None => break SessionEnd::InputsClosed,
             },
             message = reader.next() => match message {
                 Some(Ok(Message::Text(text))) => {
@@ -88,12 +123,12 @@ pub async fn run(
                     for event in new_events {
                         if events.send(event).is_err() {
                             // The app stopped listening; nothing is left to do.
-                            return Ok(());
+                            return Ok(SessionEnd::InputsClosed);
                         }
                     }
                     outgoing
                 }
-                Some(Ok(Message::Close(_))) | None => break,
+                Some(Ok(Message::Close(_))) | None => break SessionEnd::ServerClosed,
                 Some(Ok(_)) => Vec::new(),
                 Some(Err(error)) => return Err(EngineError::Connection(error.to_string())),
             },
@@ -104,10 +139,10 @@ pub async fn run(
                 .await
                 .map_err(|error| EngineError::Connection(error.to_string()))?;
         }
-    }
+    };
     // Closing is a courtesy; the session is over either way.
     let _ = writer.close().await;
-    Ok(())
+    Ok(end)
 }
 
 #[cfg(test)]

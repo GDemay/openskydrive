@@ -69,6 +69,7 @@ impl Session {
                 }
                 messages
             }
+            EngineInput::Context(text) => vec![protocol::text_item(&text)],
             EngineInput::Text(text) => {
                 let mut messages = vec![protocol::text_item(&text)];
                 messages.extend(self.request_reply());
@@ -533,6 +534,14 @@ mod reply_tests {
         assert_eq!(kinds, vec!["function_call_output", "message", "message"]);
         assert_eq!(messages[1]["item"]["id"], "osd_picture_1");
         assert_eq!(messages[2]["item"]["id"], "osd_picture_2");
+    }
+
+    #[test]
+    fn context_is_added_without_asking_for_a_reply() {
+        let mut session = session();
+        let messages = session.outgoing(EngineInput::Context("earlier: hello".to_owned()));
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["type"], "conversation.item.create");
     }
 
     #[test]

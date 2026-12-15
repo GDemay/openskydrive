@@ -21,7 +21,7 @@ use osd_capture::macos::ScreenCapturer;
 use osd_capture::{ChangeDetector, Frame};
 use osd_command::{Command, MoveTarget, Point, parse_line};
 use osd_engine::protocol::SessionSettings;
-use osd_engine::realtime::{ApiKey, RealtimeConfig};
+use osd_engine::realtime::{ApiKey, RealtimeConfig, SessionEnd};
 use osd_engine::{EngineEvent, EngineInput, SAMPLE_RATE, instructions};
 use osd_input::macos::{CgSink, main_display_geometry, monitor_keys};
 use osd_input::{Executor, ExecutorConfig, PersonKey, PictureGeometry};
@@ -38,6 +38,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 const SETTLE: Duration = Duration::from_millis(350);
 /// How long the service may take to accept the session's configuration.
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
+/// A connection that lasted at least this long counts as having worked; one that ended
+/// sooner counts as a failed attempt.
+const HEALTHY_CONNECTION: Duration = Duration::from_secs(30);
 /// Longest wait for queued speech to finish playing before `--exit-when-idle` exits.
 const MAX_PLAYBACK_WAIT: Duration = Duration::from_secs(120);
 
@@ -58,6 +61,8 @@ enum Work {
         call_id: String,
     },
     Picture,
+    /// The session was renewed: forget open batches and let go of everything.
+    Reset,
     /// Send a picture if the screen changed by itself and nothing is running.
     Watch,
     /// Send typed text, after any picture queued before it.
@@ -70,6 +75,8 @@ enum Signal {
     Engine(EngineEvent),
     /// The person made the stop gesture on the keyboard.
     StopKey,
+    /// The connection ended and a new session is being started.
+    Reconnecting,
 }
 
 /// State shared between the conductor and the worker.
@@ -172,8 +179,17 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
             instructions: instructions::build(width, height),
             voice: options.voice.clone(),
         },
+        max_session: (options.session_minutes > 0.0)
+            .then(|| Duration::from_secs_f64((options.session_minutes * 60.0).clamp(10.0, 59.0 * 60.0))),
     };
-    spawn_network(config, engine_inputs, engine_events, Arc::clone(&executor), Arc::clone(&shared.cancel));
+    spawn_network(
+        config,
+        engine_inputs,
+        engine_events,
+        Arc::clone(&executor),
+        Arc::clone(&shared.cancel),
+        signals.clone(),
+    );
     exit_unless_ready_in_time(Arc::clone(&is_ready));
 
     let (work, work_queue) = mpsc::channel();
@@ -194,6 +210,8 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
         options,
         is_ready,
         call_turns: HashMap::new(),
+        transcript: batch::Transcript::default(),
+        has_started: false,
         is_reply_active: false,
         is_reply_interrupted: false,
     };
@@ -329,35 +347,70 @@ fn forward_engine_events(mut events: UnboundedReceiver<EngineEvent>, signals: mp
     });
 }
 
-/// Runs the connection on its own thread and exits the process when it ends.
+/// Runs the connection on its own thread. When a session ends by itself (the service's
+/// time limit, a dropped network) a new one is started on the same channels; the process
+/// exits when the app closes its side or the connection keeps failing.
 fn spawn_network(
     config: RealtimeConfig,
-    inputs: UnboundedReceiver<EngineInput>,
+    mut inputs: UnboundedReceiver<EngineInput>,
     events: UnboundedSender<EngineEvent>,
     executor: SharedExecutor,
     cancel: Arc<AtomicBool>,
+    signals: mpsc::Sender<Signal>,
 ) {
     std::thread::spawn(move || {
-        let result = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| osd_engine::EngineError::Connection(error.to_string()))
-            .and_then(|runtime| runtime.block_on(osd_engine::realtime::run(config, inputs, events)));
-        // With no session behind them, running and queued commands must stop at once.
-        IS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
-        cancel.store(true, Ordering::SeqCst);
-        release(&executor);
-        match result {
-            Ok(()) => {
-                session_log::record("end", "the connection closed");
-                tracing::info!("session ended");
-                std::process::exit(0);
-            }
+        let stop = |code: i32| -> ! {
+            // With no session behind them, running and queued commands must stop at once.
+            IS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+            cancel.store(true, Ordering::SeqCst);
+            release(&executor);
+            std::process::exit(code);
+        };
+        let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(runtime) => runtime,
             Err(error) => {
                 session_log::record("error", &format!("session failed: {error}"));
                 tracing::error!(%error, "session failed");
-                std::process::exit(1);
+                stop(1);
             }
+        };
+        let mut has_worked = false;
+        let mut failures = 0_u32;
+        loop {
+            let started = Instant::now();
+            let result =
+                runtime.block_on(osd_engine::realtime::run_session(config.clone(), &mut inputs, &events));
+            let reason = match result {
+                Ok(SessionEnd::InputsClosed) => {
+                    session_log::record("end", "the app closed the session");
+                    tracing::info!("session ended");
+                    stop(0);
+                }
+                Ok(SessionEnd::TimeLimit) => "the session reached its time limit".to_owned(),
+                Ok(SessionEnd::ServerClosed) => "the service closed the connection".to_owned(),
+                Err(error) => error.to_string(),
+            };
+            if started.elapsed() >= HEALTHY_CONNECTION {
+                has_worked = true;
+                failures = 0;
+            } else {
+                failures += 1;
+            }
+            // A session that never worked is a setup problem (a bad key, no network): retrying
+            // would only delay the message.
+            let delay = if has_worked { batch::reconnect_delay(failures) } else { None };
+            let Some(delay) = delay else {
+                session_log::record("error", &format!("session failed: {reason}"));
+                tracing::error!(reason, "session failed");
+                stop(1);
+            };
+            session_log::record("reconnect", &reason);
+            tracing::warn!(reason, "renewing the session");
+            // The conductor only stops when the process exits.
+            let _ = signals.send(Signal::Reconnecting);
+            std::thread::sleep(delay);
+            // What was queued for the old session means nothing to the new one.
+            while inputs.try_recv().is_ok() {}
         }
     });
 }
@@ -399,6 +452,10 @@ struct Conductor {
     is_ready: Arc<AtomicBool>,
     /// The turn in which each open batch began.
     call_turns: HashMap<String, u64>,
+    /// What was said lately, to hand to a renewed session.
+    transcript: batch::Transcript,
+    /// True once the first session has been ready.
+    has_started: bool,
     /// True while the model is producing a reply.
     is_reply_active: bool,
     /// True from an interruption until the interrupted reply has ended. Batches that begin
@@ -413,6 +470,18 @@ impl Conductor {
         for signal in signals {
             let event = match signal {
                 Signal::Engine(event) => event,
+                Signal::Reconnecting => {
+                    // Nothing may be sent or carried out until the new session is ready.
+                    self.is_ready.store(false, Ordering::SeqCst);
+                    self.interrupt();
+                    self.is_reply_active = false;
+                    self.is_reply_interrupted = false;
+                    self.call_turns.clear();
+                    spoken.clear();
+                    had_call = false;
+                    self.send_work(Work::Reset);
+                    continue;
+                }
                 Signal::StopKey => {
                     session_log::record("stop key", "Escape was pressed twice");
                     tracing::info!("stopped by the keyboard");
@@ -425,9 +494,18 @@ impl Conductor {
                     self.is_ready.store(true, Ordering::SeqCst);
                     tracing::info!("ready");
                     session_log::record("ready", "");
+                    if std::mem::replace(&mut self.has_started, true) {
+                        // A renewed session: give it the recent conversation, then the screen.
+                        if let Some(context) = self.transcript.as_context() {
+                            self.shared.send(EngineInput::Context(context));
+                        }
+                        self.send_work(Work::Picture);
+                        continue;
+                    }
                     self.send_work(Work::Picture);
                     if let Some(text) = self.options.say.clone() {
                         session_log::record("typed", &text);
+                        self.transcript.push("User", &text);
                         self.send_work(Work::Say(text));
                     }
                 }
@@ -443,6 +521,7 @@ impl Conductor {
                 EngineEvent::AssistantText(text) => spoken.push_str(&text),
                 EngineEvent::UserText(text) => {
                     session_log::record("you", text.trim());
+                    self.transcript.push("User", &text);
                     print_line("You", text.trim());
                 }
                 EngineEvent::CommandLine { call_id, line } => {
@@ -471,6 +550,7 @@ impl Conductor {
                     self.is_reply_interrupted = false;
                     if !spoken.trim().is_empty() {
                         session_log::record("assistant", spoken.trim());
+                        self.transcript.push("Assistant", &spoken);
                         print_line("OpenSkyDrive", spoken.trim());
                     }
                     if status != "completed" {
@@ -602,6 +682,10 @@ impl Worker {
                     } else {
                         self.run_line(&line, turn, log);
                     }
+                }
+                Work::Reset => {
+                    calls.clear();
+                    release(&self.executor);
                 }
                 Work::Abort { call_id } => {
                     calls.remove(&call_id);

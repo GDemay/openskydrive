@@ -108,6 +108,10 @@ struct StartOptions {
     /// has changed, the model gets a new picture. 0 turns this off.
     #[arg(long, default_value_t = 3.0, value_parser = parse_seconds)]
     watch_seconds: f64,
+    /// Minutes after which the session is renewed. The service ends sessions at 60 minutes;
+    /// renewing earlier keeps the conversation going, with the recent exchange carried over.
+    #[arg(long, default_value_t = 55.0, value_parser = parse_seconds)]
+    session_minutes: f64,
     /// Do not use echo cancellation. The microphone is then muted while the assistant speaks.
     #[arg(long)]
     no_echo_cancellation: bool,

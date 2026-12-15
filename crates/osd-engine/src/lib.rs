@@ -36,6 +36,9 @@ pub enum EngineInput {
     },
     /// Typed text from the person, used instead of speech.
     Text(String),
+    /// Background for the model, such as what was said before a reconnect. No reply is
+    /// requested.
+    Context(String),
     /// Stop whatever the model is currently saying or doing.
     Cancel,
 }
