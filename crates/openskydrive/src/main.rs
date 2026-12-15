@@ -12,6 +12,8 @@ mod live;
 mod runner;
 #[cfg(target_os = "macos")]
 mod session_log;
+#[cfg(target_os = "macos")]
+mod status_item;
 
 use clap::{Parser, Subcommand};
 

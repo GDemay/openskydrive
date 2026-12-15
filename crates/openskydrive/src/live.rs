@@ -215,10 +215,31 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
         is_reply_active: false,
         is_reply_interrupted: false,
     };
-    forward_engine_events(events, signals);
+    forward_engine_events(events, signals.clone());
+    let menu_executor = Arc::clone(&conductor.executor);
+    let menu_cancel = Arc::clone(&conductor.shared.cancel);
     std::thread::spawn(move || conductor.run(signal_queue));
 
+    // Held until the app exits: the item leaves the menu bar when dropped.
+    let status_item = crate::status_item::install(
+        mtm,
+        crate::status_item::Actions {
+            on_stop: Box::new(move || {
+                // The conductor only stops when the process exits.
+                let _ = signals.send(Signal::StopKey);
+            }),
+            on_quit: Box::new(move || {
+                IS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+                menu_cancel.store(true, Ordering::SeqCst);
+                release(&menu_executor);
+                session_log::record("end", "quit from the menu bar");
+                std::process::exit(0);
+            }),
+        },
+    );
+
     app.run();
+    drop(status_item);
     drop(key_monitor);
     drop(audio);
     Ok(())
@@ -483,8 +504,8 @@ impl Conductor {
                     continue;
                 }
                 Signal::StopKey => {
-                    session_log::record("stop key", "Escape was pressed twice");
-                    tracing::info!("stopped by the keyboard");
+                    session_log::record("stop", "asked for by the keyboard or the menu bar");
+                    tracing::info!("stopped by the person");
                     self.interrupt();
                     continue;
                 }
