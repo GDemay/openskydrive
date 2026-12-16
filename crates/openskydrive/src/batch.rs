@@ -56,7 +56,17 @@ pub fn is_protected_app(bundle_id: Option<&str>) -> bool {
     bundle_id.is_some_and(|id| PROTECTED_APPS.iter().any(|prefix| id.starts_with(prefix)))
 }
 
-/// The same check for an app known only by its bundle identifier.
+/// The bundle identifier of the packaged app.
+pub const OWN_BUNDLE_ID: &str = "dev.openskydrive.app";
+
+/// True for apps whose windows are left out of the pictures the model gets: apps that hold
+/// secrets, and this app itself, so the model never sees its own drawings even when the
+/// overlay is made visible to screen recordings.
+pub fn is_hidden_from_pictures(bundle_id: &str) -> bool {
+    bundle_id == OWN_BUNDLE_ID || is_protected_bundle(bundle_id)
+}
+
+/// The check for an app that holds secrets, known only by its bundle identifier.
 pub fn is_protected_bundle(bundle_id: &str) -> bool {
     is_protected_app(Some(bundle_id))
 }
@@ -408,6 +418,14 @@ mod tests {
         let report = log.report(None, true, Some("Notes"));
         assert!(report.contains("The last picture is enlarged."));
         assert!(report.find("enlarged") < report.find("xxxx"));
+    }
+
+    #[test]
+    fn the_app_itself_and_secret_stores_are_hidden_from_pictures() {
+        assert!(is_hidden_from_pictures(OWN_BUNDLE_ID));
+        assert!(is_hidden_from_pictures("com.bitwarden.desktop"));
+        assert!(!is_hidden_from_pictures("com.apple.Safari"));
+        assert!(!is_protected_bundle(OWN_BUNDLE_ID), "commands must still run while this app is in front");
     }
 
     #[test]

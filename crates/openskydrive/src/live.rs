@@ -160,6 +160,10 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let overlay = osd_overlay::install(mtm, geometry.points_per_pixel)
         .context("there is no screen to draw the overlay on")?;
+    if options.record {
+        // Safe for the model's pictures: the capturer leaves this app's windows out.
+        overlay.set_visible_in_recordings(true);
+    }
 
     let (inputs, engine_inputs) = unbounded_channel();
     let shared = Arc::new(Shared {
@@ -914,7 +918,7 @@ impl Worker {
         }
         self.exit_if_display_changed();
         if capturer.is_none() {
-            match ScreenCapturer::new(self.picture_width, batch::is_protected_bundle) {
+            match ScreenCapturer::new(self.picture_width, batch::is_hidden_from_pictures) {
                 Ok(created) => *capturer = Some(created),
                 Err(error) => tracing::error!(%error, "screen capture is unavailable"),
             }
