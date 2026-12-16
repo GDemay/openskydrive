@@ -15,6 +15,9 @@ pub struct SessionSettings {
     pub voice: String,
 }
 
+/// How sure speech detection must be before it reports speech, from 0 to 1.
+const SPEECH_THRESHOLD: f64 = 0.65;
+
 /// Configures the session: audio formats, turn detection and the one tool.
 pub fn session_update(settings: &SessionSettings) -> Value {
     let format = json!({ "type": "audio/pcm", "rate": SAMPLE_RATE });
@@ -28,8 +31,14 @@ pub fn session_update(settings: &SessionSettings) -> Value {
                 "input": {
                     "format": format,
                     "transcription": { "model": "gpt-4o-mini-transcribe", "language": "en" },
+                    // Filters room noise before speech detection sees it; "far_field" is the
+                    // setting for a laptop or room microphone.
+                    "noise_reduction": { "type": "far_field" },
                     "turn_detection": {
                         "type": "server_vad",
+                        // Above the default of 0.5, so a keyboard or a cough is less likely
+                        // to count as the person speaking and cut the assistant off.
+                        "threshold": SPEECH_THRESHOLD,
                         "create_response": true,
                         "interrupt_response": true,
                     },
@@ -241,6 +250,15 @@ mod tests {
         let event = audio_append(&samples);
         let encoded = event["audio"].as_str().expect("audio");
         assert_eq!(decode_audio(encoded), Some(samples.to_vec()));
+    }
+
+    #[test]
+    fn session_update_filters_noise_before_speech_detection() {
+        let settings = SessionSettings { instructions: "x".to_owned(), voice: "marin".to_owned() };
+        let input = &session_update(&settings)["session"]["audio"]["input"];
+        assert_eq!(input["noise_reduction"]["type"], "far_field");
+        let threshold = input["turn_detection"]["threshold"].as_f64().unwrap_or_default();
+        assert!(threshold > 0.5 && threshold < 0.9);
     }
 
     #[test]
