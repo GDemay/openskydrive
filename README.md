@@ -7,7 +7,6 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/OpenSkyDrive/openskydrive/actions/workflows/ci.yml"><img src="https://github.com/OpenSkyDrive/openskydrive/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B-0B0D12?logo=apple&logoColor=white" alt="macOS 14 or later">
   <img src="https://img.shields.io/badge/Rust-stable-3B82FF?logo=rust&logoColor=white" alt="Rust stable">
   <img src="https://img.shields.io/badge/licence-MIT%20or%20Apache--2.0-BFDBFF" alt="MIT or Apache-2.0">
