@@ -87,10 +87,11 @@ impl Playback {
         self.lock().is_paused = is_paused;
     }
 
-    /// True while speech is playing or has only just stopped.
+    /// True while speech is playing or has only just stopped. Paused speech is not playing.
     pub fn is_active(&self) -> bool {
         let state = self.lock();
-        !state.queue.is_empty() || state.last_audible.is_some_and(|at| at.elapsed() < ECHO_TAIL)
+        (!state.queue.is_empty() && !state.is_paused)
+            || state.last_audible.is_some_and(|at| at.elapsed() < ECHO_TAIL)
     }
 
     /// Fills one device buffer of `channels` interleaved channels, with silence once the queue
@@ -139,7 +140,9 @@ mod tests {
     fn a_paused_queue_plays_silence_and_keeps_its_speech() {
         let playback = Playback::new(24_000, 24_000);
         playback.push(&[16_384; 8]);
+        assert!(playback.is_active());
         playback.set_paused(true);
+        assert!(!playback.is_active(), "paused speech must not mute the microphone");
         let mut output = [1.0_f32; 4];
         playback.fill(&mut output, 1);
         assert_eq!(output, [0.0; 4]);

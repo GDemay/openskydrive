@@ -41,6 +41,8 @@ pub struct Session {
     /// The owed reply answers the person's own words, so it is also due when the running
     /// reply ends because it was cancelled.
     is_reply_owed_to_person: bool,
+    /// A sound was heard and the app has not yet said whether it gets a reply.
+    is_sound_unanswered: bool,
 }
 
 impl Session {
@@ -48,6 +50,7 @@ impl Session {
     /// being sent or carried out. A session should not be ended while this holds.
     pub fn is_busy(&self) -> bool {
         self.is_response_active
+            || self.is_sound_unanswered
             || self.is_reply_requested
             || self.is_reply_owed
             || !self.open_calls.is_empty()
@@ -67,6 +70,7 @@ impl Session {
             is_cancel_pending: false,
             is_reply_owed: false,
             is_reply_owed_to_person: false,
+            is_sound_unanswered: false,
         }
     }
 
@@ -98,11 +102,15 @@ impl Session {
                 messages
             }
             EngineInput::Reply => {
+                self.is_sound_unanswered = false;
                 let messages = self.request_reply();
                 self.is_reply_owed_to_person = self.is_reply_owed;
                 messages
             }
-            EngineInput::Discard(item_id) => vec![protocol::delete_item(&item_id)],
+            EngineInput::Discard(item_id) => {
+                self.is_sound_unanswered = false;
+                vec![protocol::delete_item(&item_id)]
+            }
             EngineInput::Cancel => {
                 self.is_reply_owed = false;
                 self.is_reply_owed_to_person = false;
@@ -121,7 +129,10 @@ impl Session {
         match event {
             ServerEvent::SessionCreated => (vec![protocol::session_update(&self.settings)], Vec::new()),
             ServerEvent::SessionUpdated => (Vec::new(), vec![EngineEvent::Ready]),
-            ServerEvent::SpeechStarted => (Vec::new(), vec![EngineEvent::SpeechStarted]),
+            ServerEvent::SpeechStarted => {
+                self.is_sound_unanswered = true;
+                (Vec::new(), vec![EngineEvent::SpeechStarted])
+            }
             ServerEvent::SpeechStopped { item_id } => {
                 (Vec::new(), vec![EngineEvent::SpeechStopped { item_id }])
             }
@@ -550,6 +561,17 @@ mod reply_tests {
     fn a_reply_is_asked_for_at_once_when_nothing_is_running() {
         let mut session = fresh_session();
         assert_eq!(types(&session.outgoing(EngineInput::Reply)), vec!["response.create"]);
+    }
+
+    #[test]
+    fn a_session_is_busy_from_a_sound_until_the_app_has_decided() {
+        let mut session = fresh_session();
+        session.incoming(r#"{"type":"input_audio_buffer.speech_started"}"#);
+        assert!(session.is_busy());
+        session.incoming(r#"{"type":"input_audio_buffer.speech_stopped","item_id":"item_7"}"#);
+        assert!(session.is_busy());
+        session.outgoing(EngineInput::Discard("item_7".to_owned()));
+        assert!(!session.is_busy());
     }
 
     #[test]

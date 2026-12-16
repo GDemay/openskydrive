@@ -17,36 +17,62 @@ pub enum Step {
     Wait(String),
     /// Ask the model for a reply to what was just said.
     Reply,
-    /// Real speech: stop the assistant for good, then ask for a reply.
-    Interrupt,
-    /// Not speech after all: forget this piece of audio, and stay paused because more
-    /// sound is still coming in.
+    /// A request: stop the assistant for good.
+    Interrupt {
+        /// Ask for a reply now. False while the person is still speaking; the reply is
+        /// asked for when they stop.
+        should_reply: bool,
+    },
+    /// Noise: forget this piece of audio, and stay paused because more sound is coming in.
     Discard(String),
-    /// Not speech after all: forget this piece of audio and carry on where the assistant
-    /// was.
-    Resume(String),
+    /// Not a request after all: carry on where the assistant was.
+    Resume {
+        /// The piece of audio to forget, when it was only noise.
+        discard: Option<String>,
+        /// Ask for a reply once the assistant has finished, because the person said a
+        /// word of agreement that it may be waiting for.
+        should_reply: bool,
+    },
 }
 
-/// Sounds people make while listening that are not requests.
-const FILLERS: [&str; 22] = [
-    "mm", "mmm", "mhm", "hm", "hmm", "uh", "um", "oh", "ah", "eh", "er", "erm", "huh", "ha", "aha", "wow",
-    "yeah", "yep", "nice", "cool", "ooh", "whoa",
+/// What a piece of speech turned out to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Heard {
+    /// Words meant for the assistant.
+    Request,
+    /// A word of agreement. It does not stop the assistant, but it may be the answer to a
+    /// question, so the model gets to hear it.
+    Acknowledgement,
+    /// Nothing, a hum, or the stray text a transcriber invents for noise.
+    Noise,
+}
+
+/// Sounds people make while listening that carry no meaning.
+const FILLERS: [&str; 17] = [
+    "mm", "mmm", "hm", "hmm", "uh", "um", "oh", "ah", "eh", "er", "erm", "huh", "ha", "aha", "wow", "ooh",
+    "whoa",
 ];
 
-/// True when `transcript` holds words meant for the assistant, as opposed to nothing, a
-/// filler sound, or the stray text a transcriber invents for noise.
-pub fn is_clear_speech(transcript: &str) -> bool {
+/// Short words of agreement.
+const ACKNOWLEDGEMENTS: [&str; 6] = ["yeah", "yep", "yup", "mhm", "cool", "nice"];
+
+/// Sorts a transcript into request, acknowledgement or noise.
+pub fn classify(transcript: &str) -> Heard {
     let lowered = transcript.to_lowercase();
-    let mut words = lowered
+    let words: Vec<&str> = lowered
         .split(|character: char| !character.is_alphanumeric())
         .filter(|word| !word.is_empty())
-        .peekable();
-    if words.peek().is_none() {
-        return false;
-    }
+        .collect();
     // Sessions are English for now, so text in another script is noise that was "heard"
     // as a foreign word.
-    words.any(|word| word.is_ascii() && !is_filler(word))
+    let is_request = |word: &&str| word.is_ascii() && !ACKNOWLEDGEMENTS.contains(word) && !is_filler(word);
+    if words.iter().any(is_request) {
+        return Heard::Request;
+    }
+    if words.iter().any(|word| ACKNOWLEDGEMENTS.contains(word)) {
+        return Heard::Acknowledgement;
+    }
+    Heard::Noise
 }
 
 /// True for a sound people make while listening, however the transcriber spelled it: a
@@ -60,6 +86,8 @@ fn is_filler(word: &str) -> bool {
 pub struct Gate {
     is_holding: bool,
     is_sound_coming_in: bool,
+    /// An acknowledgement was heard during this pause and kept in the conversation.
+    has_kept_words: bool,
     /// Pieces of speech heard while holding whose words are not known yet.
     awaited: Vec<String>,
 }
@@ -89,7 +117,7 @@ impl Gate {
     pub fn on_speech_stopped(&mut self, item_id: &str) -> Step {
         self.is_sound_coming_in = false;
         if !self.is_holding {
-            // Nothing was interrupted, so there is no reason to make the person wait.
+            // Nothing is paused, so there is no reason to make the person wait.
             return Step::Reply;
         }
         self.awaited.push(item_id.to_owned());
@@ -101,25 +129,31 @@ impl Gate {
         if !self.take_awaited(item_id) {
             return Step::Nothing;
         }
-        if is_clear_speech(transcript) {
-            return self.interrupt();
-        }
+        let discard = match classify(transcript) {
+            Heard::Request => return self.interrupt(),
+            Heard::Acknowledgement => {
+                self.has_kept_words = true;
+                None
+            }
+            Heard::Noise => Some(item_id.to_owned()),
+        };
         if self.is_sound_coming_in || !self.awaited.is_empty() {
-            return Step::Discard(item_id.to_owned());
+            return discard.map_or(Step::Nothing, Step::Discard);
         }
         self.is_holding = false;
-        Step::Resume(item_id.to_owned())
+        Step::Resume { discard, should_reply: std::mem::take(&mut self.has_kept_words) }
     }
 
-    /// The words of the item `item_id` did not arrive in time. Treated as real speech: a
-    /// request that was really made must never be dropped.
+    /// The words of the item `item_id` did not arrive in time. Treated as a request: one
+    /// that was really made must never be dropped.
     pub fn on_timeout(&mut self, item_id: &str) -> Step {
         if self.take_awaited(item_id) { self.interrupt() } else { Step::Nothing }
     }
 
-    /// Forgets everything, for when the assistant was stopped some other way.
+    /// Ends any pause, for when the assistant was stopped some other way. Whether sound is
+    /// coming in right now is a fact about the microphone and is kept.
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self { is_sound_coming_in: self.is_sound_coming_in, ..Self::default() };
     }
 
     fn take_awaited(&mut self, item_id: &str) -> bool {
@@ -131,11 +165,10 @@ impl Gate {
     }
 
     fn interrupt(&mut self) -> Step {
-        let is_sound_coming_in = self.is_sound_coming_in;
         self.reset();
-        // More speech may follow; it belongs to the same request, not to a new hold.
-        self.is_sound_coming_in = is_sound_coming_in;
-        Step::Interrupt
+        // While the person is still speaking, the rest belongs to the same request: the
+        // reply is asked for when the sound stops.
+        Step::Interrupt { should_reply: !self.is_sound_coming_in }
     }
 }
 
@@ -143,31 +176,32 @@ impl Gate {
 mod tests {
     use super::*;
 
+    const INTERRUPT_AND_REPLY: Step = Step::Interrupt { should_reply: true };
+
+    fn resume_after_noise(item_id: &str) -> Step {
+        Step::Resume { discard: Some(item_id.to_owned()), should_reply: false }
+    }
+
     #[test]
-    fn noise_and_fillers_are_not_clear_speech() {
-        for transcript in [
-            "",
-            "   ",
-            ".",
-            "Mm.",
-            "Hmm...",
-            "uh, um",
-            "Oh!",
-            "음.",
-            "어?",
-            "Yeah.",
-            "Wow, nice",
-            "MMN",
-            "Hmn",
-        ] {
-            assert!(!is_clear_speech(transcript), "{transcript:?}");
+    fn noise_and_fillers_are_noise() {
+        for transcript in
+            ["", "   ", ".", "Mm.", "Hmm...", "uh, um", "Oh!", "음.", "어?", "Wow", "MMN", "Hmn"]
+        {
+            assert_eq!(classify(transcript), Heard::Noise, "{transcript:?}");
         }
     }
 
     #[test]
-    fn requests_are_clear_speech() {
-        for transcript in ["Stop.", "No", "wait", "Okay, open Safari", "Oh, close that window", "3", "Rock"] {
-            assert!(is_clear_speech(transcript), "{transcript:?}");
+    fn words_of_agreement_are_acknowledgements() {
+        for transcript in ["Yeah.", "yep", "Mhm.", "Oh, nice", "cool, cool"] {
+            assert_eq!(classify(transcript), Heard::Acknowledgement, "{transcript:?}");
+        }
+    }
+
+    #[test]
+    fn everything_else_is_a_request() {
+        for transcript in ["Stop.", "No", "wait", "Okay, open Safari", "Yes", "Yeah, do it", "3", "Rock"] {
+            assert_eq!(classify(transcript), Heard::Request, "{transcript:?}");
         }
     }
 
@@ -186,7 +220,7 @@ mod tests {
         assert_eq!(gate.on_speech_started(true), Step::Pause);
         assert!(gate.is_holding());
         assert_eq!(gate.on_speech_stopped("a"), Step::Wait("a".to_owned()));
-        assert_eq!(gate.on_transcript("a", ""), Step::Resume("a".to_owned()));
+        assert_eq!(gate.on_transcript("a", ""), resume_after_noise("a"));
         assert!(!gate.is_holding());
     }
 
@@ -195,9 +229,21 @@ mod tests {
         let mut gate = Gate::default();
         gate.on_speech_started(true);
         gate.on_speech_stopped("a");
-        assert_eq!(gate.on_transcript("a", "No, stop that."), Step::Interrupt);
+        assert_eq!(gate.on_transcript("a", "No, stop that."), INTERRUPT_AND_REPLY);
         assert!(!gate.is_holding());
         assert_eq!(gate.on_timeout("a"), Step::Nothing);
+    }
+
+    #[test]
+    fn an_acknowledgement_resumes_and_is_answered_afterwards() {
+        let mut gate = Gate::default();
+        gate.on_speech_started(true);
+        gate.on_speech_stopped("a");
+        assert_eq!(gate.on_transcript("a", "Yeah."), Step::Resume { discard: None, should_reply: true });
+        // The next pause starts clean.
+        gate.on_speech_started(true);
+        gate.on_speech_stopped("b");
+        assert_eq!(gate.on_transcript("b", ""), resume_after_noise("b"));
     }
 
     #[test]
@@ -205,7 +251,7 @@ mod tests {
         let mut gate = Gate::default();
         gate.on_speech_started(true);
         gate.on_speech_stopped("a");
-        assert_eq!(gate.on_timeout("a"), Step::Interrupt);
+        assert_eq!(gate.on_timeout("a"), INTERRUPT_AND_REPLY);
         assert_eq!(gate.on_transcript("a", ""), Step::Nothing);
     }
 
@@ -218,7 +264,21 @@ mod tests {
         assert_eq!(gate.on_transcript("a", "Mm."), Step::Discard("a".to_owned()));
         assert!(gate.is_holding());
         assert_eq!(gate.on_speech_stopped("b"), Step::Wait("b".to_owned()));
-        assert_eq!(gate.on_transcript("b", "close the window"), Step::Interrupt);
+        assert_eq!(gate.on_transcript("b", "close the window"), INTERRUPT_AND_REPLY);
+    }
+
+    #[test]
+    fn a_request_whose_speaker_is_still_talking_is_answered_when_they_stop() {
+        let mut gate = Gate::default();
+        gate.on_speech_started(true);
+        gate.on_speech_stopped("a");
+        gate.on_speech_started(true);
+        assert_eq!(gate.on_transcript("a", "Stop."), Step::Interrupt { should_reply: false });
+        assert!(!gate.is_holding());
+        // The app stops the assistant, which resets the gate; the microphone state survives.
+        gate.reset();
+        assert_eq!(gate.on_speech_stopped("b"), Step::Reply);
+        assert_eq!(gate.on_transcript("b", "Open Safari instead"), Step::Nothing);
     }
 
     #[test]
@@ -229,7 +289,21 @@ mod tests {
         gate.on_speech_started(true);
         gate.on_speech_stopped("b");
         assert_eq!(gate.on_transcript("b", ""), Step::Discard("b".to_owned()));
-        assert_eq!(gate.on_transcript("a", "uh"), Step::Resume("a".to_owned()));
+        assert_eq!(gate.on_transcript("a", "uh"), resume_after_noise("a"));
+    }
+
+    #[test]
+    fn an_acknowledgement_in_one_piece_is_answered_after_noise_in_the_other() {
+        let mut gate = Gate::default();
+        gate.on_speech_started(true);
+        gate.on_speech_stopped("a");
+        gate.on_speech_started(true);
+        gate.on_speech_stopped("b");
+        assert_eq!(gate.on_transcript("a", "yep"), Step::Nothing);
+        assert_eq!(
+            gate.on_transcript("b", ""),
+            Step::Resume { discard: Some("b".to_owned()), should_reply: true }
+        );
     }
 
     #[test]
@@ -240,7 +314,7 @@ mod tests {
         gate.on_speech_started(true);
         gate.on_speech_stopped("b");
         assert_eq!(gate.on_transcript("b", ""), Step::Discard("b".to_owned()));
-        assert_eq!(gate.on_transcript("a", "stop"), Step::Interrupt);
+        assert_eq!(gate.on_transcript("a", "stop"), INTERRUPT_AND_REPLY);
     }
 
     #[test]

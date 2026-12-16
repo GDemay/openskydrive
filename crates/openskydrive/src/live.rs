@@ -69,6 +69,8 @@ enum Work {
     Watch,
     /// Send typed text, after any picture queued before it.
     Say(String),
+    /// Ask for a reply to what the person said, after any picture queued before it.
+    Reply,
 }
 
 /// What the conductor reacts to.
@@ -560,7 +562,9 @@ impl Conductor {
                     session_log::record("you", text.trim());
                     let step = self.gate.on_transcript(&item_id, &text);
                     // Noise that was heard as a word is not part of the conversation.
-                    if !matches!(step, gate::Step::Resume(_) | gate::Step::Discard(_)) {
+                    let is_noise =
+                        matches!(step, gate::Step::Resume { discard: Some(_), .. } | gate::Step::Discard(_));
+                    if !is_noise {
                         self.transcript.push("User", &text);
                         print_line("You", text.trim());
                     }
@@ -581,7 +585,10 @@ impl Conductor {
                 }
                 EngineEvent::ResponseStarted { is_cancelled } => {
                     self.is_reply_active = true;
-                    self.shared.is_reply_expected.store(false, Ordering::SeqCst);
+                    // A reply cancelled as it starts is not the one being waited for.
+                    if !is_cancelled {
+                        self.shared.is_reply_expected.store(false, Ordering::SeqCst);
+                    }
                     // A reply requested before the interruption is cancelled as it starts;
                     // anything it still sends belongs to the turn before.
                     self.is_reply_interrupted |= is_cancelled;
@@ -663,22 +670,33 @@ impl Conductor {
                     let _ = signals.send(Signal::WordsOverdue(item_id));
                 });
             }
-            gate::Step::Reply => {
-                self.shared.is_reply_expected.store(true, Ordering::SeqCst);
-                self.shared.send(EngineInput::Reply);
-            }
-            gate::Step::Interrupt => {
+            gate::Step::Reply => self.ask_for_reply(),
+            gate::Step::Interrupt { should_reply } => {
                 self.interrupt();
-                self.shared.is_reply_expected.store(true, Ordering::SeqCst);
-                self.shared.send(EngineInput::Reply);
+                if should_reply {
+                    self.ask_for_reply();
+                }
             }
             gate::Step::Discard(item_id) => self.shared.send(EngineInput::Discard(item_id)),
-            gate::Step::Resume(item_id) => {
-                session_log::record("resume", "it was not speech; carrying on");
-                self.shared.send(EngineInput::Discard(item_id));
+            gate::Step::Resume { discard, should_reply } => {
+                session_log::record("resume", "it was not a request; carrying on");
+                if let Some(item_id) = discard {
+                    self.shared.send(EngineInput::Discard(item_id));
+                }
                 self.set_held(false);
+                if should_reply {
+                    // Asked for once the assistant has finished what it was saying.
+                    self.shared.send(EngineInput::Reply);
+                }
             }
         }
+    }
+
+    /// Asks the model to answer the person. The request goes through the worker so that it
+    /// follows the picture taken when they spoke; the model must see the screen as it is.
+    fn ask_for_reply(&self) {
+        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+        self.send_work(Work::Reply);
     }
 
     /// Pauses or resumes the assistant's voice and its next commands, losing neither.
@@ -713,6 +731,8 @@ impl Conductor {
 
     /// Waits for the spoken answer to finish playing, lingers, and exits.
     fn exit_after_playback(&self) -> ! {
+        // Nothing after this point can end a pause, so the rest of the answer is played now.
+        self.set_held(false);
         let deadline = Instant::now() + MAX_PLAYBACK_WAIT;
         while self.playback.as_ref().is_some_and(osd_audio::Playback::is_active) && Instant::now() < deadline
         {
@@ -773,6 +793,7 @@ impl Worker {
                     }
                 }
                 Work::Say(text) => self.shared.send(EngineInput::Text(text)),
+                Work::Reply => self.shared.send(EngineInput::Reply),
                 Work::Line { call_id, line, turn } => {
                     if !calls.contains_key(&call_id) {
                         // Keys pressed before this batch began say nothing about it.
@@ -850,15 +871,15 @@ impl Worker {
             zoom,
             should_reply: !is_stale,
         });
-        if is_stale {
-            self.shared.is_reply_expected.store(false, Ordering::SeqCst);
-        }
     }
 
     /// Waits while the assistant is paused because of a sound. The pause ends when the sound
     /// turns out to be noise, or when the person's words make this batch stale.
     fn wait_while_held(&self, turn: u64) {
         while self.shared.is_held.load(Ordering::SeqCst)
+            // A key or button held down must not stay down for the length of a pause: the
+            // batch goes on until it has let go.
+            && !lock(&self.executor).is_holding()
             && !self.is_stale(turn)
             && !IS_SHUTTING_DOWN.load(Ordering::SeqCst)
         {
