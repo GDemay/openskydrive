@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/brand/banner.png" alt="OpenSkyDrive: a voice assistant that shares your Mac" width="100%">
+</p>
+
 # OpenSkyDrive
 
 A voice assistant that shares your Mac. You talk to it; it sees your screen, talks back, uses
