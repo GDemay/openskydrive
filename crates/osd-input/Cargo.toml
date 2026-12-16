@@ -14,4 +14,5 @@ osd-command = { path = "../osd-command" }
 thiserror = "2.0.21"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
 core-graphics = { version = "0.25.0", features = ["highsierra"] }

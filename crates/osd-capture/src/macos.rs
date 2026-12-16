@@ -1,11 +1,12 @@
 //! Capture of the primary display through ScreenCaptureKit.
 
-use crate::{CaptureError, Frame, picture_size};
+use crate::{CaptureError, Frame, PixelLayout, Region, picture_size, thumbnail};
 use block2::RcBlock;
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImageCompressionFactor};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGImage, CGMainDisplayID};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber};
 use objc2_screen_capture_kit::{
@@ -46,6 +47,8 @@ pub struct ScreenCapturer {
     is_hidden: HiddenApp,
     width: u32,
     height: u32,
+    /// Screen points per picture pixel.
+    points_per_pixel: f64,
 }
 
 impl ScreenCapturer {
@@ -68,7 +71,13 @@ impl ScreenCapturer {
             configuration.setShowsCursor(true);
             configuration
         };
-        Ok(Self { configuration, is_hidden, width, height })
+        Ok(Self {
+            configuration,
+            is_hidden,
+            width,
+            height,
+            points_per_pixel: display_width / f64::from(width),
+        })
     }
 
     /// Picture size in pixels.
@@ -84,6 +93,36 @@ impl ScreenCapturer {
     /// # Errors
     /// Returns an error when macOS fails, does not answer in time, or encoding fails.
     pub fn capture(&self) -> Result<Frame, CaptureError> {
+        self.capture_with(&self.configuration)
+    }
+
+    /// Takes an enlarged picture of `region` (in picture pixels). The result has the same
+    /// pixel size as a full picture, so the region appears larger and sharper.
+    ///
+    /// # Errors
+    /// As [`ScreenCapturer::capture`].
+    pub fn capture_region(&self, region: Region) -> Result<Frame, CaptureError> {
+        let scale = self.points_per_pixel;
+        let source = CGRect {
+            origin: CGPoint { x: region.left * scale, y: region.top * scale },
+            size: CGSize {
+                width: (region.right - region.left) * scale,
+                height: (region.bottom - region.top) * scale,
+            },
+        };
+        // SAFETY: plain property setters on a configuration object this function owns.
+        let configuration = unsafe {
+            let configuration = SCStreamConfiguration::new();
+            configuration.setSourceRect(source);
+            configuration.setWidth(self.width as usize);
+            configuration.setHeight(self.height as usize);
+            configuration.setShowsCursor(true);
+            configuration
+        };
+        self.capture_with(&configuration)
+    }
+
+    fn capture_with(&self, configuration: &SCStreamConfiguration) -> Result<Frame, CaptureError> {
         let (filter, _, _) = primary_display_filter(self.is_hidden)?;
         let (sender, receiver) = mpsc::channel();
         let handler = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
@@ -102,12 +141,12 @@ impl ScreenCapturer {
         unsafe {
             SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
                 &filter,
-                &self.configuration,
+                configuration,
                 Some(&handler),
             );
         }
-        let jpeg = receiver.recv_timeout(TIMEOUT).map_err(|_| CaptureError::TimedOut)??;
-        Ok(Frame { jpeg, width: self.width, height: self.height })
+        let (jpeg, thumbnail) = receiver.recv_timeout(TIMEOUT).map_err(|_| CaptureError::TimedOut)??;
+        Ok(Frame { jpeg, width: self.width, height: self.height, thumbnail })
     }
 }
 
@@ -160,8 +199,10 @@ fn filter_for_primary(
     }
 }
 
-fn encode_jpeg(image: &CGImage) -> Result<Vec<u8>, CaptureError> {
+/// Encodes the picture as JPEG and builds its brightness map.
+fn encode_jpeg(image: &CGImage) -> Result<(Vec<u8>, Vec<u8>), CaptureError> {
     let bitmap = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), image);
+    let cells = brightness_map(&bitmap);
     // SAFETY: the key is a valid AppKit constant and the value is the NSNumber it expects.
     let data = unsafe {
         let properties = NSDictionary::from_slices(
@@ -170,5 +211,24 @@ fn encode_jpeg(image: &CGImage) -> Result<Vec<u8>, CaptureError> {
         );
         bitmap.representationUsingType_properties(NSBitmapImageFileType::JPEG, &properties)
     };
-    data.map(|data| data.to_vec()).ok_or(CaptureError::Encoding)
+    data.map(|data| (data.to_vec(), cells)).ok_or(CaptureError::Encoding)
+}
+
+/// The picture's coarse brightness map, or an empty one when the pixels cannot be read.
+fn brightness_map(bitmap: &NSBitmapImageRep) -> Vec<u8> {
+    let to_size = |value: isize| usize::try_from(value).unwrap_or(0);
+    let layout = PixelLayout {
+        width: to_size(bitmap.pixelsWide()),
+        height: to_size(bitmap.pixelsHigh()),
+        bytes_per_row: to_size(bitmap.bytesPerRow()),
+        bytes_per_pixel: to_size(bitmap.bitsPerPixel()) / 8,
+    };
+    let data = bitmap.bitmapData();
+    if data.is_null() || layout.height == 0 {
+        return Vec::new();
+    }
+    // SAFETY: `bitmapData` points to `bytesPerRow * pixelsHigh` bytes owned by the bitmap,
+    // which outlives this borrow; `thumbnail` checks every other dimension against the length.
+    let pixels = unsafe { std::slice::from_raw_parts(data, layout.bytes_per_row * layout.height) };
+    thumbnail(pixels, layout)
 }

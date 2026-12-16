@@ -6,8 +6,6 @@
 #[cfg(target_os = "macos")]
 pub mod macos;
 
-use std::hash::{DefaultHasher, Hash, Hasher};
-
 /// One picture of the screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -17,6 +15,76 @@ pub struct Frame {
     pub width: u32,
     /// Picture height in pixels.
     pub height: u32,
+    /// A coarse brightness map of the picture ([`THUMBNAIL_COLUMNS`] x [`THUMBNAIL_ROWS`]),
+    /// used to tell whether the screen changed. Empty when it could not be computed.
+    pub thumbnail: Vec<u8>,
+}
+
+/// Columns in a frame's thumbnail.
+pub const THUMBNAIL_COLUMNS: usize = 64;
+/// Rows in a frame's thumbnail.
+pub const THUMBNAIL_ROWS: usize = 40;
+/// How much a thumbnail cell's brightness must move to count as changed.
+const CELL_THRESHOLD: u8 = 16;
+/// The share of cells that must change for the screen to count as changed. A blinking text
+/// cursor or a ticking clock stays below this; a new window or dialog does not.
+const CHANGED_SHARE: f64 = 0.015;
+
+/// Layout of raw pixel data, as rows of packed samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelLayout {
+    /// Pixels per row.
+    pub width: usize,
+    /// Number of rows.
+    pub height: usize,
+    /// Bytes from the start of one row to the start of the next.
+    pub bytes_per_row: usize,
+    /// Bytes per pixel; the first three are taken as colour.
+    pub bytes_per_pixel: usize,
+}
+
+/// Builds a coarse brightness map from raw pixels: each cell is the average of a few pixels
+/// spread over its part of the picture. Returns an empty map when the layout does not fit
+/// the data.
+pub fn thumbnail(pixels: &[u8], layout: PixelLayout) -> Vec<u8> {
+    let PixelLayout { width, height, bytes_per_row, bytes_per_pixel } = layout;
+    let is_valid = width >= THUMBNAIL_COLUMNS
+        && height >= THUMBNAIL_ROWS
+        && bytes_per_pixel >= 1
+        && bytes_per_row >= width * bytes_per_pixel
+        && pixels.len() >= bytes_per_row * (height - 1) + width * bytes_per_pixel;
+    if !is_valid {
+        return Vec::new();
+    }
+    let colour_bytes = bytes_per_pixel.min(3);
+    let mut cells = Vec::with_capacity(THUMBNAIL_COLUMNS * THUMBNAIL_ROWS);
+    for row in 0..THUMBNAIL_ROWS {
+        for column in 0..THUMBNAIL_COLUMNS {
+            let mut total = 0_usize;
+            // A 3 x 3 spread of sample points inside the cell.
+            for step_y in 0..3 {
+                for step_x in 0..3 {
+                    let x = (column * 6 + 1 + step_x * 2) * width / (THUMBNAIL_COLUMNS * 6);
+                    let y = (row * 6 + 1 + step_y * 2) * height / (THUMBNAIL_ROWS * 6);
+                    let start = y * bytes_per_row + x * bytes_per_pixel;
+                    let pixel = &pixels[start..start + colour_bytes];
+                    total += pixel.iter().map(|sample| usize::from(*sample)).sum::<usize>() / colour_bytes;
+                }
+            }
+            cells.push((total / 9) as u8);
+        }
+    }
+    cells
+}
+
+/// True when two thumbnails differ enough to call the screen changed. Thumbnails of
+/// different sizes, or empty ones, always count as changed.
+pub fn has_changed(before: &[u8], after: &[u8]) -> bool {
+    if before.is_empty() || before.len() != after.len() {
+        return true;
+    }
+    let changed = before.iter().zip(after).filter(|(old, new)| old.abs_diff(**new) > CELL_THRESHOLD).count();
+    changed as f64 >= before.len() as f64 * CHANGED_SHARE
 }
 
 /// Why a capture failed.
@@ -61,26 +129,51 @@ fn round_to_even(value: f64) -> u32 {
     rounded - rounded % 2
 }
 
-/// Remembers the last picture sent so unchanged pictures can be skipped.
+/// A rectangle in picture pixels: left, top, right, bottom.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Region {
+    /// Left edge.
+    pub left: f64,
+    /// Top edge.
+    pub top: f64,
+    /// Right edge.
+    pub right: f64,
+    /// Bottom edge.
+    pub bottom: f64,
+}
+
+/// How many times larger a zoomed picture shows its area.
+pub const ZOOM_FACTOR: f64 = 3.0;
+
+/// The part of a `width` x `height` picture shown when zooming in on `(x, y)`: one
+/// [`ZOOM_FACTOR`]th of each side, centred on the point and moved to stay inside the picture.
+pub fn zoom_region(x: f64, y: f64, width: f64, height: f64) -> Region {
+    let (region_width, region_height) = (width / ZOOM_FACTOR, height / ZOOM_FACTOR);
+    // A point that is not a number is read as the picture's centre; an infinite one is
+    // clamped to the nearest edge like any other point outside the picture.
+    let x = if x.is_nan() { width / 2.0 } else { x };
+    let y = if y.is_nan() { height / 2.0 } else { y };
+    let left = (x - region_width / 2.0).clamp(0.0, (width - region_width).max(0.0));
+    let top = (y - region_height / 2.0).clamp(0.0, (height - region_height).max(0.0));
+    Region { left, top, right: left + region_width, bottom: top + region_height }
+}
+
+/// Remembers the last picture the model was given, so pictures of an unchanged screen can
+/// be skipped.
 #[derive(Debug, Default)]
 pub struct ChangeDetector {
-    last: Option<u64>,
+    last: Vec<u8>,
 }
 
 impl ChangeDetector {
-    /// True if `frame` differs from the previous frame given to this method.
-    pub fn is_new(&mut self, frame: &Frame) -> bool {
-        let mut hasher = DefaultHasher::new();
-        frame.jpeg.hash(&mut hasher);
-        let digest = hasher.finish();
-        let is_new = self.last != Some(digest);
-        self.last = Some(digest);
-        is_new
+    /// True if the screen in `frame` differs visibly from the last remembered one.
+    pub fn is_new(&self, frame: &Frame) -> bool {
+        has_changed(&self.last, &frame.thumbnail)
     }
 
-    /// Forgets the last picture, so the next one counts as new.
-    pub fn reset(&mut self) {
-        self.last = None;
+    /// Remembers `frame` as the picture the model now has.
+    pub fn remember(&mut self, frame: &Frame) {
+        self.last.clone_from(&frame.thumbnail);
     }
 }
 
@@ -88,8 +181,12 @@ impl ChangeDetector {
 mod tests {
     use super::*;
 
-    fn frame(bytes: &[u8]) -> Frame {
-        Frame { jpeg: bytes.to_vec(), width: 2, height: 2 }
+    fn frame(thumbnail: Vec<u8>) -> Frame {
+        Frame { jpeg: Vec::new(), width: 2, height: 2, thumbnail }
+    }
+
+    fn layout(width: usize, height: usize) -> PixelLayout {
+        PixelLayout { width, height, bytes_per_row: width * 4, bytes_per_pixel: 4 }
     }
 
     #[test]
@@ -111,12 +208,225 @@ mod tests {
     }
 
     #[test]
+    fn a_zoom_region_is_centred_and_stays_inside() {
+        let centre = zoom_region(600.0, 300.0, 1200.0, 900.0);
+        assert_eq!(centre, Region { left: 400.0, top: 150.0, right: 800.0, bottom: 450.0 });
+        let corner = zoom_region(5.0, 895.0, 1200.0, 900.0);
+        assert_eq!(corner, Region { left: 0.0, top: 600.0, right: 400.0, bottom: 900.0 });
+        let beyond = zoom_region(5000.0, -20.0, 1200.0, 900.0);
+        assert_eq!(beyond, Region { left: 800.0, top: 0.0, right: 1200.0, bottom: 300.0 });
+    }
+
+    #[test]
     fn unchanged_pictures_are_skipped() {
         let mut detector = ChangeDetector::default();
-        assert!(detector.is_new(&frame(b"one")));
-        assert!(!detector.is_new(&frame(b"one")));
-        assert!(detector.is_new(&frame(b"two")));
-        detector.reset();
-        assert!(detector.is_new(&frame(b"two")));
+        let cells = THUMBNAIL_COLUMNS * THUMBNAIL_ROWS;
+        let first = frame(vec![100; cells]);
+        assert!(detector.is_new(&first), "the first picture is always new");
+        detector.remember(&first);
+        assert!(!detector.is_new(&first));
+        // A blinking cursor: a couple of cells.
+        let mut blink = vec![100; cells];
+        blink[5] = 200;
+        blink[6] = 0;
+        assert!(!detector.is_new(&frame(blink)));
+        // A dialog: a block of cells.
+        let mut dialog = vec![100; cells];
+        dialog[..cells / 20].fill(240);
+        assert!(detector.is_new(&frame(dialog)));
+        // No thumbnail: assume the screen changed.
+        assert!(detector.is_new(&frame(Vec::new())));
+    }
+
+    #[test]
+    fn small_brightness_drift_is_not_a_change() {
+        let cells = THUMBNAIL_COLUMNS * THUMBNAIL_ROWS;
+        assert!(!has_changed(&vec![100; cells], &vec![100 + CELL_THRESHOLD; cells]));
+        assert!(has_changed(&vec![100; cells], &vec![101 + CELL_THRESHOLD; cells]));
+    }
+
+    #[test]
+    fn a_thumbnail_maps_brightness_by_position() {
+        let (width, height) = (640, 400);
+        let mut pixels = vec![0_u8; width * height * 4];
+        // The right half is white.
+        for y in 0..height {
+            for x in width / 2..width {
+                let start = (y * width + x) * 4;
+                pixels[start..start + 3].fill(255);
+            }
+        }
+        let cells = thumbnail(&pixels, layout(width, height));
+        assert_eq!(cells.len(), THUMBNAIL_COLUMNS * THUMBNAIL_ROWS);
+        assert_eq!(cells[0], 0);
+        assert_eq!(cells[THUMBNAIL_COLUMNS - 1], 255);
+        assert_eq!(cells[cells.len() - 1], 255);
+        assert_eq!(cells[cells.len() - THUMBNAIL_COLUMNS], 0);
+    }
+
+    #[test]
+    fn a_layout_that_does_not_fit_gives_no_thumbnail() {
+        assert!(thumbnail(&[0; 16], layout(640, 400)).is_empty());
+        assert!(thumbnail(&[0; 64], layout(4, 4)).is_empty());
+        let short_rows = PixelLayout { width: 640, height: 400, bytes_per_row: 100, bytes_per_pixel: 4 };
+        assert!(thumbnail(&vec![0; 640 * 400 * 4], short_rows).is_empty());
+    }
+
+    fn uniform(
+        width: usize,
+        height: usize,
+        bytes_per_row: usize,
+        bytes_per_pixel: usize,
+        value: u8,
+    ) -> (Vec<u8>, PixelLayout) {
+        let layout = PixelLayout { width, height, bytes_per_row, bytes_per_pixel };
+        (vec![value; bytes_per_row * (height - 1) + width * bytes_per_pixel], layout)
+    }
+
+    #[test]
+    fn the_smallest_picture_that_fits_gives_a_thumbnail() {
+        let (pixels, layout) = uniform(THUMBNAIL_COLUMNS, THUMBNAIL_ROWS, THUMBNAIL_COLUMNS * 4, 4, 90);
+        let cells = thumbnail(&pixels, layout);
+        assert_eq!(cells.len(), THUMBNAIL_COLUMNS * THUMBNAIL_ROWS);
+        assert!(cells.iter().all(|cell| *cell == 90));
+    }
+
+    #[test]
+    fn a_picture_one_pixel_below_the_minimum_gives_no_thumbnail() {
+        let (pixels, layout) = uniform(THUMBNAIL_COLUMNS - 1, THUMBNAIL_ROWS, 400, 4, 1);
+        assert!(thumbnail(&pixels, layout).is_empty());
+        let (pixels, layout) = uniform(THUMBNAIL_COLUMNS, THUMBNAIL_ROWS - 1, 400, 4, 1);
+        assert!(thumbnail(&pixels, layout).is_empty());
+    }
+
+    #[test]
+    fn zero_sized_or_zero_depth_layouts_give_no_thumbnail() {
+        assert!(thumbnail(&[], layout(0, 0)).is_empty());
+        let zero_depth = PixelLayout { width: 64, height: 40, bytes_per_row: 0, bytes_per_pixel: 0 };
+        assert!(thumbnail(&[0; 4096], zero_depth).is_empty());
+    }
+
+    #[test]
+    fn the_exact_data_length_is_enough_and_one_byte_less_is_not() {
+        let (pixels, layout) = uniform(128, 80, 128 * 4 + 16, 4, 50);
+        assert_eq!(thumbnail(&pixels, layout).len(), THUMBNAIL_COLUMNS * THUMBNAIL_ROWS);
+        assert!(thumbnail(&pixels[..pixels.len() - 1], layout).is_empty());
+    }
+
+    #[test]
+    fn three_byte_pixels_average_their_colour_channels() {
+        let (mut pixels, layout) = uniform(64, 40, 64 * 3, 3, 0);
+        for pixel in pixels.as_chunks_mut::<3>().0.iter_mut() {
+            pixel.copy_from_slice(&[30, 60, 90]);
+        }
+        let cells = thumbnail(&pixels, layout);
+        assert!(cells.iter().all(|cell| *cell == 60));
+    }
+
+    #[test]
+    fn one_byte_pixels_are_used_as_they_are() {
+        let (pixels, layout) = uniform(64, 40, 64, 1, 200);
+        let cells = thumbnail(&pixels, layout);
+        assert_eq!(cells.len(), THUMBNAIL_COLUMNS * THUMBNAIL_ROWS);
+        assert!(cells.iter().all(|cell| *cell == 200));
+    }
+
+    #[test]
+    fn the_fourth_byte_of_a_pixel_is_ignored() {
+        let (mut pixels, layout) = uniform(64, 40, 64 * 4, 4, 0);
+        for pixel in pixels.as_chunks_mut::<4>().0.iter_mut() {
+            pixel.copy_from_slice(&[10, 10, 10, 255]);
+        }
+        assert!(thumbnail(&pixels, layout).iter().all(|cell| *cell == 10));
+    }
+
+    #[test]
+    fn padding_at_the_end_of_each_row_is_never_sampled() {
+        let (width, height, bytes_per_row) = (64, 40, 64 * 4 + 32);
+        let mut pixels = vec![255_u8; bytes_per_row * height];
+        for row in 0..height {
+            pixels[row * bytes_per_row..row * bytes_per_row + width * 4].fill(20);
+        }
+        let layout = PixelLayout { width, height, bytes_per_row, bytes_per_pixel: 4 };
+        assert!(thumbnail(&pixels, layout).iter().all(|cell| *cell == 20));
+    }
+
+    #[test]
+    fn a_row_stride_smaller_than_the_row_gives_no_thumbnail() {
+        let layout = PixelLayout { width: 64, height: 40, bytes_per_row: 64 * 4 - 1, bytes_per_pixel: 4 };
+        assert!(thumbnail(&vec![0; 64 * 4 * 40], layout).is_empty());
+    }
+
+    #[test]
+    fn a_bright_pixel_value_does_not_overflow_the_average() {
+        let (pixels, layout) = uniform(64, 40, 64 * 4, 4, 255);
+        assert!(thumbnail(&pixels, layout).iter().all(|cell| *cell == 255));
+    }
+
+    #[test]
+    fn the_changed_share_boundary_is_exact() {
+        let cells = THUMBNAIL_COLUMNS * THUMBNAIL_ROWS;
+        // 1.5% of 2560 cells is 38.4, so 38 changed cells stay below and 39 reach it.
+        let mut after = vec![100_u8; cells];
+        after[..38].fill(200);
+        assert!(!has_changed(&vec![100; cells], &after));
+        after[38] = 200;
+        assert!(has_changed(&vec![100; cells], &after));
+    }
+
+    #[test]
+    fn a_cell_moving_exactly_the_threshold_is_not_changed_in_either_direction() {
+        let cells = 100;
+        assert!(!has_changed(&vec![100; cells], &vec![100 - CELL_THRESHOLD; cells]));
+        assert!(has_changed(&vec![100; cells], &vec![100 - CELL_THRESHOLD - 1; cells]));
+        assert!(has_changed(&vec![0; cells], &vec![255; cells]));
+    }
+
+    #[test]
+    fn mismatched_or_empty_thumbnails_count_as_changed() {
+        assert!(has_changed(&[], &[]));
+        assert!(has_changed(&[1, 2, 3], &[1, 2]));
+        assert!(has_changed(&[1], &[]));
+    }
+
+    #[test]
+    fn a_zoom_picture_smaller_than_a_region_stays_at_the_origin() {
+        let region = zoom_region(50.0, 50.0, 0.0, 0.0);
+        assert_eq!(region, Region { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 });
+        let tiny = zoom_region(1000.0, 1000.0, 3.0, 6.0);
+        assert_eq!(tiny, Region { left: 2.0, top: 4.0, right: 3.0, bottom: 6.0 });
+    }
+
+    #[test]
+    fn a_negative_picture_size_does_not_panic() {
+        let region = zoom_region(0.0, 0.0, -30.0, -30.0);
+        assert_eq!(region.left, 0.0);
+        assert_eq!(region.top, 0.0);
+    }
+
+    #[test]
+    fn nan_inputs_to_zoom_do_not_panic() {
+        let _ = zoom_region(f64::NAN, f64::NAN, 1200.0, 900.0);
+        let _ = zoom_region(1.0, 1.0, f64::NAN, f64::NAN);
+        let _ = zoom_region(f64::INFINITY, f64::NEG_INFINITY, 1200.0, 900.0);
+    }
+
+    #[test]
+    fn a_nan_zoom_point_gives_a_finite_region() {
+        let region = zoom_region(f64::NAN, 10.0, 1200.0, 900.0);
+        assert!(region.left.is_finite() && region.right.is_finite());
+    }
+
+    #[test]
+    fn an_infinite_zoom_point_is_clamped_inside_the_picture() {
+        let region = zoom_region(f64::INFINITY, f64::NEG_INFINITY, 1200.0, 900.0);
+        assert_eq!(region, Region { left: 800.0, top: 0.0, right: 1200.0, bottom: 300.0 });
+    }
+
+    #[test]
+    fn the_region_always_has_the_zoom_proportions() {
+        let region = zoom_region(300.0, 200.0, 900.0, 600.0);
+        assert_eq!(region.right - region.left, 300.0);
+        assert_eq!(region.bottom - region.top, 200.0);
     }
 }

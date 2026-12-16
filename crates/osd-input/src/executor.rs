@@ -131,9 +131,12 @@ impl<S: EventSink> Executor<S> {
                 self.pause(Duration::from_millis(*milliseconds));
                 Ok(())
             }
-            Command::Inspect | Command::Stop | Command::Draw(_) | Command::Clear { .. } => {
-                Err(InputError::NotInput)
-            }
+            Command::Open(_)
+            | Command::Zoom(_)
+            | Command::Inspect
+            | Command::Stop
+            | Command::Draw(_)
+            | Command::Clear { .. } => Err(InputError::NotInput),
         }
     }
 

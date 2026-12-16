@@ -67,6 +67,7 @@ pub(crate) fn release_input_on_interrupt(executor: Option<SharedExecutor>) -> an
     let cancel = executor.as_ref().map(|executor| lock(executor).cancel_flag());
     ctrlc::set_handler(move || {
         IS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+        crate::session_log::record("end", "stopped by a signal");
         if let (Some(executor), Some(cancel)) = (&executor, &cancel) {
             cancel.store(true, Ordering::Relaxed);
             if let Err(error) = lock(executor).release_all() {
@@ -101,6 +102,58 @@ fn picture_geometry(picture_width: Option<f64>) -> PictureGeometry {
         picture_width.filter(|width| width.is_finite() && *width >= 64.0).unwrap_or(bounds.size.width);
     let height = width * bounds.size.height / bounds.size.width;
     main_display_geometry(width, height)
+}
+
+/// How long an opened app may take to come to the front.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Time for the app's window to appear once it is in front.
+const OPEN_SETTLE: Duration = Duration::from_millis(400);
+
+/// Brings an app to the front by name, starting it if needed, and waits until it is there.
+/// Returns the name of the app that ended up in front.
+///
+/// The name comes from the model. It is passed as one argument to the system's own `open`
+/// tool, never through a shell, and the parser only lets plain names through.
+///
+/// # Errors
+/// Returns a message for the model when no such app exists or it does not come forward.
+pub fn open_app(name: &str) -> Result<String, String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let Some(app) =
+        crate::batch::app_locations(name, home.as_deref()).into_iter().find(|place| place.is_dir())
+    else {
+        return Err(format!("there is no app named `{name}` in the Applications folders"));
+    };
+    let Some(wanted) = osd_inspect::macos::bundle_id_at(&app) else {
+        return Err(format!("`{name}` could not be identified as an app"));
+    };
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg("-a")
+        .arg(&app)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|error| format!("could not run the system's open tool: {error}"))?;
+    if !status.success() {
+        return Err(format!("`{name}` could not be opened"));
+    }
+    let deadline = std::time::Instant::now() + OPEN_TIMEOUT;
+    loop {
+        let now = osd_inspect::macos::frontmost_app();
+        if crate::batch::is_app_in_front(&wanted, now.as_ref().and_then(|app| app.bundle_id.as_deref())) {
+            std::thread::sleep(OPEN_SETTLE);
+            return Ok(now.map_or_else(|| name.to_owned(), |app| app.name));
+        }
+        if std::time::Instant::now() >= deadline {
+            let current = now.map_or_else(|| "unknown".to_owned(), |app| app.name);
+            return Err(format!(
+                "`{name}` is still starting and is not in front yet; the frontmost app is {current}. \
+                 Wait, then check a new picture before typing, because it may come forward at any moment"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Refuses to go on while an app that holds secrets is frontmost.
@@ -209,6 +262,13 @@ impl Worker {
                     let _ = std::io::stdout().lock().write_all(text.as_bytes());
                 }
                 Err(error) => tracing::error!(%error, "inspect failed"),
+            }
+            return Ok(());
+        }
+        if let Command::Open(name) = command {
+            if self.executor.is_some() {
+                let app = open_app(name).map_err(InputError::Other)?;
+                tracing::info!(app, "opened");
             }
             return Ok(());
         }

@@ -5,6 +5,8 @@
 
 mod device;
 mod resample;
+#[cfg(target_os = "macos")]
+mod voice_processing;
 
 pub use device::{AudioIo, start};
 pub use resample::Resampler;
@@ -38,6 +40,7 @@ struct PlaybackState {
     queue: VecDeque<f32>,
     resampler: Resampler,
     last_audible: Option<Instant>,
+    is_paused: bool,
 }
 
 /// The speaker's queue. Cheap to clone; all clones share one queue.
@@ -54,6 +57,7 @@ impl Playback {
             queue: VecDeque::new(),
             resampler: Resampler::new(source_rate, device_rate),
             last_audible: None,
+            is_paused: false,
         };
         Self { state: Arc::new(Mutex::new(state)), device_rate }
     }
@@ -74,18 +78,30 @@ impl Playback {
         let mut state = self.lock();
         state.queue.clear();
         state.resampler.reset();
+        state.is_paused = false;
     }
 
-    /// True while speech is playing or has only just stopped.
+    /// Holds playback where it is, or lets it carry on. Speech that arrives while paused is
+    /// kept and played afterwards.
+    pub fn set_paused(&self, is_paused: bool) {
+        self.lock().is_paused = is_paused;
+    }
+
+    /// True while speech is playing or has only just stopped. Paused speech is not playing.
     pub fn is_active(&self) -> bool {
         let state = self.lock();
-        !state.queue.is_empty() || state.last_audible.is_some_and(|at| at.elapsed() < ECHO_TAIL)
+        (!state.queue.is_empty() && !state.is_paused)
+            || state.last_audible.is_some_and(|at| at.elapsed() < ECHO_TAIL)
     }
 
     /// Fills one device buffer of `channels` interleaved channels, with silence once the queue
     /// is empty.
     pub fn fill(&self, output: &mut [f32], channels: usize) {
         let mut state = self.lock();
+        if state.is_paused {
+            output.fill(0.0);
+            return;
+        }
         let mut has_played = false;
         for frame in output.chunks_mut(channels.max(1)) {
             let sample = state.queue.pop_front();
@@ -119,6 +135,26 @@ pub fn to_pcm16(samples: &[f32]) -> Vec<i16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paused_queue_plays_silence_and_keeps_its_speech() {
+        let playback = Playback::new(24_000, 24_000);
+        playback.push(&[16_384; 8]);
+        assert!(playback.is_active());
+        playback.set_paused(true);
+        assert!(!playback.is_active(), "paused speech must not mute the microphone");
+        let mut output = [1.0_f32; 4];
+        playback.fill(&mut output, 1);
+        assert_eq!(output, [0.0; 4]);
+        playback.set_paused(false);
+        playback.fill(&mut output, 1);
+        assert!(output.iter().all(|sample| *sample > 0.4));
+        playback.set_paused(true);
+        playback.clear();
+        playback.push(&[16_384; 4]);
+        playback.fill(&mut output, 1);
+        assert!(output.iter().all(|sample| *sample > 0.4), "clearing also ends the pause");
+    }
 
     #[test]
     fn downmix_averages_channels() {

@@ -28,14 +28,24 @@ pub enum EngineInput {
         report: String,
         /// The screen after the commands ran.
         picture: Option<Vec<u8>>,
+        /// An enlarged picture of one area, when the batch asked for one.
+        zoom: Option<Vec<u8>>,
         /// Whether the model should reply now. False when the person interrupted and is
         /// already speaking, so their words decide what happens next.
         should_reply: bool,
     },
     /// Typed text from the person, used instead of speech.
     Text(String),
+    /// Background for the model, such as what was said before a reconnect. No reply is
+    /// requested.
+    Context(String),
     /// Stop whatever the model is currently saying or doing.
     Cancel,
+    /// The person said something: ask the model to reply, also right after a
+    /// [`EngineInput::Cancel`].
+    Reply,
+    /// Remove a piece of microphone audio from the conversation, because it was only noise.
+    Discard(String),
 }
 
 /// Something the engine tells the app.
@@ -43,16 +53,25 @@ pub enum EngineInput {
 pub enum EngineEvent {
     /// The session is configured and ready for audio.
     Ready,
-    /// The person started speaking. Playback and any running commands should stop.
+    /// Speech detection heard a sound. It may be the person speaking or just noise.
     SpeechStarted,
-    /// The person stopped speaking.
-    SpeechStopped,
+    /// The sound ended. No reply is started for it: the app asks with
+    /// [`EngineInput::Reply`] or drops it with [`EngineInput::Discard`].
+    SpeechStopped {
+        /// The conversation item the sound was stored as.
+        item_id: String,
+    },
     /// Speech from the model at [`SAMPLE_RATE`].
     Audio(Vec<i16>),
     /// A piece of what the model is saying, as text.
     AssistantText(String),
     /// What the person said, as text.
-    UserText(String),
+    UserText {
+        /// The conversation item the words belong to.
+        item_id: String,
+        /// The words; empty when nothing could be made out.
+        text: String,
+    },
     /// One complete command-language line, to execute now.
     CommandLine {
         /// The call the line belongs to.
