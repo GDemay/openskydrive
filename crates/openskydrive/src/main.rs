@@ -7,6 +7,8 @@ mod batch;
 #[cfg(target_os = "macos")]
 mod doctor;
 #[cfg(target_os = "macos")]
+mod gate;
+#[cfg(target_os = "macos")]
 mod live;
 #[cfg(target_os = "macos")]
 mod runner;

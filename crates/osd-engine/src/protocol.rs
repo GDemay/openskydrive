@@ -39,8 +39,10 @@ pub fn session_update(settings: &SessionSettings) -> Value {
                         // Above the default of 0.5, so a keyboard or a cough is less likely
                         // to count as the person speaking and cut the assistant off.
                         "threshold": SPEECH_THRESHOLD,
-                        "create_response": true,
-                        "interrupt_response": true,
+                        // The app decides both: a sound must not end a reply before it
+                        // is known to be speech, and noise must not be answered.
+                        "create_response": false,
+                        "interrupt_response": false,
                     },
                 },
                 "output": { "format": format, "voice": settings.voice },
@@ -138,9 +140,17 @@ pub enum ServerEvent {
     /// The person started speaking.
     SpeechStarted,
     /// The person stopped speaking.
-    SpeechStopped,
+    SpeechStopped {
+        /// The conversation item the speech was stored as.
+        item_id: String,
+    },
     /// What the person said.
-    InputTranscript(String),
+    InputTranscript {
+        /// The conversation item the words belong to.
+        item_id: String,
+        /// The words.
+        text: String,
+    },
     /// A reply started.
     ResponseCreated,
     /// Speech audio.
@@ -192,10 +202,13 @@ pub fn parse_server_event(text: &str) -> Option<ServerEvent> {
         "session.created" => ServerEvent::SessionCreated,
         "session.updated" => ServerEvent::SessionUpdated,
         "input_audio_buffer.speech_started" => ServerEvent::SpeechStarted,
-        "input_audio_buffer.speech_stopped" => ServerEvent::SpeechStopped,
-        "conversation.item.input_audio_transcription.completed" => {
-            ServerEvent::InputTranscript(string("/transcript").unwrap_or_default())
+        "input_audio_buffer.speech_stopped" => {
+            ServerEvent::SpeechStopped { item_id: string("/item_id").unwrap_or_default() }
         }
+        "conversation.item.input_audio_transcription.completed" => ServerEvent::InputTranscript {
+            item_id: string("/item_id").unwrap_or_default(),
+            text: string("/transcript").unwrap_or_default(),
+        },
         "response.created" => ServerEvent::ResponseCreated,
         "response.output_audio.delta" => match string("/delta").and_then(|delta| decode_audio(&delta)) {
             Some(samples) => ServerEvent::AudioDelta(samples),

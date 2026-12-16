@@ -38,6 +38,9 @@ pub struct Session {
     is_cancel_pending: bool,
     /// A reply was requested while another was still running; ask again when it ends.
     is_reply_owed: bool,
+    /// The owed reply answers the person's own words, so it is also due when the running
+    /// reply ends because it was cancelled.
+    is_reply_owed_to_person: bool,
 }
 
 impl Session {
@@ -63,6 +66,7 @@ impl Session {
             is_reply_requested: false,
             is_cancel_pending: false,
             is_reply_owed: false,
+            is_reply_owed_to_person: false,
         }
     }
 
@@ -93,8 +97,15 @@ impl Session {
                 messages.extend(self.request_reply());
                 messages
             }
+            EngineInput::Reply => {
+                let messages = self.request_reply();
+                self.is_reply_owed_to_person = self.is_reply_owed;
+                messages
+            }
+            EngineInput::Discard(item_id) => vec![protocol::delete_item(&item_id)],
             EngineInput::Cancel => {
                 self.is_reply_owed = false;
+                self.is_reply_owed_to_person = false;
                 // A reply that was requested but has not started cannot be cancelled yet.
                 self.is_cancel_pending = self.is_reply_requested;
                 if self.is_response_active { vec![protocol::response_cancel()] } else { Vec::new() }
@@ -111,8 +122,12 @@ impl Session {
             ServerEvent::SessionCreated => (vec![protocol::session_update(&self.settings)], Vec::new()),
             ServerEvent::SessionUpdated => (Vec::new(), vec![EngineEvent::Ready]),
             ServerEvent::SpeechStarted => (Vec::new(), vec![EngineEvent::SpeechStarted]),
-            ServerEvent::SpeechStopped => (Vec::new(), vec![EngineEvent::SpeechStopped]),
-            ServerEvent::InputTranscript(text) => (Vec::new(), vec![EngineEvent::UserText(text)]),
+            ServerEvent::SpeechStopped { item_id } => {
+                (Vec::new(), vec![EngineEvent::SpeechStopped { item_id }])
+            }
+            ServerEvent::InputTranscript { item_id, text } => {
+                (Vec::new(), vec![EngineEvent::UserText { item_id, text }])
+            }
             ServerEvent::ResponseCreated => {
                 self.is_response_active = true;
                 let is_cancelled = self.is_reply_requested && std::mem::take(&mut self.is_cancel_pending);
@@ -166,7 +181,9 @@ impl Session {
                     .collect();
                 // After an interruption the person's own words decide what happens next, so a
                 // reply owed from before is dropped rather than started over their speech.
-                let is_owed = std::mem::take(&mut self.is_reply_owed) && status != "cancelled";
+                let is_owed_to_person = std::mem::take(&mut self.is_reply_owed_to_person);
+                let is_owed =
+                    std::mem::take(&mut self.is_reply_owed) && (status != "cancelled" || is_owed_to_person);
                 let messages = if is_owed { self.request_reply() } else { Vec::new() };
                 events.push(EngineEvent::ResponseDone {
                     status,
@@ -512,6 +529,50 @@ mod reply_tests {
 
     fn fresh_session() -> Session {
         Session::new(SessionSettings { instructions: "x".to_owned(), voice: "marin".to_owned() })
+    }
+
+    fn types(messages: &[Value]) -> Vec<&str> {
+        messages.iter().filter_map(|message| message["type"].as_str()).collect()
+    }
+
+    #[test]
+    fn a_reply_to_the_person_survives_the_cancelled_reply_before_it() {
+        let mut session = fresh_session();
+        session.outgoing(EngineInput::Text("go".to_owned()));
+        session.incoming(r#"{"type":"response.created"}"#);
+        assert_eq!(types(&session.outgoing(EngineInput::Cancel)), vec!["response.cancel"]);
+        assert!(session.outgoing(EngineInput::Reply).is_empty());
+        let (messages, _) = session.incoming(r#"{"type":"response.done","response":{"status":"cancelled"}}"#);
+        assert_eq!(types(&messages), vec!["response.create"]);
+    }
+
+    #[test]
+    fn a_reply_is_asked_for_at_once_when_nothing_is_running() {
+        let mut session = fresh_session();
+        assert_eq!(types(&session.outgoing(EngineInput::Reply)), vec!["response.create"]);
+    }
+
+    #[test]
+    fn discarding_noise_deletes_its_item() {
+        let mut session = fresh_session();
+        let messages = session.outgoing(EngineInput::Discard("item_7".to_owned()));
+        assert_eq!(types(&messages), vec!["conversation.item.delete"]);
+        assert_eq!(messages[0]["item_id"], "item_7");
+    }
+
+    #[test]
+    fn speech_events_carry_their_item() {
+        let mut session = fresh_session();
+        let (_, events) =
+            session.incoming(r#"{"type":"input_audio_buffer.speech_stopped","item_id":"item_7"}"#);
+        assert_eq!(events, vec![EngineEvent::SpeechStopped { item_id: "item_7".to_owned() }]);
+        let (_, events) = session.incoming(
+            r#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_7","transcript":"hi"}"#,
+        );
+        assert_eq!(
+            events,
+            vec![EngineEvent::UserText { item_id: "item_7".to_owned(), text: "hi".to_owned() }]
+        );
     }
 
     #[test]
