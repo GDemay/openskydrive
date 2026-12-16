@@ -2,24 +2,66 @@
   <img src="assets/brand/banner.png" alt="OpenSkyDrive: a voice assistant that shares your Mac" width="100%">
 </p>
 
-# OpenSkyDrive
+<p align="center">
+  <b>Talk to your Mac. It sees your screen, answers out loud, moves the pointer, types, and draws on the screen to show you things.</b>
+</p>
 
-A voice assistant that shares your Mac. You talk to it; it sees your screen, talks back, uses
-the mouse and keyboard for you, and draws on the screen to point things out.
+<p align="center">
+  <a href="https://github.com/OpenSkyDrive/openskydrive/actions/workflows/ci.yml"><img src="https://github.com/OpenSkyDrive/openskydrive/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/macOS-14%2B-0B0D12?logo=apple&logoColor=white" alt="macOS 14 or later">
+  <img src="https://img.shields.io/badge/Rust-stable-3B82FF?logo=rust&logoColor=white" alt="Rust stable">
+  <img src="https://img.shields.io/badge/licence-MIT%20or%20Apache--2.0-BFDBFF" alt="MIT or Apache-2.0">
+  <img src="https://img.shields.io/badge/status-experimental-FF6A1A" alt="Experimental">
+</p>
 
-Written in Rust, for macOS 14 or later. It is early and experimental, and it controls your
-real mouse and keyboard: read [SECURITY.md](SECURITY.md) before you run it.
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#things-to-say">Things to say</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#command-language">Command language</a> ·
+  <a href="#safety">Safety</a> ·
+  <a href="#roadmap">Roadmap</a>
+</p>
 
-## What you need
+---
 
-- A Mac running macOS 14 or later, with the Xcode command line tools (`xcode-select --install`).
-- Rust, stable toolchain: <https://rustup.rs>.
-- An OpenAI API key with access to the Realtime API. Sessions are billed to that key.
+OpenSkyDrive is an open-source voice assistant for macOS, written in Rust. There is no chat
+window and no wake word: you start it, you talk, and it works on the screen in front of you.
 
-## Install
+> [!WARNING]
+> It is early and experimental, and it controls your **real** mouse and keyboard. Read
+> [SECURITY.md](SECURITY.md) before you run it.
+
+## What it does
+
+| | |
+|---|---|
+| 🎙️ **Listens and talks** | A live voice conversation, with echo cancellation so you can cut in while it is speaking. |
+| 👀 **Sees your screen** | It gets a fresh picture after everything it does, when you start speaking, and when the screen changes by itself. |
+| 🖱️ **Uses the mouse and keyboard** | Clicks, drags, scrolls, types and presses shortcuts as real macOS events, one line at a time as the model thinks. |
+| ✏️ **Draws on the screen** | Circles, boxes, arrows and labels in a click-through overlay, to point at the thing instead of describing it. |
+| 🔎 **Zooms in** | Asks for an enlarged picture of small text and small targets before it clicks. |
+| ✋ **Stops when you say so** | Speak, press Escape twice, or just grab the mouse: it lets go of every key and button at once. |
+| 🔇 **Ignores noise** | A cough or a keyboard only pauses it. It carries on unless you actually said something to it. |
+| 🧾 **Keeps a log** | Every session is written to a local log, so you can see exactly what was said and done. |
+
+## Things to say
+
+- "Open Safari and find the Rust book."
+- "Where do I change the wallpaper?" (it circles the place and tells you)
+- "Zoom in on the top right corner and read me the time."
+- "Type a reply saying I'll be ten minutes late."
+- "What does this error mean?"
+- "Stop." (or just start talking over it)
+
+## Quick start
+
+You need a Mac on macOS 14 or later, the Xcode command line tools (`xcode-select --install`),
+[Rust](https://rustup.rs), and an OpenAI API key with access to the Realtime API. Sessions are
+billed to that key.
 
 ```bash
-git clone <this repository> openskydrive
+git clone https://github.com/OpenSkyDrive/openskydrive.git
 cd openskydrive
 
 # 1. Build the app. macOS gives permissions to the app, not to your terminal.
@@ -41,7 +83,7 @@ scripts/osd start
 Without one it uses an ad hoc signature, which works, but macOS then asks for the permissions
 again after every rebuild. Set `OSD_SIGN_IDENTITY` to choose an identity.
 
-## Use
+## Using it
 
 ```bash
 scripts/osd start                               # talk to it
@@ -55,24 +97,30 @@ scripts/osd doctor                              # permission status
 
 While a session runs:
 
-- **Just talk.** Start speaking at any time to interrupt: the assistant stops talking and
-  acting, and every held key and button is released.
+- **Just talk.** A real request stops the assistant and gets an answer. Noise, a hum or a
+  "wow" only pauses it for a moment, and it carries on where it was.
 - **Press Escape twice** to stop it without speaking.
 - **Use the mouse or keyboard yourself** and the running batch of actions is abandoned.
-- **The menu-bar item** (`◉ OSD`) has Stop and Quit. Ctrl-C in the terminal also quits.
+- **The menu-bar item** has Stop and Quit. Ctrl-C in the terminal also quits.
 
 Useful `start` options: `--voice NAME`, `--model NAME`, `--picture-width PIXELS`,
 `--watch-seconds N` (how often to check for a changed screen; 0 turns it off),
-`--no-echo-cancellation`, `--keychain-service NAME`. `scripts/osd start --help` lists them all.
+`--no-echo-cancellation`, `--no-log`, `--keychain-service NAME`. `scripts/osd start --help`
+lists them all.
+
+<details>
+<summary><b>Using an environment variable instead of the keychain</b></summary>
 
 `scripts/osd` starts the app the way Finder would, so it does not pass your shell's
-environment on. To use `OPENAI_API_KEY` instead of the keychain, run the binary directly:
-`target/OpenSkyDrive.app/Contents/MacOS/openskydrive start`. Permissions then belong to
-your terminal.
+environment on. To use `OPENAI_API_KEY`, run the binary directly:
+`target/OpenSkyDrive.app/Contents/MacOS/openskydrive start`. Permissions then belong to your
+terminal.
+</details>
 
-### Without a model
+<details>
+<summary><b>Driving it by hand, without a model</b></summary>
 
-The command language can be run by hand, which is how the input and drawing code is tested:
+The command language can be run directly, which is how the input and drawing code is tested:
 
 ```bash
 printf 'move 400,300\nrect 380,280,420,320 green\n' | scripts/osd run
@@ -80,22 +128,32 @@ scripts/osd run --no-input < drawing.txt        # draw only, never touch input
 scripts/osd inspect                             # frontmost app's interface as text
 scripts/osd capture /tmp/screen.jpg             # one picture, as the model sees it
 ```
+</details>
 
 ## How it works
 
+```mermaid
+flowchart LR
+    You(("You")) -- "voice" --> App
+    Screen["Your screen"] -- "pictures" --> App
+    App["OpenSkyDrive<br/>(local, Rust)"] <-- "audio, pictures,<br/>command lines" --> Model["Realtime<br/>voice model"]
+    App -- "speech" --> You
+    App -- "mouse and keyboard events" --> Mac["macOS apps"]
+    App -- "shapes and labels" --> Overlay["Click-through overlay"]
+```
+
 1. The app streams your microphone to a realtime voice model (OpenAI Realtime today; the
-   model sits behind one small interface) and sends it pictures of your main display: after
-   every batch of actions, when you start speaking, and when the screen changes by itself.
+   model sits behind one small interface) and sends it pictures of your main display.
 2. The model replies with speech and with lines of a small command language, such as
    `click 640,400`, `text hello`, `open Safari` or `rect 100,100,300,200 orange`.
-3. Each line is carried out the moment it arrives. Input commands become real mouse and
-   keyboard events; drawing commands appear in a transparent, click-through overlay that is
-   left out of the pictures.
-4. After each batch the model gets a report (what ran, what failed, which app is frontmost)
+3. Each line is carried out **the moment it arrives**, while the model is still writing the
+   next one. Input lines become real mouse and keyboard events; drawing lines appear in a
+   transparent overlay that is left out of the pictures.
+4. After each batch the model gets a report (what ran, what failed, which app is in front)
    and a fresh picture, and continues.
 
-Sessions are renewed automatically before the service's 60-minute limit, with the recent
-conversation carried over.
+Sessions renew themselves before the service's 60-minute limit, at a quiet moment, with the
+recent conversation carried over.
 
 ## Command language
 
@@ -119,18 +177,31 @@ Coordinates are pixels in the picture the model sees, origin at the top left.
 | `clear [ID]` | Remove drawings |
 | `stop` | Stop the batch |
 
-## Safety, in short
+## Safety
 
 - Commands are refused while a password manager, Keychain Access or a system password prompt
-  is frontmost, and those apps' windows are left out of every picture.
+  is in front, and those apps' windows are left out of every picture.
 - Speaking, Escape twice, moving the mouse or pressing a key stops the running batch.
 - A failed command skips the rest of its batch and releases all held keys and buttons.
+- `open` only starts apps from the Applications folders, and checks the right app is in front
+  before anything is typed.
 - Text the assistant types is recorded in logs only as a length. What you say is recorded as
   transcribed; `--no-log` turns the session log off.
 - Your screen and microphone audio go to the model provider while a session runs.
 
-This is not a sandbox: the model can click and type anywhere else on your Mac, and text on
+This is **not a sandbox**: the model can click and type anywhere else on your Mac, and text on
 your screen can influence it. [SECURITY.md](SECURITY.md) has the details and the known limits.
+
+## Roadmap
+
+- [x] Voice in and out, with echo cancellation and noise handling
+- [x] Mouse, keyboard, app switching, zoom
+- [x] On-screen drawing overlay
+- [x] Session log, menu-bar item, automatic session renewal
+- [ ] A second model provider (Gemini Live)
+- [ ] Window commands (maximise, minimise, close)
+- [ ] Signed and notarized downloads, so nobody has to build from source
+- [ ] More languages than English
 
 ## Troubleshooting
 
@@ -138,7 +209,7 @@ your screen can influence it. [SECURITY.md](SECURITY.md) has the details and the
 |---|---|
 | `doctor` says a permission is missing after you granted it | Quit and reopen the terminal; if you rebuilt with an ad hoc signature, grant it again |
 | The assistant interrupts itself | `scripts/osd audio-check`; lower the volume, use headphones, or pass `--no-echo-cancellation` |
-| "no OpenAI API key" | Repeat install step 3, or pass `--keychain-service` with the name you used |
+| "no OpenAI API key" | Repeat quick-start step 3, or pass `--keychain-service` with the name you used |
 | It clicks slightly off target | Ask it to zoom first, or try `--picture-width 1600` |
 | Something went wrong and you want to see why | `scripts/osd logs` |
 
@@ -158,7 +229,7 @@ your screen can influence it. [SECURITY.md](SECURITY.md) has the details and the
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). In short:
+Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). In short:
 
 ```bash
 cargo test --workspace
