@@ -15,6 +15,9 @@ pub struct SessionSettings {
     pub voice: String,
 }
 
+/// How sure speech detection must be before it reports speech, from 0 to 1.
+const SPEECH_THRESHOLD: f64 = 0.65;
+
 /// Configures the session: audio formats, turn detection and the one tool.
 pub fn session_update(settings: &SessionSettings) -> Value {
     let format = json!({ "type": "audio/pcm", "rate": SAMPLE_RATE });
@@ -28,10 +31,18 @@ pub fn session_update(settings: &SessionSettings) -> Value {
                 "input": {
                     "format": format,
                     "transcription": { "model": "gpt-4o-mini-transcribe", "language": "en" },
+                    // Filters room noise before speech detection sees it; "far_field" is the
+                    // setting for a laptop or room microphone.
+                    "noise_reduction": { "type": "far_field" },
                     "turn_detection": {
                         "type": "server_vad",
-                        "create_response": true,
-                        "interrupt_response": true,
+                        // Above the default of 0.5, so a keyboard or a cough is less likely
+                        // to count as the person speaking and cut the assistant off.
+                        "threshold": SPEECH_THRESHOLD,
+                        // The app decides both: a sound must not end a reply before it
+                        // is known to be speech, and noise must not be answered.
+                        "create_response": false,
+                        "interrupt_response": false,
                     },
                 },
                 "output": { "format": format, "voice": settings.voice },
@@ -87,6 +98,15 @@ pub fn text_item(text: &str) -> Value {
     })
 }
 
+/// Adds background the model should know but that nobody said to it just now. It is sent
+/// as a system message so it never carries the user's authority.
+pub fn context_item(text: &str) -> Value {
+    json!({
+        "type": "conversation.item.create",
+        "item": { "type": "message", "role": "system", "content": [{ "type": "input_text", "text": text }] },
+    })
+}
+
 /// Returns the result of a tool call.
 pub fn call_output(call_id: &str, report: &str) -> Value {
     json!({
@@ -120,9 +140,17 @@ pub enum ServerEvent {
     /// The person started speaking.
     SpeechStarted,
     /// The person stopped speaking.
-    SpeechStopped,
+    SpeechStopped {
+        /// The conversation item the speech was stored as.
+        item_id: String,
+    },
     /// What the person said.
-    InputTranscript(String),
+    InputTranscript {
+        /// The conversation item the words belong to.
+        item_id: String,
+        /// The words.
+        text: String,
+    },
     /// A reply started.
     ResponseCreated,
     /// Speech audio.
@@ -174,10 +202,13 @@ pub fn parse_server_event(text: &str) -> Option<ServerEvent> {
         "session.created" => ServerEvent::SessionCreated,
         "session.updated" => ServerEvent::SessionUpdated,
         "input_audio_buffer.speech_started" => ServerEvent::SpeechStarted,
-        "input_audio_buffer.speech_stopped" => ServerEvent::SpeechStopped,
-        "conversation.item.input_audio_transcription.completed" => {
-            ServerEvent::InputTranscript(string("/transcript").unwrap_or_default())
+        "input_audio_buffer.speech_stopped" => {
+            ServerEvent::SpeechStopped { item_id: string("/item_id").unwrap_or_default() }
         }
+        "conversation.item.input_audio_transcription.completed" => ServerEvent::InputTranscript {
+            item_id: string("/item_id").unwrap_or_default(),
+            text: string("/transcript").unwrap_or_default(),
+        },
         "response.created" => ServerEvent::ResponseCreated,
         "response.output_audio.delta" => match string("/delta").and_then(|delta| decode_audio(&delta)) {
             Some(samples) => ServerEvent::AudioDelta(samples),
@@ -232,6 +263,15 @@ mod tests {
         let event = audio_append(&samples);
         let encoded = event["audio"].as_str().expect("audio");
         assert_eq!(decode_audio(encoded), Some(samples.to_vec()));
+    }
+
+    #[test]
+    fn session_update_filters_noise_before_speech_detection() {
+        let settings = SessionSettings { instructions: "x".to_owned(), voice: "marin".to_owned() };
+        let input = &session_update(&settings)["session"]["audio"]["input"];
+        assert_eq!(input["noise_reduction"]["type"], "far_field");
+        let threshold = input["turn_detection"]["threshold"].as_f64().unwrap_or_default();
+        assert!(threshold > 0.5 && threshold < 0.9);
     }
 
     #[test]

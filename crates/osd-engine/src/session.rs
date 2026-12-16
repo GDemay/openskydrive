@@ -6,8 +6,10 @@ use crate::line_stream::LineStream;
 use crate::protocol::{self, ServerEvent, SessionSettings};
 use crate::{EngineEvent, EngineInput};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
+/// The service's error code for cancelling a reply that has already ended.
+const CANCEL_TOO_LATE: &str = "response_cancel_not_active";
 /// How many pictures stay in the conversation. Older ones are deleted so a long session does
 /// not fill the model's context with outdated screens.
 const PICTURES_KEPT: usize = 3;
@@ -25,6 +27,8 @@ struct OpenCall {
 pub struct Session {
     settings: SessionSettings,
     open_calls: HashMap<String, OpenCall>,
+    /// Calls whose commands were handed to the app and whose result has not come back.
+    awaiting_results: HashSet<String>,
     pictures: VecDeque<String>,
     next_picture: u64,
     is_response_active: bool,
@@ -34,20 +38,39 @@ pub struct Session {
     is_cancel_pending: bool,
     /// A reply was requested while another was still running; ask again when it ends.
     is_reply_owed: bool,
+    /// The owed reply answers the person's own words, so it is also due when the running
+    /// reply ends because it was cancelled.
+    is_reply_owed_to_person: bool,
+    /// A sound was heard and the app has not yet said whether it gets a reply.
+    is_sound_unanswered: bool,
 }
 
 impl Session {
+    /// True while the model is replying, a reply is on its way, or a batch of commands is
+    /// being sent or carried out. A session should not be ended while this holds.
+    pub fn is_busy(&self) -> bool {
+        self.is_response_active
+            || self.is_sound_unanswered
+            || self.is_reply_requested
+            || self.is_reply_owed
+            || !self.open_calls.is_empty()
+            || !self.awaiting_results.is_empty()
+    }
+
     /// Creates the state for a new connection.
     pub fn new(settings: SessionSettings) -> Self {
         Self {
             settings,
             open_calls: HashMap::new(),
+            awaiting_results: HashSet::new(),
             pictures: VecDeque::new(),
             next_picture: 0,
             is_response_active: false,
             is_reply_requested: false,
             is_cancel_pending: false,
             is_reply_owed: false,
+            is_reply_owed_to_person: false,
+            is_sound_unanswered: false,
         }
     }
 
@@ -56,9 +79,15 @@ impl Session {
         match input {
             EngineInput::Audio(samples) => vec![protocol::audio_append(&samples)],
             EngineInput::Picture(jpeg) => self.picture(&jpeg),
-            EngineInput::CallResult { call_id, report, picture, should_reply } => {
+            EngineInput::CallResult { call_id, report, picture, zoom, should_reply } => {
+                // A result for a call this connection never made belongs to an earlier
+                // session; the service would reject it.
+                if !self.awaiting_results.remove(&call_id) {
+                    return Vec::new();
+                }
                 let mut messages = vec![protocol::call_output(&call_id, &report)];
-                if let Some(jpeg) = picture {
+                // The full picture first, so the enlarged one is the last thing the model sees.
+                for jpeg in [picture, zoom].into_iter().flatten() {
                     messages.extend(self.picture(&jpeg));
                 }
                 if should_reply {
@@ -66,13 +95,25 @@ impl Session {
                 }
                 messages
             }
+            EngineInput::Context(text) => vec![protocol::context_item(&text)],
             EngineInput::Text(text) => {
                 let mut messages = vec![protocol::text_item(&text)];
                 messages.extend(self.request_reply());
                 messages
             }
+            EngineInput::Reply => {
+                self.is_sound_unanswered = false;
+                let messages = self.request_reply();
+                self.is_reply_owed_to_person = self.is_reply_owed;
+                messages
+            }
+            EngineInput::Discard(item_id) => {
+                self.is_sound_unanswered = false;
+                vec![protocol::delete_item(&item_id)]
+            }
             EngineInput::Cancel => {
                 self.is_reply_owed = false;
+                self.is_reply_owed_to_person = false;
                 // A reply that was requested but has not started cannot be cancelled yet.
                 self.is_cancel_pending = self.is_reply_requested;
                 if self.is_response_active { vec![protocol::response_cancel()] } else { Vec::new() }
@@ -88,9 +129,16 @@ impl Session {
         match event {
             ServerEvent::SessionCreated => (vec![protocol::session_update(&self.settings)], Vec::new()),
             ServerEvent::SessionUpdated => (Vec::new(), vec![EngineEvent::Ready]),
-            ServerEvent::SpeechStarted => (Vec::new(), vec![EngineEvent::SpeechStarted]),
-            ServerEvent::SpeechStopped => (Vec::new(), vec![EngineEvent::SpeechStopped]),
-            ServerEvent::InputTranscript(text) => (Vec::new(), vec![EngineEvent::UserText(text)]),
+            ServerEvent::SpeechStarted => {
+                self.is_sound_unanswered = true;
+                (Vec::new(), vec![EngineEvent::SpeechStarted])
+            }
+            ServerEvent::SpeechStopped { item_id } => {
+                (Vec::new(), vec![EngineEvent::SpeechStopped { item_id }])
+            }
+            ServerEvent::InputTranscript { item_id, text } => {
+                (Vec::new(), vec![EngineEvent::UserText { item_id, text }])
+            }
             ServerEvent::ResponseCreated => {
                 self.is_response_active = true;
                 let is_cancelled = self.is_reply_requested && std::mem::take(&mut self.is_cancel_pending);
@@ -121,6 +169,7 @@ impl Session {
             ServerEvent::CallArgumentsDone { item_id } => match self.open_calls.remove(&item_id) {
                 Some(call) if call.is_ours => {
                     let is_complete = call.lines.is_done();
+                    self.awaiting_results.insert(call.call_id.clone());
                     (Vec::new(), vec![EngineEvent::CallFinished { call_id: call.call_id, is_complete }])
                 }
                 Some(call) => {
@@ -143,13 +192,20 @@ impl Session {
                     .collect();
                 // After an interruption the person's own words decide what happens next, so a
                 // reply owed from before is dropped rather than started over their speech.
-                let is_owed = std::mem::take(&mut self.is_reply_owed) && status != "cancelled";
+                let is_owed_to_person = std::mem::take(&mut self.is_reply_owed_to_person);
+                let is_owed =
+                    std::mem::take(&mut self.is_reply_owed) && (status != "cancelled" || is_owed_to_person);
                 let messages = if is_owed { self.request_reply() } else { Vec::new() };
                 events.push(EngineEvent::ResponseDone {
                     status,
                     is_followup_requested: self.is_reply_requested,
                 });
                 (messages, events)
+            }
+            // A cancel that arrives just after the reply ended on its own. Nothing went wrong
+            // and nothing is waiting, so it is not reported and no state changes.
+            ServerEvent::Error { code: Some(code), .. } if code == CANCEL_TOO_LATE => {
+                (Vec::new(), Vec::new())
             }
             ServerEvent::Error { code, message } => {
                 // The error may be the rejection of a reply request, which then never starts.
@@ -200,7 +256,14 @@ impl Session {
 mod tests {
     use super::*;
 
+    /// A session in which the model has already made the calls these tests answer.
     fn session() -> Session {
+        let mut session = fresh_session();
+        session.awaiting_results.extend(["c1", "c2", "stop"].map(str::to_owned));
+        session
+    }
+
+    fn fresh_session() -> Session {
         Session::new(SessionSettings { instructions: "x".to_owned(), voice: "marin".to_owned() })
     }
 
@@ -250,6 +313,7 @@ mod tests {
             call_id: "c1".to_owned(),
             report: "ok".to_owned(),
             picture: Some(vec![1]),
+            zoom: None,
             should_reply: true,
         };
         let messages = session.outgoing(result);
@@ -270,6 +334,7 @@ mod tests {
             call_id: "c1".to_owned(),
             report: "ok".to_owned(),
             picture: None,
+            zoom: None,
             should_reply: true,
         };
         assert_eq!(types(&session.outgoing(result)), vec!["conversation.item.create", "response.create"]);
@@ -277,6 +342,7 @@ mod tests {
             call_id: "c2".to_owned(),
             report: "interrupted".to_owned(),
             picture: None,
+            zoom: None,
             should_reply: false,
         };
         assert_eq!(types(&session.outgoing(quiet)), vec!["conversation.item.create"]);
@@ -406,6 +472,7 @@ mod tests {
             call_id: call_id.to_owned(),
             report: "ok".to_owned(),
             picture: None,
+            zoom: None,
             should_reply: true,
         };
         assert_eq!(types(&session.outgoing(result("c1"))), vec!["conversation.item.create"]);
@@ -464,8 +531,107 @@ mod tests {
 mod reply_tests {
     use super::*;
 
+    /// A session in which the model has already made the calls these tests answer.
     fn session() -> Session {
+        let mut session = fresh_session();
+        session.awaiting_results.extend(["c1", "c2", "stop"].map(str::to_owned));
+        session
+    }
+
+    fn fresh_session() -> Session {
         Session::new(SessionSettings { instructions: "x".to_owned(), voice: "marin".to_owned() })
+    }
+
+    fn types(messages: &[Value]) -> Vec<&str> {
+        messages.iter().filter_map(|message| message["type"].as_str()).collect()
+    }
+
+    #[test]
+    fn a_reply_to_the_person_survives_the_cancelled_reply_before_it() {
+        let mut session = fresh_session();
+        session.outgoing(EngineInput::Text("go".to_owned()));
+        session.incoming(r#"{"type":"response.created"}"#);
+        assert_eq!(types(&session.outgoing(EngineInput::Cancel)), vec!["response.cancel"]);
+        assert!(session.outgoing(EngineInput::Reply).is_empty());
+        let (messages, _) = session.incoming(r#"{"type":"response.done","response":{"status":"cancelled"}}"#);
+        assert_eq!(types(&messages), vec!["response.create"]);
+    }
+
+    #[test]
+    fn a_reply_is_asked_for_at_once_when_nothing_is_running() {
+        let mut session = fresh_session();
+        assert_eq!(types(&session.outgoing(EngineInput::Reply)), vec!["response.create"]);
+    }
+
+    #[test]
+    fn a_session_is_busy_from_a_sound_until_the_app_has_decided() {
+        let mut session = fresh_session();
+        session.incoming(r#"{"type":"input_audio_buffer.speech_started"}"#);
+        assert!(session.is_busy());
+        session.incoming(r#"{"type":"input_audio_buffer.speech_stopped","item_id":"item_7"}"#);
+        assert!(session.is_busy());
+        session.outgoing(EngineInput::Discard("item_7".to_owned()));
+        assert!(!session.is_busy());
+    }
+
+    #[test]
+    fn discarding_noise_deletes_its_item() {
+        let mut session = fresh_session();
+        let messages = session.outgoing(EngineInput::Discard("item_7".to_owned()));
+        assert_eq!(types(&messages), vec!["conversation.item.delete"]);
+        assert_eq!(messages[0]["item_id"], "item_7");
+    }
+
+    #[test]
+    fn speech_events_carry_their_item() {
+        let mut session = fresh_session();
+        let (_, events) =
+            session.incoming(r#"{"type":"input_audio_buffer.speech_stopped","item_id":"item_7"}"#);
+        assert_eq!(events, vec![EngineEvent::SpeechStopped { item_id: "item_7".to_owned() }]);
+        let (_, events) = session.incoming(
+            r#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_7","transcript":"hi"}"#,
+        );
+        assert_eq!(
+            events,
+            vec![EngineEvent::UserText { item_id: "item_7".to_owned(), text: "hi".to_owned() }]
+        );
+    }
+
+    #[test]
+    fn a_result_for_a_call_of_an_earlier_session_is_dropped() {
+        let mut session = fresh_session();
+        let result = EngineInput::CallResult {
+            call_id: "old".to_owned(),
+            report: "ok".to_owned(),
+            picture: Some(vec![1]),
+            zoom: None,
+            should_reply: true,
+        };
+        assert!(session.outgoing(result).is_empty());
+        assert!(!session.is_busy());
+    }
+
+    #[test]
+    fn a_session_is_busy_from_the_request_until_the_result_is_answered() {
+        let mut session = fresh_session();
+        assert!(!session.is_busy());
+        session.outgoing(EngineInput::Text("go".to_owned()));
+        assert!(session.is_busy());
+        session.incoming(r#"{"type":"response.created"}"#);
+        session.incoming(r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"i1","call_id":"c9","name":"act"}}"#);
+        session.incoming(r#"{"type":"response.function_call_arguments.done","item_id":"i1"}"#);
+        session.incoming(r#"{"type":"response.done","response":{"status":"completed"}}"#);
+        // The reply is over, but the app is still carrying out the batch.
+        assert!(session.is_busy());
+        let result = EngineInput::CallResult {
+            call_id: "c9".to_owned(),
+            report: "ok".to_owned(),
+            picture: None,
+            zoom: None,
+            should_reply: false,
+        };
+        assert_eq!(session.outgoing(result).len(), 1);
+        assert!(!session.is_busy());
     }
 
     #[test]
@@ -490,6 +656,46 @@ mod reply_tests {
         let (_, events) =
             session.incoming(r#"{"type":"response.function_call_arguments.done","item_id":"i1"}"#);
         assert_eq!(events, vec![EngineEvent::CallFinished { call_id: "c1".to_owned(), is_complete: false }]);
+    }
+
+    #[test]
+    fn a_cancel_that_arrives_too_late_is_not_an_error() {
+        let mut session = session();
+        session.incoming(r#"{"type":"response.created"}"#);
+        session.outgoing(EngineInput::Text("more".to_owned()));
+        let late = r#"{"type":"error","error":{"code":"response_cancel_not_active","message":"no active response"}}"#;
+        let (messages, events) = session.incoming(late);
+        assert!(messages.is_empty() && events.is_empty());
+        // The owed reply is still requested when the running one ends.
+        let (messages, _) = session.incoming(r#"{"type":"response.done","response":{"status":"completed"}}"#);
+        assert_eq!(messages[0]["type"], "response.create");
+    }
+
+    #[test]
+    fn an_enlarged_picture_follows_the_full_one() {
+        let mut session = session();
+        let result = EngineInput::CallResult {
+            call_id: "c1".to_owned(),
+            report: "ok".to_owned(),
+            picture: Some(vec![1]),
+            zoom: Some(vec![2]),
+            should_reply: false,
+        };
+        let messages = session.outgoing(result);
+        let kinds: Vec<&str> =
+            messages.iter().filter_map(|message| message["item"]["type"].as_str()).collect();
+        assert_eq!(kinds, vec!["function_call_output", "message", "message"]);
+        assert_eq!(messages[1]["item"]["id"], "osd_picture_1");
+        assert_eq!(messages[2]["item"]["id"], "osd_picture_2");
+    }
+
+    #[test]
+    fn context_is_added_without_asking_for_a_reply() {
+        let mut session = session();
+        let messages = session.outgoing(EngineInput::Context("earlier: hello".to_owned()));
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["item"]["role"], "system");
+        assert_eq!(messages[0]["type"], "conversation.item.create");
     }
 
     #[test]
@@ -531,5 +737,208 @@ mod reply_tests {
         session.incoming(r#"{"type":"error","error":{"message":"bad picture"}}"#);
         let (messages, _) = session.incoming(r#"{"type":"response.done","response":{"status":"completed"}}"#);
         assert_eq!(messages[0]["type"], "response.create");
+    }
+
+    fn result_with(picture: Option<Vec<u8>>, zoom: Option<Vec<u8>>, should_reply: bool) -> EngineInput {
+        EngineInput::CallResult {
+            call_id: "c1".to_owned(),
+            report: "ok".to_owned(),
+            picture,
+            zoom,
+            should_reply,
+        }
+    }
+
+    fn item_ids(messages: &[Value], kind: &str) -> Vec<String> {
+        messages
+            .iter()
+            .filter(|message| message["type"] == kind)
+            .filter_map(|message| {
+                message["item_id"].as_str().or_else(|| message["item"]["id"].as_str()).map(str::to_owned)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn two_pictures_in_one_result_evict_the_oldest_two_in_order() {
+        let mut session = session();
+        for _ in 0..PICTURES_KEPT {
+            session.outgoing(EngineInput::Picture(vec![1]));
+        }
+        let messages = session.outgoing(result_with(Some(vec![1]), Some(vec![2]), false));
+        let kinds: Vec<&str> = messages.iter().filter_map(|message| message["type"].as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "conversation.item.create",
+                "conversation.item.create",
+                "conversation.item.delete",
+                "conversation.item.create",
+                "conversation.item.delete",
+            ]
+        );
+        assert_eq!(item_ids(&messages, "conversation.item.delete"), vec!["osd_picture_1", "osd_picture_2"]);
+        assert_eq!(messages[1]["item"]["id"], "osd_picture_4");
+        assert_eq!(messages[3]["item"]["id"], "osd_picture_5");
+    }
+
+    #[test]
+    fn the_enlarged_picture_is_never_evicted_by_its_own_result() {
+        let mut session = session();
+        for _ in 0..10 {
+            session.awaiting_results.insert("c1".to_owned());
+            let messages = session.outgoing(result_with(Some(vec![1]), Some(vec![2]), false));
+            let created = item_ids(&messages, "conversation.item.create");
+            let deleted = item_ids(&messages, "conversation.item.delete");
+            let zoom_id = created.last().cloned().unwrap_or_default();
+            assert!(!deleted.contains(&zoom_id));
+        }
+        assert_eq!(session.pictures.len(), PICTURES_KEPT);
+    }
+
+    #[test]
+    fn a_result_with_only_an_enlarged_picture_still_sends_it() {
+        let mut session = session();
+        let messages = session.outgoing(result_with(None, Some(vec![9]), false));
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1]["item"]["id"], "osd_picture_1");
+    }
+
+    #[test]
+    fn a_result_with_no_pictures_sends_only_the_report() {
+        let mut session = session();
+        let messages = session.outgoing(result_with(None, None, false));
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["item"]["type"], "function_call_output");
+        assert!(session.pictures.is_empty());
+    }
+
+    #[test]
+    fn the_reply_request_comes_after_both_pictures() {
+        let mut session = session();
+        let messages = session.outgoing(result_with(Some(vec![1]), Some(vec![2]), true));
+        assert_eq!(
+            messages.last().map(|message| message["type"].clone()),
+            Some(serde_json::json!("response.create"))
+        );
+        assert_eq!(messages.len(), 4);
+    }
+
+    #[test]
+    fn context_during_a_running_reply_does_not_owe_a_reply() {
+        let mut session = session();
+        session.incoming(r#"{"type":"response.created"}"#);
+        let messages = session.outgoing(EngineInput::Context("background".to_owned()));
+        assert_eq!(messages.len(), 1);
+        let (messages, events) =
+            session.incoming(r#"{"type":"response.done","response":{"status":"completed"}}"#);
+        assert!(messages.is_empty());
+        assert_eq!(
+            events,
+            vec![EngineEvent::ResponseDone { status: "completed".to_owned(), is_followup_requested: false }]
+        );
+    }
+
+    #[test]
+    fn context_carries_its_text_and_does_not_block_a_later_reply() {
+        let mut session = session();
+        let messages = session.outgoing(EngineInput::Context("earlier: hello".to_owned()));
+        assert_eq!(messages[0]["item"]["content"][0]["text"], "earlier: hello");
+        let after = session.outgoing(EngineInput::Text("hi".to_owned()));
+        assert_eq!(
+            after.last().map(|message| message["type"].clone()),
+            Some(serde_json::json!("response.create"))
+        );
+    }
+
+    #[test]
+    fn context_does_not_touch_a_pending_cancel() {
+        let mut session = session();
+        session.outgoing(EngineInput::Text("go".to_owned()));
+        session.outgoing(EngineInput::Cancel);
+        session.outgoing(EngineInput::Context("note".to_owned()));
+        let (messages, _) = session.incoming(r#"{"type":"response.created"}"#);
+        assert_eq!(messages[0]["type"], "response.cancel");
+    }
+
+    #[test]
+    fn a_late_cancel_error_keeps_a_pending_cancel() {
+        let mut session = session();
+        session.outgoing(EngineInput::Text("go".to_owned()));
+        session.outgoing(EngineInput::Cancel);
+        let late = r#"{"type":"error","error":{"code":"response_cancel_not_active","message":"none"}}"#;
+        assert_eq!(session.incoming(late), (Vec::new(), Vec::new()));
+        let (messages, events) = session.incoming(r#"{"type":"response.created"}"#);
+        assert_eq!(messages[0]["type"], "response.cancel");
+        assert_eq!(events, vec![EngineEvent::ResponseStarted { is_cancelled: true }]);
+    }
+
+    #[test]
+    fn a_late_cancel_error_keeps_the_reply_that_is_still_requested() {
+        let mut session = session();
+        session.outgoing(EngineInput::Text("go".to_owned()));
+        let late = r#"{"type":"error","error":{"code":"response_cancel_not_active","message":"none"}}"#;
+        session.incoming(late);
+        // The request is still in flight, so another request must not create a second reply.
+        assert_eq!(session.outgoing(EngineInput::Text("again".to_owned())).len(), 1);
+    }
+
+    #[test]
+    fn any_other_error_clears_a_pending_cancel() {
+        let mut session = session();
+        session.outgoing(EngineInput::Text("go".to_owned()));
+        session.outgoing(EngineInput::Cancel);
+        session.incoming(r#"{"type":"error","error":{"code":"rate_limit","message":"slow"}}"#);
+        let (messages, events) = session.incoming(r#"{"type":"response.created"}"#);
+        assert!(messages.is_empty());
+        assert_eq!(events, vec![EngineEvent::ResponseStarted { is_cancelled: false }]);
+    }
+
+    #[test]
+    fn a_cancel_with_nothing_requested_does_not_cancel_the_next_reply() {
+        let mut session = session();
+        assert!(session.outgoing(EngineInput::Cancel).is_empty());
+        session.outgoing(EngineInput::Text("go".to_owned()));
+        let (messages, events) = session.incoming(r#"{"type":"response.created"}"#);
+        assert!(messages.is_empty());
+        assert_eq!(events, vec![EngineEvent::ResponseStarted { is_cancelled: false }]);
+    }
+
+    #[test]
+    fn a_second_cancel_keeps_the_pending_cancel() {
+        let mut session = session();
+        session.outgoing(EngineInput::Text("go".to_owned()));
+        session.outgoing(EngineInput::Cancel);
+        session.outgoing(EngineInput::Cancel);
+        let (messages, _) = session.incoming(r#"{"type":"response.created"}"#);
+        assert_eq!(messages[0]["type"], "response.cancel");
+    }
+
+    #[test]
+    fn errors_without_a_code_report_only_the_message() {
+        let mut session = session();
+        let (_, events) = session.incoming(r#"{"type":"error","error":{"message":"bad picture"}}"#);
+        assert_eq!(events, vec![EngineEvent::Error("bad picture".to_owned())]);
+    }
+
+    #[test]
+    fn an_error_while_a_reply_runs_keeps_the_owed_reply_for_the_end() {
+        let mut session = session();
+        session.incoming(r#"{"type":"response.created"}"#);
+        session.outgoing(EngineInput::Text("more".to_owned()));
+        let (messages, _) = session.incoming(r#"{"type":"error","error":{"message":"x"}}"#);
+        assert!(messages.is_empty(), "no second reply while one is running");
+    }
+
+    #[test]
+    fn an_error_with_an_owed_reply_and_no_running_reply_asks_again_once() {
+        let mut session = session();
+        session.outgoing(EngineInput::Text("go".to_owned()));
+        session.outgoing(EngineInput::Text("more".to_owned()));
+        let (messages, _) = session.incoming(r#"{"type":"error","error":{"message":"x"}}"#);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["type"], "response.create");
+        let (messages, _) = session.incoming(r#"{"type":"error","error":{"message":"y"}}"#);
+        assert!(messages.is_empty());
     }
 }

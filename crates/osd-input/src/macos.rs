@@ -1,14 +1,18 @@
 //! The real macOS event sink, built on `CGEvent`.
 
-use crate::{EventSink, InputError, MouseAction, PictureGeometry, ScreenPoint};
+use crate::{EventSink, InputError, KeyDown, KeyWatch, MouseAction, PersonKey, PictureGeometry, ScreenPoint};
+use core_foundation::runloop::{CFRunLoop, kCFRunLoopCommonModes};
 use core_graphics::display::CGDisplay;
 use core_graphics::event::{
-    CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField, ScrollEventUnit,
+    CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
+    CGEventType, CGMouseButton, CallbackResult, EventField, ScrollEventUnit,
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 use osd_command::{Modifiers, MouseButton};
+use std::sync::Mutex;
 use std::time::Duration;
+use std::time::Instant;
 
 /// Marker stored in every event this crate posts, so an input monitor can tell the app's own
 /// events apart from the person's physical input.
@@ -19,6 +23,7 @@ unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn CGPreflightPostEventAccess() -> bool;
     fn CGRequestPostEventAccess() -> bool;
+    fn CGEventTapEnable(tap: *mut std::ffi::c_void, enable: bool);
 }
 
 /// True when this process is trusted for Accessibility (reading other apps' interfaces).
@@ -53,6 +58,74 @@ pub fn main_display_geometry(picture_width: f64, picture_height: f64) -> Picture
         width: picture_width,
         height: picture_height,
     }
+}
+
+/// A running monitor of the person's key presses. Monitoring stops when this is dropped.
+pub struct KeyMonitor {
+    _tap: CGEventTap<'static>,
+}
+
+/// Watches every key press on the Mac, without changing or blocking any, and reports what
+/// the person's own presses mean. Events posted by this app are recognised by their tag and
+/// ignored. Must be called on the thread whose run loop will keep running (the main thread);
+/// `on_key` is called on that thread and must return quickly.
+///
+/// # Errors
+/// Returns [`InputError::PermissionDenied`] when macOS refuses the monitor, which it does
+/// without Accessibility or Input Monitoring permission.
+pub fn monitor_keys(on_key: impl Fn(PersonKey) + Send + 'static) -> Result<KeyMonitor, InputError> {
+    let watch = Mutex::new(KeyWatch::default());
+    // The tap's port, filled in once the tap exists, so the callback can switch it back on.
+    let port = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let callback_port = std::sync::Arc::clone(&port);
+    let tap = CGEventTap::new(
+        CGEventTapLocation::Session,
+        CGEventTapPlacement::HeadInsertEventTap,
+        CGEventTapOptions::ListenOnly,
+        vec![CGEventType::KeyDown],
+        move |_, event_type, event| {
+            if matches!(event_type, CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput) {
+                // macOS switches a tap off when it thinks it is slow. Without this the stop
+                // gesture would quietly stop working for the rest of the session.
+                let address = callback_port.load(std::sync::atomic::Ordering::SeqCst);
+                if address != 0 {
+                    // SAFETY: the address is the tap's own mach port, stored below right after
+                    // the tap was created; the tap, and so the port, lives until the app exits.
+                    unsafe { CGEventTapEnable(address as *mut std::ffi::c_void, true) };
+                }
+                return CallbackResult::Keep;
+            }
+            if matches!(event_type, CGEventType::KeyDown) {
+                let key = KeyDown {
+                    // Key codes are small; anything else cannot be Escape and reads as "a key".
+                    key_code: u16::try_from(
+                        event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE),
+                    )
+                    .unwrap_or(u16::MAX),
+                    is_synthetic: event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA)
+                        == SYNTHETIC_EVENT_TAG,
+                    is_repeat: event.get_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT) != 0,
+                };
+                let meaning = watch.lock().ok().and_then(|mut watch| watch.on_key_down(key, Instant::now()));
+                if let Some(meaning) = meaning {
+                    on_key(meaning);
+                }
+            }
+            CallbackResult::Keep
+        },
+    )
+    .map_err(|()| InputError::PermissionDenied)?;
+    let source =
+        tap.mach_port().create_runloop_source(0).map_err(|()| InputError::EventCreation("a key monitor"))?;
+    // SAFETY: `kCFRunLoopCommonModes` is a constant CoreFoundation string that lives for the
+    // whole process; reading it has no preconditions.
+    CFRunLoop::get_current().add_source(&source, unsafe { kCFRunLoopCommonModes });
+    {
+        use core_foundation::base::TCFType;
+        port.store(tap.mach_port().as_concrete_TypeRef() as usize, std::sync::atomic::Ordering::SeqCst);
+    }
+    tap.enable();
+    Ok(KeyMonitor { _tap: tap })
 }
 
 /// Posts events to macOS through the HID event tap.

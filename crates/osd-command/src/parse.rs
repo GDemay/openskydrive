@@ -78,6 +78,10 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
         "release" => no_arguments(rest, Command::Release, "release", "release"),
         "hotkey" => parse_hotkey(rest),
         "sleep" => parse_sleep(rest),
+        "open" => parse_open(rest),
+        "zoom" => parse_point(rest)
+            .map(Command::Zoom)
+            .ok_or_else(|| usage("zoom", "zoom X,Y, for example zoom 640,400")),
         "inspect" => no_arguments(rest, Command::Inspect, "inspect", "inspect"),
         "stop" => no_arguments(rest, Command::Stop, "stop", "stop"),
         "clear" => parse_clear(rest),
@@ -257,6 +261,22 @@ fn parse_hotkey(rest: &str) -> Result<Command, ParseError> {
         return Err(usage("hotkey", "hotkey NAME, for example hotkey spotlight"));
     }
     Ok(Command::Hotkey(rest.to_ascii_lowercase()))
+}
+
+/// Most characters accepted in an app name.
+const MAX_APP_NAME_CHARS: usize = 80;
+
+/// Parses `open APP NAME`. Only a plain name is accepted: nothing that could be read as an
+/// option or a path, so the command can only ever name an installed app.
+fn parse_open(rest: &str) -> Result<Command, ParseError> {
+    let is_name = !rest.is_empty()
+        && rest.chars().count() <= MAX_APP_NAME_CHARS
+        && !rest.starts_with(['-', '.', '~'])
+        && rest.chars().all(|character| !character.is_control() && !matches!(character, '/' | ':' | '\\'));
+    if !is_name {
+        return Err(usage("open", "open APP NAME, for example open Safari"));
+    }
+    Ok(Command::Open(rest.to_owned()))
 }
 
 fn parse_sleep(rest: &str) -> Result<Command, ParseError> {
@@ -524,6 +544,17 @@ mod tests {
         assert_eq!(parse("sleep"), Command::Sleep { milliseconds: 250 });
         assert_eq!(parse("sleep 40"), Command::Sleep { milliseconds: 40 });
         assert_eq!(parse("inspect"), Command::Inspect);
+        assert_eq!(parse("zoom 640,400"), Command::Zoom(Point::new(640.0, 400.0)));
+        assert!(is_usage_error("zoom", "zoom"));
+        assert!(is_usage_error("zoom -5,10", "zoom"));
+        assert_eq!(parse("open Visual Studio Code"), Command::Open("Visual Studio Code".to_owned()));
+        assert_eq!(parse("OPEN  Safari "), Command::Open("Safari".to_owned()));
+        for bad in
+            ["open", "open -a Terminal", "open /bin/sh", "open ../x", "open ~/x", "open a:b", "open .hidden"]
+        {
+            assert!(is_usage_error(bad, "open"), "{bad}");
+        }
+        assert!(is_usage_error(&format!("open {}", "a".repeat(81)), "open"));
         assert_eq!(parse("stop"), Command::Stop);
         assert_eq!(parse("clear"), Command::Clear { id: None });
         assert_eq!(parse("clear box1"), Command::Clear { id: Some("box1".to_owned()) });
@@ -789,5 +820,98 @@ mod tests {
         assert_eq!(parse_batch("").expect("empty batch"), Vec::<Command>::new());
         assert_eq!(parse_batch("  \n\t\n").expect("blank batch"), Vec::<Command>::new());
         assert_eq!(parse_batch("text  a\r\nclick\r\n").expect("crlf").len(), 2);
+    }
+
+    #[test]
+    fn open_accepts_unicode_app_names() {
+        assert_eq!(
+            parse("open Caf\u{e9} \u{65e5}\u{672c}\u{8a9e}"),
+            Command::Open("Caf\u{e9} \u{65e5}\u{672c}\u{8a9e}".to_owned())
+        );
+    }
+
+    #[test]
+    fn open_counts_characters_not_bytes_at_the_limit() {
+        let exactly_eighty = "\u{e9}".repeat(80);
+        assert_eq!(parse(&format!("open {exactly_eighty}")), Command::Open(exactly_eighty));
+        assert!(is_usage_error(&format!("open {}", "\u{e9}".repeat(81)), "open"));
+        let eighty_ascii = "a".repeat(80);
+        assert_eq!(parse(&format!("open {eighty_ascii}")), Command::Open(eighty_ascii));
+    }
+
+    #[test]
+    fn open_trims_surrounding_whitespace_but_not_inside() {
+        assert_eq!(parse("open \t Safari \t"), Command::Open("Safari".to_owned()));
+        assert_eq!(parse("open Google  Chrome"), Command::Open("Google  Chrome".to_owned()));
+        assert_eq!(parse("open Safari\r\n"), Command::Open("Safari".to_owned()));
+    }
+
+    #[test]
+    fn open_rejects_control_characters_inside_the_name() {
+        for bad in [
+            "open Sa\tfari",
+            "open Sa\u{0}fari",
+            "open Sa\u{1b}fari",
+            "open Sa\u{7f}fari",
+            "open Sa\u{85}fari",
+        ] {
+            assert!(is_usage_error(bad, "open"), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn open_rejects_path_and_option_lookalikes() {
+        for bad in
+            ["open --args", "open -", "open .", "open ~", "open C:\\x", "open a\\b", "open a/b", "open   "]
+        {
+            assert!(is_usage_error(bad, "open"), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn open_keeps_option_words_after_the_first_character_as_part_of_the_name() {
+        // The whole text stays one app name; the caller must pass it as a single argument.
+        assert_eq!(parse("open Safari --args x"), Command::Open("Safari --args x".to_owned()));
+        assert_eq!(parse("open Safari -a"), Command::Open("Safari -a".to_owned()));
+    }
+
+    #[test]
+    fn open_is_case_insensitive_in_the_verb_only() {
+        assert_eq!(parse("OpEn SaFaRi"), Command::Open("SaFaRi".to_owned()));
+    }
+
+    #[test]
+    fn zoom_accepts_spaces_zero_and_decimals() {
+        assert_eq!(parse("zoom 0,0"), Command::Zoom(Point::new(0.0, 0.0)));
+        assert_eq!(parse("zoom  10.5 , 20 "), Command::Zoom(Point::new(10.5, 20.0)));
+        assert_eq!(parse("zoom\t1,2"), Command::Zoom(Point::new(1.0, 2.0)));
+        assert_eq!(parse("ZOOM 3,4"), Command::Zoom(Point::new(3.0, 4.0)));
+    }
+
+    #[test]
+    fn zoom_rejects_bad_coordinates() {
+        for bad in [
+            "zoom 5",
+            "zoom 1,2,3",
+            "zoom ,",
+            "zoom 1,",
+            "zoom ,2",
+            "zoom a,b",
+            "zoom NaN,1",
+            "zoom 1,inf",
+            "zoom -1,5",
+            "zoom 5,-1",
+            "zoom +5,5x",
+            "zoom 1 2",
+            "zoom 1e999,1",
+            "zoom 1,2 extra",
+        ] {
+            assert!(is_usage_error(bad, "zoom"), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn zoom_treats_a_negative_zero_as_zero() {
+        assert_eq!(parse("zoom -0,0"), Command::Zoom(Point::new(0.0, 0.0)));
     }
 }

@@ -41,6 +41,13 @@ pub fn frontmost_app() -> Option<FrontmostApp> {
     })
 }
 
+/// The bundle identifier of the app at `path`, read from the bundle itself.
+pub fn bundle_id_at(path: &std::path::Path) -> Option<String> {
+    let path = objc2_foundation::NSString::from_str(path.to_str()?);
+    let bundle = objc2_foundation::NSBundle::bundleWithPath(&path)?;
+    bundle.bundleIdentifier().map(|id| id.to_string())
+}
+
 /// Reads the focused window of the frontmost app.
 ///
 /// # Errors
