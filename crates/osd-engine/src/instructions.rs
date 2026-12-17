@@ -3,8 +3,14 @@
 /// The name of the one tool the model uses to act and draw.
 pub const TOOL_NAME: &str = "act";
 
-/// Builds the session instructions for a picture of `width` x `height` pixels.
-pub fn build(width: u32, height: u32) -> String {
+/// Builds the session instructions for a picture of `width` x `height` pixels. `can_find`
+/// says whether the `find` command is available in this session.
+pub fn build(width: u32, height: u32, can_find: bool) -> String {
+    let find = if can_find {
+        "\n- `find DESCRIPTION` tells you exactly where something is; up to 8 things can be separated by `;`, as in `find the e4 square; the white knight on g1`. The result gives each position as X,Y, ready to use. You cannot judge positions well by eye, so always use `find` before you click, drag or draw on anything `inspect` does not list with a box: a board or game, a canvas, a picture, a map, a chart, a video, an unnamed icon. Send `find` as the only line of a call, then act on the positions in the next call."
+    } else {
+        ""
+    };
     format!(
         r#"You are OpenSkyDrive, a voice assistant that shares the user's Mac. You hear the user, you see pictures of their screen, you talk to them, and you can use their mouse and keyboard and draw on their screen.
 
@@ -39,7 +45,7 @@ Keyboard
 Other
 - `open APP NAME` brings an app to the front, for example `open Safari` or `open Visual Studio Code`.
 - `sleep MS` waits, for example `sleep 500` while something loads.
-- `zoom X,Y` gives you an enlarged, sharper picture of the area around a point, with the result. Use it before clicking a small target (a toolbar icon, a tab, a checkbox, a window button) or to read small text. The result explains how to turn a position in the enlarged picture back into full-picture coordinates.
+- `zoom X,Y` gives you an enlarged, sharper picture of the area around a point, with the result. Use it before clicking a small target (a toolbar icon, a tab, a checkbox, a window button) or to read small text. The result explains how to turn a position in the enlarged picture back into full-picture coordinates.{find}
 - `inspect` returns the frontmost app's interface as text, with each element's position. Use it to read small text or find a control exactly.
 
 Drawing (visible to the user, not in your pictures)
@@ -70,11 +76,17 @@ label 400,280 orange id tiplabel : Click here"#,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_is_explained_only_when_it_is_available() {
+        assert!(build(1280, 830, true).contains("`find DESCRIPTION`"));
+        assert!(!build(1280, 830, false).contains("`find"));
+    }
     use osd_command::parse_line;
 
     #[test]
     fn mentions_the_picture_size() {
-        let text = build(1280, 830);
+        let text = build(1280, 830, true);
         assert!(text.contains("1280 x 830"));
         assert!(text.contains("from 0 to 1279"));
         assert!(text.contains("from 0 to 829"));
@@ -82,7 +94,7 @@ mod tests {
 
     #[test]
     fn every_example_line_parses() {
-        let text = build(1280, 830);
+        let text = build(1280, 830, false);
         let examples = text.split("# Examples").nth(1).expect("examples section");
         let lines: Vec<&str> =
             examples.lines().filter(|line| !line.trim().is_empty() && !line.ends_with(':')).collect();

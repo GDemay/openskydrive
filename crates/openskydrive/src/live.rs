@@ -160,6 +160,10 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let overlay = osd_overlay::install(mtm, geometry.points_per_pixel)
         .context("there is no screen to draw the overlay on")?;
+    if options.record {
+        // Safe for the model's pictures: the capturer leaves this app's windows out.
+        overlay.set_visible_in_recordings(true);
+    }
 
     let (inputs, engine_inputs) = unbounded_channel();
     let shared = Arc::new(Shared {
@@ -185,11 +189,16 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
     };
     let playback = audio.as_ref().map(osd_audio::AudioIo::playback);
 
+    let locator = (!options.locator_model.trim().is_empty()).then(|| Locator {
+        api_key: api_key.clone(),
+        model: options.locator_model.trim().to_owned(),
+        is_broken: AtomicBool::new(false),
+    });
     let config = RealtimeConfig {
         api_key,
         model: options.model.clone(),
         settings: SessionSettings {
-            instructions: instructions::build(width, height),
+            instructions: instructions::build(width, height, locator.is_some()),
             voice: options.voice.clone(),
         },
         max_session: (options.session_minutes > 0.0)
@@ -212,6 +221,7 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
         overlay,
         shared: Arc::clone(&shared),
         picture_width: options.picture_width,
+        locator,
     };
     std::thread::spawn(move || worker.run(work_queue));
     spawn_screen_watch(options.watch_seconds, Arc::clone(&shared), Arc::clone(&is_ready), work.clone());
@@ -755,8 +765,17 @@ fn print_line(speaker: &str, text: &str) {
     let _ = writeln!(std::io::stdout().lock(), "{speaker}: {text}");
 }
 
+/// What `find` needs to ask a vision model where things are.
+struct Locator {
+    api_key: osd_engine::realtime::ApiKey,
+    model: String,
+    /// Set once the service has refused the model or the key, so it is not asked again.
+    is_broken: AtomicBool,
+}
+
 /// Executes commands and takes pictures, one thing at a time.
 struct Worker {
+    locator: Option<Locator>,
     geometry: PictureGeometry,
     executor: SharedExecutor,
     overlay: OverlayHandle,
@@ -888,6 +907,59 @@ impl Worker {
     }
 
     /// Takes an enlarged picture of `region`, under the same rule as [`Worker::capture`].
+    /// Takes a fresh picture and asks the vision model where the described things are.
+    /// Runs after the protected-app check, so such a window is never sent.
+    fn find(&self, text: &str, turn: u64) -> Result<String, String> {
+        const UNAVAILABLE: &str = "find is not available in this session; do not use it again";
+        let locator = self.locator.as_ref().ok_or(UNAVAILABLE)?;
+        if locator.is_broken.load(Ordering::SeqCst) {
+            return Err(UNAVAILABLE.to_owned());
+        }
+        let targets = osd_engine::locate::targets(text);
+        if targets.is_empty() || targets.len() > osd_engine::locate::MAX_TARGETS {
+            return Err(format!("name 1 to {} things, separated by `;`", osd_engine::locate::MAX_TARGETS));
+        }
+        self.exit_if_display_changed();
+        let frame = ScreenCapturer::new(self.picture_width, batch::is_hidden_from_pictures)
+            .and_then(|capturer| capturer.capture())
+            .map_err(|error| format!("could not take a picture: {error}"))?;
+        // The request runs on its own thread so that an interruption is noticed at once
+        // instead of after the service answers.
+        let (sender, receiver) = mpsc::channel();
+        let (api_key, model, wanted) = (locator.api_key.clone(), locator.model.clone(), targets.clone());
+        std::thread::spawn(move || {
+            let result =
+                osd_engine::locate::locate(&api_key, &model, &frame.jpeg, frame.width, frame.height, &wanted);
+            // The receiver is gone when the lookup was abandoned.
+            let _ = sender.send(result);
+        });
+        let positions = loop {
+            if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                return Err(batch::INTERRUPTED.to_owned());
+            }
+            match receiver.recv_timeout(Duration::from_millis(50)) {
+                Ok(result) => break result,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("the lookup stopped unexpectedly".to_owned());
+                }
+            }
+        };
+        match positions {
+            Ok(positions) => Ok(osd_engine::locate::describe(&targets, &positions)),
+            Err(error) if error.is_permanent() => {
+                locator.is_broken.store(true, Ordering::SeqCst);
+                let reason = match &error {
+                    osd_engine::locate::LocateError::Refused(_, reason) => reason.as_str(),
+                    _ => "",
+                };
+                tracing::error!(%error, reason, "find is turned off for this session; check --locator-model");
+                Err(UNAVAILABLE.to_owned())
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     fn capture_zoom(&self, capturer: &Option<ScreenCapturer>, region: osd_capture::Region) -> Option<Frame> {
         if protected_frontmost_app().is_some() {
             return None;
@@ -914,7 +986,7 @@ impl Worker {
         }
         self.exit_if_display_changed();
         if capturer.is_none() {
-            match ScreenCapturer::new(self.picture_width, batch::is_protected_bundle) {
+            match ScreenCapturer::new(self.picture_width, batch::is_hidden_from_pictures) {
                 Ok(created) => *capturer = Some(created),
                 Err(error) => tracing::error!(%error, "screen capture is unavailable"),
             }
@@ -1001,6 +1073,19 @@ impl Worker {
         if matches!(command, Command::Inspect) {
             let text = runner::inspect_text(self.geometry).map_err(|error| error.to_string())?;
             log.add_note(&text);
+            return Ok(());
+        }
+        if let Command::Find(text) = command {
+            if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                return Err(batch::INTERRUPTED.to_owned());
+            }
+            // Alone in its call: nothing is held down or still moving while the lookup runs,
+            // its result always fits, and a stray line of typed text that happens to start
+            // with "find" is not sent anywhere.
+            if !log.is_untouched() {
+                return Err("find must be the only line of a call".to_owned());
+            }
+            log.add_note(&self.find(text, turn)?);
             return Ok(());
         }
 

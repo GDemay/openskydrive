@@ -6,6 +6,7 @@
 
 pub mod instructions;
 pub mod line_stream;
+pub mod locate;
 pub mod protocol;
 pub mod realtime;
 pub mod session;

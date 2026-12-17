@@ -104,7 +104,8 @@ While a session runs:
 
 Useful `start` options: `--voice NAME`, `--model NAME`, `--picture-width PIXELS`,
 `--watch-seconds N` (how often to check for a changed screen; 0 turns it off),
-`--no-echo-cancellation`, `--no-log`, `--keychain-service NAME`. `scripts/osd start --help`
+`--no-echo-cancellation`, `--no-log`, `--keychain-service NAME`, `--locator-model NAME` (the vision model behind `find`; empty turns it off), and `--record` (lets screen
+recordings see the drawings, which are hidden from them by default). `scripts/osd start --help`
 lists them all.
 
 <details>
@@ -171,6 +172,7 @@ Coordinates are pixels in the picture the model sees, origin at the top left.
 | `open APP NAME` | Bring an app to the front, starting it if needed |
 | `sleep [MS]` | Wait |
 | `zoom X,Y` | Get an enlarged picture of the area around a point |
+| `find DESCRIPTION` | Ask a vision model exactly where something is (boards, canvases, icons) |
 | `inspect` | Get the frontmost app's interface as text |
 | `rect`, `circle`, `line`, `polyline`, `arc`, `label` | Draw; options `[COLOR] [fill C] [width N] [id NAME]` |
 | `clear [ID]` | Remove drawings |

@@ -176,6 +176,7 @@ fn filter_for_primary(
     is_hidden: HiddenApp,
 ) -> Result<(Retained<SCContentFilter>, f64, f64), CaptureError> {
     let primary_id = CGMainDisplayID();
+    let own_pid = std::process::id();
     // SAFETY: property reads and an initialiser on valid ScreenCaptureKit objects.
     unsafe {
         let displays = content.displays();
@@ -187,7 +188,12 @@ fn filter_for_primary(
         let hidden: Vec<Retained<SCRunningApplication>> = content
             .applications()
             .iter()
-            .filter(|application| is_hidden(&application.bundleIdentifier().to_string()))
+            // This process is always left out, whatever its bundle identifier: the model must
+            // never see its own drawings, also when the app runs outside its bundle.
+            .filter(|application| {
+                u32::try_from(application.processID()).is_ok_and(|pid| pid == own_pid)
+                    || is_hidden(&application.bundleIdentifier().to_string())
+            })
             .collect();
         let filter = SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
             SCContentFilter::alloc(),
