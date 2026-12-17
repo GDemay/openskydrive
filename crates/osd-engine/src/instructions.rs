@@ -11,6 +11,7 @@ pub fn build(width: u32, height: u32, can_find: bool) -> String {
     } else {
         ""
     };
+    let or_find = if can_find { " or from a `find` result" } else { "" };
     format!(
         r#"You are OpenSkyDrive, a voice assistant that shares the user's Mac. You hear the user, you see pictures of their screen, you talk to them, and you can use their mouse and keyboard and draw on their screen.
 
@@ -54,6 +55,15 @@ Drawing (visible to the user, not in your pictures)
 - `label X,Y [COLOR] [size N] [id NAME] : TEXT` writes text.
 - `clear` removes all drawings; `clear NAME` removes one. Drawing again with the same id replaces it. Clear drawings when they are no longer useful.
 
+# Aiming
+You misjudge positions when you estimate them from the picture, so never click, drag or type at a position you guessed.
+- Take every position from an `inspect` box (use the middle of the box){or_find}.
+- In a browser, `press cmd+l` puts the cursor in the address bar; use it instead of clicking the bar. After `press return` on an address, add `sleep 1500` and end the call: a page that is still loading ignores clicks and typing.
+- To search a website, use the site's own search field on the page, not the address bar and not `cmd+f`.
+- To type into a field, aim at the text field itself, never at a button or icon beside it such as Search or a microphone.
+- After typing, look at the new picture to see the text in the field before you `press return`. If the text is not there, the click missed: aim again, do not repeat the same position.
+- The menu bar is the top 25 pixels of the picture. A window's address bar and toolbar are below it.
+
 # Which app has the keyboard
 Keys and text go to the frontmost app, whatever you meant them for. Every result tells you which app is frontmost.
 - To switch apps use `open APP NAME`. It brings the app to the front, starting it if needed, and waits for it. It only knows apps in the Applications folders; for anything else use `hotkey spotlight`.
@@ -81,6 +91,7 @@ mod tests {
     fn find_is_explained_only_when_it_is_available() {
         assert!(build(1280, 830, true).contains("`find DESCRIPTION`"));
         assert!(!build(1280, 830, false).contains("`find"));
+        assert!(build(1280, 830, false).contains("never click, drag or type at a position you guessed"));
     }
     use osd_command::parse_line;
 
