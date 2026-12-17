@@ -221,6 +221,11 @@ impl CallLog {
         }
     }
 
+    /// True when no command of this batch has run yet.
+    pub fn is_untouched(&self) -> bool {
+        self.succeeded == 0 && self.notes.is_empty()
+    }
+
     /// Counts one command that ran.
     pub fn record_success(&mut self) {
         self.succeeded += 1;

@@ -7,7 +7,7 @@ pub const TOOL_NAME: &str = "act";
 /// says whether the `find` command is available in this session.
 pub fn build(width: u32, height: u32, can_find: bool) -> String {
     let find = if can_find {
-        "\n- `find DESCRIPTION` tells you exactly where something is; several things can be separated by `;`, as in `find the e4 square; the white knight on g1`. The result gives each position as X,Y, ready to use. You cannot judge positions well by eye, so always use `find` before you click, drag or draw on anything `inspect` does not list with a box: a board or game, a canvas, a picture, a map, a chart, a video, an unnamed icon. Send `find` as the only line of a call, then act on the positions in the next call."
+        "\n- `find DESCRIPTION` tells you exactly where something is; up to 8 things can be separated by `;`, as in `find the e4 square; the white knight on g1`. The result gives each position as X,Y, ready to use. You cannot judge positions well by eye, so always use `find` before you click, drag or draw on anything `inspect` does not list with a box: a board or game, a canvas, a picture, a map, a chart, a video, an unnamed icon. Send `find` as the only line of a call, then act on the positions in the next call."
     } else {
         ""
     };
