@@ -115,6 +115,13 @@ impl OverlayWindow {
         self.points_per_pixel = points_per_pixel;
     }
 
+    /// Lets screen recordings and screen sharing see the drawings, or hides them again.
+    /// Hidden is the default, so other apps never capture the overlay by accident.
+    pub fn set_visible_in_recordings(&mut self, is_visible: bool) {
+        let sharing = if is_visible { NSWindowSharingType::ReadOnly } else { NSWindowSharingType::None };
+        self.window.setSharingType(sharing);
+    }
+
     /// The window number, used to keep the overlay out of screen captures.
     pub fn window_number(&self) -> isize {
         self.window.windowNumber()

@@ -11,7 +11,9 @@ While a session runs, the app sends to the model provider (OpenAI today):
 - pictures of your main display: after each batch of actions, when you start speaking, and
   whenever the screen changes by itself (checked every 3 seconds; `--watch-seconds 0` turns
   that off),
-- the text outline of the frontmost app when the model asks for it.
+- the text outline of the frontmost app when the model asks for it,
+- one more picture of your display each time the model uses `find`, sent to a second model
+  at the same provider (`--locator-model`; an empty name turns this off).
 
 Nothing is sent anywhere else. The app keeps a log of each session on your Mac, in
 `~/Library/Logs/OpenSkyDrive` (the newest 30). It holds what was said and which commands

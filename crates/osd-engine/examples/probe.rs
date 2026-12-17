@@ -17,7 +17,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = RealtimeConfig {
         api_key: ApiKey::new(&std::env::var("OPENAI_API_KEY")?),
         model: std::env::var("OSD_MODEL").unwrap_or_else(|_| "gpt-realtime-2.1".to_owned()),
-        settings: SessionSettings { instructions: instructions::build(1280, 828), voice: "marin".to_owned() },
+        settings: SessionSettings {
+            instructions: instructions::build(1280, 828, false),
+            voice: "marin".to_owned(),
+        },
         max_session: None,
     };
     let (inputs, engine_inputs) = unbounded_channel();

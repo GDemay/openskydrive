@@ -73,6 +73,12 @@ mod handle {
             Self::on_main(OverlayWindow::hide_cursor);
         }
 
+        /// Lets screen recordings see the drawings. The caller must then keep this app's
+        /// windows out of the pictures it takes for the model.
+        pub fn set_visible_in_recordings(&self, is_visible: bool) {
+            Self::on_main(move |overlay| overlay.set_visible_in_recordings(is_visible));
+        }
+
         /// Updates how many screen points one picture pixel covers.
         pub fn set_points_per_pixel(&self, points_per_pixel: f64) {
             Self::on_main(move |overlay| overlay.set_points_per_pixel(points_per_pixel));

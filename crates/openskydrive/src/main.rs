@@ -119,6 +119,15 @@ struct StartOptions {
     /// Do not write a log of this session.
     #[arg(long)]
     no_log: bool,
+    /// Let screen recordings and screen sharing see the drawings, for making a video. The
+    /// assistant's own pictures still leave them out. Use the packaged app (`scripts/osd`).
+    #[arg(long)]
+    record: bool,
+    /// The vision model that `find` asks for exact positions of things the voice model
+    /// cannot aim at by itself. It must accept a reasoning effort. An empty name turns
+    /// `find` off.
+    #[arg(long, default_value = "gpt-6-luna")]
+    locator_model: String,
     /// Do not use echo cancellation. The microphone is then muted while the assistant speaks.
     #[arg(long)]
     no_echo_cancellation: bool,
@@ -207,7 +216,8 @@ fn show_logs(path_only: bool, list: bool) -> anyhow::Result<()> {
 #[cfg(target_os = "macos")]
 fn capture_once(path: &std::path::Path, max_width: u32) -> anyhow::Result<()> {
     use anyhow::Context;
-    let frame = osd_capture::macos::ScreenCapturer::new(max_width, batch::is_protected_bundle)?.capture()?;
+    let frame =
+        osd_capture::macos::ScreenCapturer::new(max_width, batch::is_hidden_from_pictures)?.capture()?;
     std::fs::write(path, &frame.jpeg).with_context(|| format!("could not write {}", path.display()))?;
     tracing::info!(width = frame.width, height = frame.height, bytes = frame.jpeg.len(), "picture written");
     Ok(())
