@@ -14,6 +14,7 @@
 </p>
 
 <p align="center">
+  <a href="#demo">Demo</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#things-to-say">Things to say</a> ·
   <a href="#how-it-works">How it works</a> ·
@@ -30,6 +31,19 @@ window and no wake word: you start it, you talk, and it works on the screen in f
 > [!WARNING]
 > It is early and experimental, and it controls your **real** mouse and keyboard. Read
 > [SECURITY.md](SECURITY.md) before you run it.
+
+## Demo
+
+<p align="center">
+  <a href="assets/demo/openskydrive-demo.mp4">
+    <img src="assets/demo/poster.jpg" alt="Watch the OpenSkyDrive demo (2 min 25 s)" width="100%">
+  </a>
+</p>
+
+<p align="center">
+  <a href="assets/demo/openskydrive-demo.mp4"><b>Watch the demo</b></a> · 2 min 25 s, recorded in one real
+  session with the waits shortened.
+</p>
 
 ## What it does
 
