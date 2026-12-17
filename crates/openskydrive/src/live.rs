@@ -189,11 +189,13 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
     };
     let playback = audio.as_ref().map(osd_audio::AudioIo::playback);
 
+    let locator = (!options.locator_model.trim().is_empty())
+        .then(|| Locator { api_key: api_key.clone(), model: options.locator_model.trim().to_owned() });
     let config = RealtimeConfig {
         api_key,
         model: options.model.clone(),
         settings: SessionSettings {
-            instructions: instructions::build(width, height),
+            instructions: instructions::build(width, height, locator.is_some()),
             voice: options.voice.clone(),
         },
         max_session: (options.session_minutes > 0.0)
@@ -216,6 +218,7 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
         overlay,
         shared: Arc::clone(&shared),
         picture_width: options.picture_width,
+        locator,
     };
     std::thread::spawn(move || worker.run(work_queue));
     spawn_screen_watch(options.watch_seconds, Arc::clone(&shared), Arc::clone(&is_ready), work.clone());
@@ -759,8 +762,15 @@ fn print_line(speaker: &str, text: &str) {
     let _ = writeln!(std::io::stdout().lock(), "{speaker}: {text}");
 }
 
+/// What `find` needs to ask a vision model where things are.
+struct Locator {
+    api_key: osd_engine::realtime::ApiKey,
+    model: String,
+}
+
 /// Executes commands and takes pictures, one thing at a time.
 struct Worker {
+    locator: Option<Locator>,
     geometry: PictureGeometry,
     executor: SharedExecutor,
     overlay: OverlayHandle,
@@ -892,6 +902,29 @@ impl Worker {
     }
 
     /// Takes an enlarged picture of `region`, under the same rule as [`Worker::capture`].
+    /// Takes a fresh picture and asks the vision model where the described things are.
+    /// Runs after the protected-app check, so such a window is never sent.
+    fn find(&self, text: &str) -> Result<String, String> {
+        let locator = self.locator.as_ref().ok_or("find is turned off in this session")?;
+        let targets = osd_engine::locate::targets(text);
+        if targets.is_empty() {
+            return Err("nothing to find was named".to_owned());
+        }
+        let frame = ScreenCapturer::new(self.picture_width, batch::is_hidden_from_pictures)
+            .and_then(|capturer| capturer.capture())
+            .map_err(|error| format!("could not take a picture: {error}"))?;
+        let positions = osd_engine::locate::locate(
+            &locator.api_key,
+            &locator.model,
+            &frame.jpeg,
+            frame.width,
+            frame.height,
+            &targets,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(osd_engine::locate::describe(&targets, &positions))
+    }
+
     fn capture_zoom(&self, capturer: &Option<ScreenCapturer>, region: osd_capture::Region) -> Option<Frame> {
         if protected_frontmost_app().is_some() {
             return None;
@@ -1005,6 +1038,13 @@ impl Worker {
         if matches!(command, Command::Inspect) {
             let text = runner::inspect_text(self.geometry).map_err(|error| error.to_string())?;
             log.add_note(&text);
+            return Ok(());
+        }
+        if let Command::Find(text) = command {
+            if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                return Err(batch::INTERRUPTED.to_owned());
+            }
+            log.add_note(&self.find(text)?);
             return Ok(());
         }
 

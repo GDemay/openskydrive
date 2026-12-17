@@ -272,6 +272,11 @@ impl Worker {
             }
             return Ok(());
         }
+        if matches!(command, Command::Find(_)) {
+            return Err(InputError::Other(
+                "find needs a live session; it is not available in run".to_owned(),
+            ));
+        }
         self.show_cursor_target(command);
         let Some(executor) = &self.executor else {
             if let Command::Sleep { milliseconds } = command {

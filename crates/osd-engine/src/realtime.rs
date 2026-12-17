@@ -25,6 +25,11 @@ impl ApiKey {
         Self(key.trim().to_owned())
     }
 
+    /// The key itself, for an authorization header. Never log it.
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+
     /// True when the key is empty.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()

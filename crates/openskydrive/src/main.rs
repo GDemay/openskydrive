@@ -123,6 +123,10 @@ struct StartOptions {
     /// assistant's own pictures still leave them out. Use the packaged app (`scripts/osd`).
     #[arg(long)]
     record: bool,
+    /// The vision model that `find` asks for exact positions of things the voice model
+    /// cannot aim at by itself. An empty name turns `find` off.
+    #[arg(long, default_value = "gpt-6-luna")]
+    locator_model: String,
     /// Do not use echo cancellation. The microphone is then muted while the assistant speaks.
     #[arg(long)]
     no_echo_cancellation: bool,
