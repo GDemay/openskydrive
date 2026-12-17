@@ -124,6 +124,8 @@ pub enum Command {
     },
     /// Bring an app to the front by name, starting it if it is not running.
     Open(String),
+    /// Ask where things are in the picture: descriptions separated by `;`.
+    Find(String),
     /// Ask for an enlarged picture of the area around a point.
     Zoom(Point),
     /// Ask for a text snapshot of the accessibility tree.

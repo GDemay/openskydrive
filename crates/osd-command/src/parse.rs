@@ -79,6 +79,7 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
         "hotkey" => parse_hotkey(rest),
         "sleep" => parse_sleep(rest),
         "open" => parse_open(rest),
+        "find" => parse_find(rest),
         "zoom" => parse_point(rest)
             .map(Command::Zoom)
             .ok_or_else(|| usage("zoom", "zoom X,Y, for example zoom 640,400")),
@@ -265,6 +266,8 @@ fn parse_hotkey(rest: &str) -> Result<Command, ParseError> {
 
 /// Most characters accepted in an app name.
 const MAX_APP_NAME_CHARS: usize = 80;
+/// The longest text `find` accepts.
+const MAX_FIND_CHARS: usize = 400;
 
 /// Parses `open APP NAME`. Only a plain name is accepted: nothing that could be read as an
 /// option or a path, so the command can only ever name an installed app.
@@ -277,6 +280,18 @@ fn parse_open(rest: &str) -> Result<Command, ParseError> {
         return Err(usage("open", "open APP NAME, for example open Safari"));
     }
     Ok(Command::Open(rest.to_owned()))
+}
+
+/// Parses `find DESCRIPTION; DESCRIPTION`. The text is only ever sent as a description of
+/// what to look for, so anything printable is accepted, up to a length limit.
+fn parse_find(rest: &str) -> Result<Command, ParseError> {
+    let is_description = !rest.is_empty()
+        && rest.chars().count() <= MAX_FIND_CHARS
+        && rest.chars().all(|character| !character.is_control());
+    if !is_description {
+        return Err(usage("find", "find DESCRIPTION, for example find the e4 square; the Send button"));
+    }
+    Ok(Command::Find(rest.to_owned()))
 }
 
 fn parse_sleep(rest: &str) -> Result<Command, ParseError> {
@@ -547,6 +562,13 @@ mod tests {
         assert_eq!(parse("zoom 640,400"), Command::Zoom(Point::new(640.0, 400.0)));
         assert!(is_usage_error("zoom", "zoom"));
         assert!(is_usage_error("zoom -5,10", "zoom"));
+        assert_eq!(
+            parse("find the e4 square; white knight"),
+            Command::Find("the e4 square; white knight".to_owned())
+        );
+        assert!(is_usage_error("find", "find"));
+        assert!(is_usage_error(&format!("find {}", "a".repeat(401)), "find"));
+        assert!(is_usage_error("find a\u{7}b", "find"));
         assert_eq!(parse("open Visual Studio Code"), Command::Open("Visual Studio Code".to_owned()));
         assert_eq!(parse("OPEN  Safari "), Command::Open("Safari".to_owned()));
         for bad in

@@ -132,6 +132,7 @@ impl<S: EventSink> Executor<S> {
                 Ok(())
             }
             Command::Open(_)
+            | Command::Find(_)
             | Command::Zoom(_)
             | Command::Inspect
             | Command::Stop
