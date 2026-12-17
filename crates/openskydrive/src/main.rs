@@ -124,7 +124,8 @@ struct StartOptions {
     #[arg(long)]
     record: bool,
     /// The vision model that `find` asks for exact positions of things the voice model
-    /// cannot aim at by itself. An empty name turns `find` off.
+    /// cannot aim at by itself. It must accept a reasoning effort. An empty name turns
+    /// `find` off.
     #[arg(long, default_value = "gpt-6-luna")]
     locator_model: String,
     /// Do not use echo cancellation. The microphone is then muted while the assistant speaks.

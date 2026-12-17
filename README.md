@@ -104,7 +104,7 @@ While a session runs:
 
 Useful `start` options: `--voice NAME`, `--model NAME`, `--picture-width PIXELS`,
 `--watch-seconds N` (how often to check for a changed screen; 0 turns it off),
-`--no-echo-cancellation`, `--no-log`, `--keychain-service NAME`, and `--locator-model NAME` (the vision model behind `find`; empty turns it off), and `--record` (lets screen
+`--no-echo-cancellation`, `--no-log`, `--keychain-service NAME`, `--locator-model NAME` (the vision model behind `find`; empty turns it off), and `--record` (lets screen
 recordings see the drawings, which are hidden from them by default). `scripts/osd start --help`
 lists them all.
 

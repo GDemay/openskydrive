@@ -21,22 +21,27 @@ pub enum LocateError {
     /// The request could not be completed.
     #[error("the lookup service could not be reached: {0}")]
     Network(String),
-    /// The service refused the request.
+    /// The service refused the request. The second field is the service's own explanation,
+    /// meant for the person's log and left out of the message the model gets.
     #[error("the lookup service refused the request (status {0})")]
-    Refused(u16),
+    Refused(u16, String),
     /// The answer was not in the expected form.
     #[error("the lookup service gave an answer that could not be read")]
     Unreadable,
 }
 
+impl LocateError {
+    /// True when asking again cannot help: the model name or the key is not accepted.
+    pub fn is_permanent(&self) -> bool {
+        matches!(self, Self::Refused(400..=404, _))
+    }
+}
+
 /// Splits `find` text into its targets: parts separated by `;`, trimmed, empty ones dropped.
+/// May return more than [`MAX_TARGETS`]; the caller refuses such a request so that nothing
+/// is dropped without a word.
 pub fn targets(text: &str) -> Vec<String> {
-    text.split(';')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .take(MAX_TARGETS)
-        .map(str::to_owned)
-        .collect()
+    text.split(';').map(str::trim).filter(|part| !part.is_empty()).map(str::to_owned).collect()
 }
 
 /// The request for the positions of `targets` in a JPEG picture of `width` x `height` pixels.
@@ -91,8 +96,10 @@ pub fn parse_response(
     let position = |value: &Value| -> Option<(u32, u32)> {
         let pair = value.as_array().filter(|pair| pair.len() == 2)?;
         let (x, y) = (pair[0].as_f64()?, pair[1].as_f64()?);
+        // Rounded first, so a position in the last half pixel cannot land outside.
+        let (x, y) = (x.round(), y.round());
         let is_inside = x >= 0.0 && y >= 0.0 && x < f64::from(width) && y < f64::from(height);
-        is_inside.then(|| (x.round() as u32, y.round() as u32))
+        is_inside.then_some((x as u32, y as u32))
     };
     Ok((1..=count).map(|number| position(&answer[number.to_string()])).collect())
 }
@@ -123,6 +130,8 @@ pub fn locate(
 ) -> Result<Vec<Option<(u32, u32)>>, LocateError> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
+        // The picture must only ever go to the fixed endpoint.
+        .max_redirects(0)
         .http_status_as_error(false)
         .build()
         .into();
@@ -134,7 +143,11 @@ pub fn locate(
         .map_err(|error| LocateError::Network(kind_of(&error)))?;
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
-        return Err(LocateError::Refused(status));
+        // The service's own explanation never holds the key.
+        let reason = response.body_mut().read_json::<Value>().ok();
+        let reason =
+            reason.as_ref().and_then(|body| body["error"]["message"].as_str()).unwrap_or("no reason given");
+        return Err(LocateError::Refused(status, reason.chars().take(300).collect()));
     }
     let body: Value = response.body_mut().read_json().map_err(|_| LocateError::Unreadable)?;
     parse_response(&body, targets.len(), width, height)
@@ -165,7 +178,7 @@ mod tests {
             vec!["the e4 square", "white knight on g1"]
         );
         assert!(targets(" ; ").is_empty());
-        assert_eq!(targets(&"a;".repeat(20)).len(), MAX_TARGETS);
+        assert_eq!(targets(&"a;".repeat(20)).len(), 20);
     }
 
     #[test]
@@ -188,6 +201,12 @@ mod tests {
         let text = "Here: {\"1\":null,\"2\":[5000,10],\"3\":[-1,5],\"4\":[1,2,3],\"5\":\"x\"} done";
         let parsed = parse_response(&response(text), 6, 1280, 828);
         assert_eq!(parsed.ok(), Some(vec![None; 6]));
+    }
+
+    #[test]
+    fn a_position_in_the_last_half_pixel_is_outside() {
+        let parsed = parse_response(&response("{\"1\":[1279.6,827.7],\"2\":[1279.4,827.4]}"), 2, 1280, 828);
+        assert_eq!(parsed.ok(), Some(vec![None, Some((1279, 827))]));
     }
 
     #[test]
