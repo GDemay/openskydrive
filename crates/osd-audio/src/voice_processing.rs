@@ -2,7 +2,7 @@
 //! from the microphone (echo cancellation). With it the person can talk while the assistant
 //! is speaking, without headphones.
 
-use crate::{AudioError, Playback, Resampler, to_pcm16};
+use crate::{AudioError, Playback, Resampler, RestartPlan, to_pcm16};
 use block2::RcBlock;
 use objc2::AnyThread;
 use objc2::rc::Retained;
@@ -12,8 +12,8 @@ use objc2_avf_audio::{
     AVAudioVoiceProcessingOtherAudioDuckingConfiguration, AVAudioVoiceProcessingOtherAudioDuckingLevel,
 };
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// Length of each piece of audio handed to the speaker.
@@ -24,15 +24,51 @@ const CHUNKS_AHEAD: usize = 4;
 /// Microphone frames per callback that the system is asked for.
 const TAP_FRAMES: u32 = 1024;
 
+/// The wait between tries once the restart plan has run out.
+const KEEP_TRYING_EVERY: Duration = Duration::from_secs(5);
+/// How often the engine is looked at to see whether the system has stopped it.
+const WATCH_EVERY: Duration = Duration::from_millis(500);
+
 /// Running voice-processing audio. Audio stops when this is dropped.
+///
+/// macOS stops the engine when the microphone or speaker changes (headphones connecting, a
+/// display with speakers being unplugged). A watcher thread notices and builds a new engine
+/// on the new devices, feeding the same [`Playback`] and the same microphone callback, so
+/// the session goes on. While no device can be opened it keeps trying, more slowly as time
+/// passes, for as long as the session lasts.
 pub struct VoiceIo {
-    engine: Retained<AVAudioEngine>,
+    current: Arc<Mutex<Option<Engine>>>,
     is_running: Arc<AtomicBool>,
 }
 
 impl Drop for VoiceIo {
     fn drop(&mut self) {
         self.is_running.store(false, Ordering::SeqCst);
+        // Taken under the lock the watcher holds while it rebuilds, so no engine is started
+        // after this one is stopped.
+        self.current.lock().unwrap_or_else(PoisonError::into_inner).take();
+    }
+}
+
+/// One started engine and the flag that ends its speaker feeder. Stops when dropped.
+struct Engine {
+    engine: Retained<AVAudioEngine>,
+    is_alive: Arc<AtomicBool>,
+}
+// SAFETY: the engine is only ever used by one thread at a time: it sits behind the mutex in
+// `VoiceIo`, and `AVAudioEngine`'s start, stop and state calls may be made from any thread.
+unsafe impl Send for Engine {}
+
+impl Engine {
+    fn is_running(&self) -> bool {
+        // SAFETY: a plain state read on an engine this value owns.
+        unsafe { self.engine.isRunning() }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.is_alive.store(false, Ordering::SeqCst);
         // SAFETY: plain calls on the engine this value owns; removing a tap and stopping are
         // valid in any state.
         unsafe {
@@ -41,6 +77,9 @@ impl Drop for VoiceIo {
         }
     }
 }
+
+/// What the microphone's audio is handed to, shared by every engine built for a session.
+type OnMicrophone = Arc<Mutex<dyn Fn(Vec<i16>) + Send>>;
 
 /// The player and its format, moved to the thread that feeds the speaker.
 struct Feeder {
@@ -62,20 +101,88 @@ pub fn start(
     rate: u32,
     on_microphone: impl Fn(Vec<i16>) + Send + 'static,
 ) -> Result<(VoiceIo, Playback), AudioError> {
+    let on_microphone: OnMicrophone = Arc::new(Mutex::new(on_microphone));
+    let playback = Playback::new(rate, rate);
+    let engine = build(rate, &on_microphone, &playback)?;
+    let current = Arc::new(Mutex::new(Some(engine)));
+    let is_running = Arc::new(AtomicBool::new(true));
+    spawn_watcher(rate, on_microphone, playback.clone(), Arc::clone(&current), Arc::clone(&is_running));
+    Ok((VoiceIo { current, is_running }, playback))
+}
+
+/// Builds and starts an engine on the devices in use now.
+fn build(rate: u32, on_microphone: &OnMicrophone, playback: &Playback) -> Result<Engine, AudioError> {
     // AVFAudio reports some failures (a format it refuses, a device that vanished) by raising
     // an Objective-C exception. Caught here, such a failure becomes an ordinary error and the
-    // caller can fall back to plain audio.
-    let attempt = std::panic::AssertUnwindSafe(|| start_engine(rate, on_microphone));
+    // caller can fall back to plain audio, or try again.
+    let attempt = std::panic::AssertUnwindSafe(|| start_engine(rate, Arc::clone(on_microphone), playback));
     objc2::exception::catch(attempt).unwrap_or_else(|exception| {
         let reason = exception.map_or_else(|| "unknown".to_owned(), |exception| format!("{exception:?}"));
         Err(AudioError::Device(format!("the audio system raised an exception: {reason}")))
     })
 }
 
-fn start_engine(
+/// Watches the engine and replaces it when the system has stopped it, which is what happens
+/// when the microphone or the speaker changes.
+fn spawn_watcher(
     rate: u32,
-    on_microphone: impl Fn(Vec<i16>) + Send + 'static,
-) -> Result<(VoiceIo, Playback), AudioError> {
+    on_microphone: OnMicrophone,
+    playback: Playback,
+    current: Arc<Mutex<Option<Engine>>>,
+    is_running: Arc<AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let mut plan = RestartPlan::default();
+        let mut wait = WATCH_EVERY;
+        // True from a restart until the new engine has been seen running at a later look.
+        let mut is_unproven = false;
+        // After the plan's last wait the tries go on, slowly: a headset may come back at any
+        // time, and a session without audio is of no use.
+        let next_wait = |plan: &mut RestartPlan| {
+            plan.next_delay().unwrap_or_else(|| {
+                tracing::error!("audio has not restarted after a device change; still trying");
+                KEEP_TRYING_EVERY
+            })
+        };
+        while is_running.load(Ordering::SeqCst) {
+            std::thread::sleep(wait);
+            wait = WATCH_EVERY;
+            let mut current = current.lock().unwrap_or_else(PoisonError::into_inner);
+            // Checked again under the lock: `VoiceIo` may have been dropped during the sleep.
+            if !is_running.load(Ordering::SeqCst) {
+                return;
+            }
+            if current.as_ref().is_some_and(Engine::is_running) {
+                is_unproven = false;
+                plan = RestartPlan::default();
+                continue;
+            }
+            // The old engine is stopped first: two engines cannot share the devices.
+            current.take();
+            if std::mem::take(&mut is_unproven) {
+                // The engine built last time was stopped again at once. Some devices change
+                // their format when voice processing opens them; rebuilding twice a second
+                // would only make noise, so this counts as a failed try.
+                wait = next_wait(&mut plan);
+                tracing::warn!(?wait, "restarted audio stopped again; waiting before another try");
+                continue;
+            }
+            match build(rate, &on_microphone, &playback) {
+                Ok(engine) => {
+                    tracing::info!("audio restarted after a device change");
+                    *current = Some(engine);
+                    is_unproven = true;
+                }
+                Err(error) => {
+                    wait = next_wait(&mut plan);
+                    tracing::warn!(%error, ?wait, "audio did not restart; trying again");
+                }
+            }
+        }
+    });
+}
+
+fn start_engine(rate: u32, on_microphone: OnMicrophone, playback: &Playback) -> Result<Engine, AudioError> {
     // SAFETY: every call below is a documented AVFAudio call on objects this function has
     // just created and owns. Voice processing is switched on before anything is connected or
     // started, which is the order the framework requires.
@@ -133,7 +240,7 @@ fn start_engine(
         let resampler = std::sync::Mutex::new(Resampler::new(microphone_rate as u32, rate));
         let tap = RcBlock::new(move |buffer: NonNull<AVAudioPCMBuffer>, _: NonNull<AVAudioTime>| {
             let samples = first_channel(buffer.as_ref());
-            if let Ok(mut resampler) = resampler.lock() {
+            if let (Ok(mut resampler), Ok(on_microphone)) = (resampler.lock(), on_microphone.lock()) {
                 on_microphone(to_pcm16(&resampler.process(&samples)));
             }
         });
@@ -143,10 +250,9 @@ fn start_engine(
         engine.startAndReturnError().map_err(|error| system_error("starting the audio engine", &error))?;
         player.play();
 
-        let playback = Playback::new(rate, rate);
-        let is_running = Arc::new(AtomicBool::new(true));
-        spawn_feeder(Feeder { player, format }, playback.clone(), rate, Arc::clone(&is_running));
-        Ok((VoiceIo { engine, is_running }, playback))
+        let is_alive = Arc::new(AtomicBool::new(true));
+        spawn_feeder(Feeder { player, format }, playback.clone(), rate, Arc::clone(&is_alive));
+        Ok(Engine { engine, is_alive })
     }
 }
 
