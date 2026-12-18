@@ -31,6 +31,24 @@ pub fn loggable(line: &str) -> String {
     }
 }
 
+/// `text` with anything that looks like an API key (a word starting `sk-`) masked. The
+/// service's error messages can quote part of a refused key.
+pub fn without_key(text: &str) -> String {
+    text.split_inclusive(char::is_whitespace)
+        .map(|word| {
+            let start =
+                word.find("sk-").filter(|&at| at == 0 || !word[..at].ends_with(char::is_alphanumeric));
+            match start {
+                Some(at) => {
+                    let end = word[at..].find(char::is_whitespace).map_or(word.len(), |len| at + len);
+                    format!("{}sk-…{}", &word[..at], &word[end..])
+                }
+                None => word.to_owned(),
+            }
+        })
+        .collect()
+}
+
 /// A line shown only by its length, for one that is probably private text.
 pub fn hidden(line: &str) -> String {
     format!("<not a command, {} characters>", line.trim_start().chars().count())
@@ -962,5 +980,17 @@ mod tests {
         assert!(has_pointer_drifted(Some(at), Point::new(24.1, 0.0)));
         assert!(!has_pointer_drifted(Some(at), Point::new(-16.0, -16.0)));
         assert!(has_pointer_drifted(Some(at), Point::new(17.0, 17.0)));
+    }
+
+    #[test]
+    fn a_key_in_a_message_is_masked() {
+        assert_eq!(
+            without_key("Incorrect API key provided: sk-proj-abc123. You can find your key"),
+            "Incorrect API key provided: sk-… You can find your key"
+        );
+        assert_eq!(without_key("(sk-test-123) refused"), "(sk-… refused");
+        assert_eq!(without_key("a risk-free check"), "a risk-free check");
+        assert_eq!(without_key("the service closed the connection"), "the service closed the connection");
+        assert_eq!(without_key(""), "");
     }
 }

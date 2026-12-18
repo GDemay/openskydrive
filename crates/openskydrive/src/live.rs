@@ -144,6 +144,30 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
 ///
 /// # Errors
 /// As [`run`].
+/// How a session started from Finder shows why it ended: it has no terminal for its log.
+static FAILURE_DIALOG: std::sync::OnceLock<fn(String)> = std::sync::OnceLock::new();
+
+/// Has the session show a failure that ends it with `show`, which is called on the thread
+/// that failed and must end the process itself. Without it, a failure is only logged.
+pub fn show_failures_with(show: fn(String)) {
+    let _ = FAILURE_DIALOG.set(show);
+}
+
+/// Ends the process after a failure that ends the session. Opened from Finder, the reason is
+/// shown first, so the app does not just vanish.
+fn exit_on_failure(reason: &str) -> ! {
+    match FAILURE_DIALOG.get() {
+        Some(show) => {
+            show(batch::without_key(reason));
+            // `show` ends the process; this thread has nothing left to do meanwhile.
+            loop {
+                std::thread::park();
+            }
+        }
+        None => std::process::exit(1),
+    }
+}
+
 pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()> {
     let mtm = MainThreadMarker::new().context("the session must be started on the main thread")?;
     runner::remember_usable_area(mtm);
@@ -543,19 +567,23 @@ fn spawn_network(
     signals: mpsc::Sender<Signal>,
 ) {
     std::thread::spawn(move || {
-        let stop = |code: i32| -> ! {
+        // `failure` is `None` for a session the app ended itself.
+        let stop = |failure: Option<&str>| -> ! {
             // With no session behind them, running and queued commands must stop at once.
             IS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
             cancel.store(true, Ordering::SeqCst);
             release(&executor);
-            std::process::exit(code);
+            match failure {
+                Some(reason) => exit_on_failure(reason),
+                None => std::process::exit(0),
+            }
         };
         let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => runtime,
             Err(error) => {
                 session_log::record("error", &format!("session failed: {error}"));
                 tracing::error!(%error, "session failed");
-                stop(1);
+                stop(Some(&error.to_string()));
             }
         };
         let mut has_worked = false;
@@ -576,7 +604,7 @@ fn spawn_network(
                 Ok(SessionEnd::InputsClosed) => {
                     session_log::record("end", "the app closed the session");
                     tracing::info!("session ended");
-                    stop(0);
+                    stop(None);
                 }
                 Ok(SessionEnd::TimeLimit) => "the session reached its time limit".to_owned(),
                 Ok(SessionEnd::ServerClosed) => "the service closed the connection".to_owned(),
@@ -598,7 +626,7 @@ fn spawn_network(
             let Some(delay) = delay else {
                 session_log::record("error", &format!("session failed: {reason}"));
                 tracing::error!(reason, "session failed");
-                stop(1);
+                stop(Some(&reason));
             };
             session_log::record("reconnect", &reason);
             tracing::warn!(reason, "renewing the session");
@@ -801,7 +829,7 @@ impl Conductor {
                 EngineEvent::Error(message) if !self.is_ready.load(Ordering::SeqCst) => {
                     session_log::record("error", &format!("the service rejected the session: {message}"));
                     tracing::error!(message, "the service rejected the session");
-                    std::process::exit(1);
+                    exit_on_failure(&format!("the service rejected the session: {message}"));
                 }
                 EngineEvent::Error(message) => {
                     // The error may be a refused reply, which then never starts.
@@ -1302,7 +1330,7 @@ impl Worker {
             release(&self.executor);
             session_log::record("error", "the main display changed");
             tracing::error!("the main display changed; start a new session");
-            std::process::exit(1);
+            exit_on_failure("the main display changed, and positions on it would no longer be right");
         }
     }
 
