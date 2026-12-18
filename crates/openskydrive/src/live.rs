@@ -1004,19 +1004,20 @@ impl Worker {
         let started = Instant::now();
         let pointer_before = lock(&self.executor).pointer_in_picture().map_err(|error| error.to_string())?;
         let positions = self.locate(targets, turn, capturer)?;
-        // The lookup took a moment. The positions belong to the picture it was given, so they
-        // are dropped when the person has since moved the mouse or a protected app came up.
+        // A sound during the lookup pauses the assistant like it does between lines.
+        self.wait_while_held(turn);
+        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return Err(batch::INTERRUPTED.to_owned());
+        }
+        // The lookup, and a pause, took a moment. The positions belong to the picture the
+        // lookup was given, so they are dropped when the person has since moved the mouse or
+        // a protected app came up.
         let pointer_after = lock(&self.executor).pointer_in_picture().map_err(|error| error.to_string())?;
         if batch::has_pointer_drifted(Some(pointer_before), pointer_after) {
             return Err(batch::MOUSE_MOVED.to_owned());
         }
         if let Some(app) = protected_frontmost_app() {
             return Err(format!("{app} is protected; OpenSkyDrive does not control or read it"));
-        }
-        // A sound during the lookup pauses the assistant like it does between lines.
-        self.wait_while_held(turn);
-        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
-            return Err(batch::INTERRUPTED.to_owned());
         }
         let found = batch::aimed_points(targets, &positions)?;
         let note = osd_engine::locate::describe(targets, &positions);
@@ -1092,10 +1093,11 @@ impl Worker {
             return;
         }
         let parsed = parse_line(line);
-        // A line that aims by description right after typed text is most likely the rest of
-        // that text, broken over two lines: it is private, and must not be sent to the lookup
-        // model or acted on.
-        let is_stray_text = log.follows_text() && matches!(parsed, Ok(Command::Aimed { .. }));
+        // A line that describes something right after typed text is most likely the rest of
+        // that text, broken over two lines: it is private, and must not be logged, sent to
+        // the lookup model or acted on.
+        let is_stray_text =
+            log.follows_text() && matches!(parsed, Ok(Command::Aimed { .. } | Command::Find(_)));
         log.set_follows_text(matches!(parsed, Ok(Command::Text(_))));
         let shown = if is_stray_text { batch::hidden(line) } else { batch::loggable(line) };
         tracing::info!(command = %shown, "command");
