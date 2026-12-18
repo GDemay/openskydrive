@@ -279,12 +279,26 @@ fn parse_press(rest: &str) -> Result<Command, ParseError> {
         }
         None => 1,
     };
+    if looks_like_a_bare_count(&tokens) {
+        return Err(usage(
+            "press",
+            "press KEY xN repeats a key, as in press down x3; a digit after a named key is not a count",
+        ));
+    }
     let chords = tokens.into_iter().map(key_chord).collect::<Option<Vec<_>>>().ok_or_else(error)?;
     let presses = u32::try_from(chords.len()).ok().and_then(|count| count.checked_mul(times));
     if chords.is_empty() || times == 0 || !presses.is_some_and(|presses| presses <= MAX_KEY_PRESSES) {
         return Err(error());
     }
     Ok(Command::Keys { chords, times })
+}
+
+/// True for a row such as `down 3`: a digit key after a named key is almost always a count
+/// written without its `x`. A row of only characters, such as `1 2 3`, is typed as it is.
+fn looks_like_a_bare_count(tokens: &[&str]) -> bool {
+    let Some((last, before)) = tokens.split_last() else { return false };
+    let is_digit = last.len() == 1 && last.bytes().all(|byte| byte.is_ascii_digit());
+    is_digit && before.iter().any(|token| token.chars().count() > 1)
 }
 
 /// Reads a repeat count written `xN`, as in `x10`. A bare `x` is the key, not a count.
@@ -356,6 +370,11 @@ fn aimed(action: AimedAction, description: &str) -> Option<Command> {
     }
     let targets: Vec<String> =
         description.split(';').map(str::trim).filter(|part| !part.is_empty()).map(str::to_owned).collect();
+    // `click on 640,400` is a position, not a description: looking it up would send a
+    // picture away to find the text "640,400".
+    if targets.iter().any(|target| parse_point(target).is_some()) {
+        return None;
+    }
     let is_count_right = match action {
         AimedAction::Drag { .. } => (2..=MAX_TARGETS).contains(&targets.len()),
         AimedAction::Move | AimedAction::Click { .. } => targets.len() == 1,
@@ -647,6 +666,11 @@ mod tests {
             "click 10,20 on the button",
             "click sideways on the button",
             "click on a\u{7}b",
+            "click on 640,400",
+            "click right on 640, 400",
+            "move on 10,20",
+            "drag on 10,20; 30,40",
+            "drag on the file; 30,40",
             "move on",
             "move 10,20 on the button",
             "move on a; b",
@@ -895,6 +919,18 @@ mod tests {
             parse("press cmd+z cmd+shift+z"),
             Command::Keys { chords: vec![chord("cmd+z"), chord("cmd+shift+z")], times: 1 }
         );
+        // A digit after a named key is a count missing its x, and is refused.
+        for line in ["press down 3", "press cmd+z 2", "press down left 4"] {
+            assert!(parse_line(line).is_err(), "{line}");
+        }
+        // Digits alone, or after single characters, are keys.
+        assert_eq!(parse("press 3"), Command::Press(chord("3")));
+        assert_eq!(
+            parse("press 1 2 3"),
+            Command::Keys { chords: vec![chord("1"), chord("2"), chord("3")], times: 1 }
+        );
+        assert_eq!(parse("press a 3"), Command::Keys { chords: vec![chord("a"), chord("3")], times: 1 });
+        assert!(parse_line("press down 3 x2").is_err(), "a count missing its x, then a real one");
         // The key x followed by a count: x, three times.
         assert_eq!(parse("press x x3"), Command::Keys { chords: vec![chord("x")], times: 3 });
         assert_eq!(parse("press down x100"), Command::Keys { chords: vec![chord("down")], times: 100 });
@@ -949,11 +985,8 @@ mod tests {
         ] {
             assert!(is_usage_error(bad, "press"), "accepted: {bad}");
         }
-        // A space after the x makes the x and the 3 two keys, not a count.
-        assert_eq!(
-            parse("press down x 3"),
-            Command::Keys { chords: vec![chord("down"), chord("x"), chord("3")], times: 1 }
-        );
+        // A space after the x is a count written wrong, and is refused rather than typed.
+        assert!(is_usage_error("press down x 3", "press"));
         // A count with nothing to repeat is not a key press.
         assert!(is_usage_error("press x10", "press"));
         assert!(is_usage_error("press X1", "press"));
