@@ -16,6 +16,10 @@ While a session runs, the app sends to the model provider (OpenAI today):
   (`click on`, `move on`, `drag on`) or uses `find`, which is most clicks, sent to a second model
   at the same provider (`--locator-model`; an empty name turns this off).
 
+Once at each start the app also asks GitHub whether a newer version exists. That request
+carries no key, no picture and nothing about you or the session; like any request, it shows
+GitHub your network address. `--no-update-check` turns it off.
+
 Nothing is sent anywhere else. The app keeps a log of each session on your Mac, in
 `~/Library/Logs/OpenSkyDrive` (the newest 30). It holds what was said and which commands
 ran. Text the model typed is recorded only as a length, but what you say is recorded as the
