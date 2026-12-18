@@ -116,14 +116,16 @@ pub struct LocalSpeech {
     /// Counts the recognitions started. A recognition that was replaced still reports its
     /// end, and that report must not look like the end of the one that replaced it.
     generation: Arc<AtomicU64>,
-    on_event: Arc<dyn Fn(SpeechEvent) + Send + Sync>,
+    on_event: Arc<dyn Fn(u64, SpeechEvent) + Send + Sync>,
 }
 
 impl LocalSpeech {
     /// Starts recognising audio that will be given to [`Self::feed`] as mono 16-bit samples
     /// at `rate`, in `language` (such as [`STANDARD_LANGUAGE`]) or, when this Mac cannot do
     /// that one, the system's. `on_event` is called on the main thread, so the app's main
-    /// loop must run. It is never called for a recognition that [`Self::restart`] replaced.
+    /// loop must run, with the number of the recognition the event belongs to (see
+    /// [`Self::recognition`]). It is never called for a recognition that [`Self::restart`]
+    /// replaced, but events already passed on may still be waiting in the caller's queue.
     ///
     /// # Errors
     /// Returns an error when access has not been given, or when this Mac cannot recognise
@@ -131,7 +133,7 @@ impl LocalSpeech {
     pub fn start(
         rate: u32,
         language: &str,
-        on_event: impl Fn(SpeechEvent) + Send + Sync + 'static,
+        on_event: impl Fn(u64, SpeechEvent) + Send + Sync + 'static,
     ) -> Result<Self, AudioError> {
         if access() != SpeechAccess::Granted {
             return Err(AudioError::Device("Speech Recognition permission is missing".to_owned()));
@@ -165,7 +167,7 @@ impl LocalSpeech {
     /// Ends the recognition in progress and begins a new one. The recogniser treats
     /// everything it hears as one utterance that grows without end, so the caller restarts
     /// it at a pause, and after [`SpeechEvent::Final`] or [`SpeechEvent::Ended`].
-    pub fn restart(&self) {
+    pub fn restart(&self) -> u64 {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         // The old recognition is ended before the new one begins.
         inner.session = None;
@@ -184,14 +186,16 @@ impl LocalSpeech {
                 let words = heard_words(result, began);
                 // SAFETY: a property read on a valid result.
                 let is_final = unsafe { result.isFinal() };
-                on_event(if is_final { SpeechEvent::Final(words) } else { SpeechEvent::Partial(words) });
+                on_event(
+                    mine,
+                    if is_final { SpeechEvent::Final(words) } else { SpeechEvent::Partial(words) },
+                );
             }
             if let Some(error) = error {
-                on_event(SpeechEvent::Ended(format!(
-                    "{} (code {})",
-                    error.localizedDescription(),
-                    error.code()
-                )));
+                on_event(
+                    mine,
+                    SpeechEvent::Ended(format!("{} (code {})", error.localizedDescription(), error.code())),
+                );
             }
         });
         // SAFETY: a fresh request configured before use; the handler block is copied by the
@@ -205,18 +209,27 @@ impl LocalSpeech {
             Session { request, task }
         };
         inner.session = Some(session);
+        mine
+    }
+
+    /// The number of the recognition in progress. Events carrying another number belong to
+    /// one that was replaced.
+    pub fn recognition(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
     }
 
     /// Gives the recogniser more audio. Quick enough to call from an audio thread.
     pub fn feed(&self, samples: &[i16]) {
         let floats: Vec<f32> = samples.iter().map(|sample| f32::from(*sample) / 32_768.0).collect();
+        // Counted even when the audio cannot be given to the recogniser, so word times stay
+        // on the same clock as the audio kept elsewhere.
+        self.fed.fetch_add(samples.len() as u64, Ordering::SeqCst);
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(session) = &inner.session else { return };
         let Some(buffer) = pcm_buffer(&inner.format, &floats) else { return };
         // SAFETY: a valid buffer in the format the request was told to expect; the request
         // copies what it needs.
         unsafe { session.request.appendAudioPCMBuffer(&buffer) };
-        self.fed.fetch_add(samples.len() as u64, Ordering::SeqCst);
     }
 }
 

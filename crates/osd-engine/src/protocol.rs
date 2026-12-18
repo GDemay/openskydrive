@@ -73,6 +73,11 @@ pub fn audio_append(samples: &[i16]) -> Value {
     json!({ "type": "input_audio_buffer.append", "audio": STANDARD.encode(bytes) })
 }
 
+/// Drops the audio appended since the last piece of speech was taken into the conversation.
+pub fn audio_clear() -> Value {
+    json!({ "type": "input_audio_buffer.clear" })
+}
+
 /// Adds a picture of the screen to the conversation under the given item id.
 pub fn picture_item(item_id: &str, jpeg: &[u8]) -> Value {
     let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg));
@@ -256,6 +261,11 @@ fn decode_audio(encoded: &str) -> Option<Vec<i16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_the_audio_names_only_the_clear_event() {
+        assert_eq!(audio_clear(), json!({ "type": "input_audio_buffer.clear" }));
+    }
 
     #[test]
     fn audio_round_trips_through_base64() {
