@@ -6,6 +6,8 @@
 mod device;
 mod resample;
 #[cfg(target_os = "macos")]
+pub mod speech;
+#[cfg(target_os = "macos")]
 mod voice_processing;
 
 pub use device::{AudioIo, start};
@@ -140,6 +142,38 @@ impl RestartPlan {
         self.failures = self.failures.saturating_add(1);
         delay
     }
+}
+
+/// One word a speech recogniser heard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeardWord {
+    /// The word as the recogniser wrote it.
+    pub text: String,
+    /// When it was said, counted from when the recogniser was started.
+    pub at: Duration,
+}
+
+/// What a speech recogniser reports while it listens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpeechEvent {
+    /// Everything heard in the current utterance so far. It replaces the last report and may
+    /// still change.
+    Partial(Vec<HeardWord>),
+    /// The current utterance in its final form. The recognition is over; start a new one.
+    Final(Vec<HeardWord>),
+    /// The recognition ended without a result, with the system's reason. Start a new one.
+    Ended(String),
+}
+
+/// Whether this app may recognise speech.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeechAccess {
+    /// macOS has not asked yet.
+    NotAsked,
+    /// The person or a policy refused.
+    Denied,
+    /// Allowed.
+    Granted,
 }
 
 /// Mixes interleaved frames down to mono by averaging the channels.

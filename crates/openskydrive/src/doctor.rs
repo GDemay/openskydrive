@@ -69,6 +69,21 @@ pub fn report(should_request: bool) -> anyhow::Result<()> {
         }
     };
     writeln!(out, "Microphone (hearing you): {microphone}")?;
+    let speech = match osd_audio::speech::access() {
+        osd_audio::SpeechAccess::Granted => "granted",
+        osd_audio::SpeechAccess::NotAsked => "not asked yet; only the wake word needs it",
+        osd_audio::SpeechAccess::Denied => {
+            "denied\n  Turn on OpenSkyDrive in System Settings > Privacy & Security > Speech Recognition."
+        }
+    };
+    writeln!(out, "Speech Recognition (the wake word, on this Mac only): {speech}")?;
+    match osd_audio::speech::on_device_language(osd_audio::speech::STANDARD_LANGUAGE) {
+        Some(language) => writeln!(out, "Recognising speech without the network: available ({language})")?,
+        None => writeln!(
+            out,
+            "Recognising speech without the network: not available\n  Turn on Dictation in System Settings > Keyboard so macOS downloads what it needs."
+        )?,
+    }
     if checks.iter().any(|(_, is_granted, _)| !is_granted) {
         writeln!(
             out,
