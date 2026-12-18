@@ -19,7 +19,7 @@ use core_graphics::display::CGDisplay;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use osd_capture::macos::ScreenCapturer;
-use osd_capture::{ChangeDetector, Frame};
+use osd_capture::{ChangeDetector, Frame, SettleRule, Settler};
 use osd_command::{AimedAction, Command, MoveTarget, Point, parse_line};
 use osd_engine::locate::LocateClient;
 use osd_engine::protocol::SessionSettings;
@@ -37,8 +37,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-/// Time for the screen to settle after the last command before the follow-up picture.
+/// Time for the screen to settle after earlier lines of a call, before a lookup.
 const SETTLE: Duration = Duration::from_millis(350);
+/// Time between two looks at the screen while waiting for it to stop changing.
+const SETTLE_POLL: Duration = Duration::from_millis(60);
 /// A connection that lasted at least this long counts as having worked; one that ended
 /// sooner counts as a failed attempt.
 const HEALTHY_CONNECTION: Duration = Duration::from_secs(30);
@@ -949,10 +951,9 @@ impl Worker {
         detector: &mut ChangeDetector,
     ) {
         release(&self.executor);
-        if !self.is_stale(turn) {
-            std::thread::sleep(SETTLE);
-        }
-        let mut picture = if self.is_stale(turn) { None } else { self.capture(capturer) };
+        let waited = Instant::now();
+        let mut picture = self.settled_picture(turn, capturer);
+        let waited = waited.elapsed();
         // The person may have started speaking during the settle or the capture. Their words
         // decide what happens next, so the model must not start replying over them.
         let is_stale = self.is_stale(turn);
@@ -972,7 +973,14 @@ impl Worker {
         session_log::record("front app", frontmost.as_deref().unwrap_or("unknown"));
         session_log::record(
             "result",
-            &format!("{} picture {}", log.summary(), if picture.is_some() { "sent" } else { "not sent" }),
+            &format!(
+                "{} picture {}",
+                log.summary(),
+                match picture {
+                    Some(_) => format!("sent after {:.2} s", waited.as_secs_f64()),
+                    None => "not sent".to_owned(),
+                }
+            ),
         );
         self.shared.send(EngineInput::CallResult {
             call_id,
@@ -1130,6 +1138,30 @@ impl Worker {
 
     /// Takes a picture, unless an app that holds secrets is frontmost: its window must never
     /// be sent to the model. The capturer is created on first use and again after a failure.
+    /// A picture of the screen once it has stopped changing after a batch, or `None` when the
+    /// turn was overtaken or no picture can be taken. Waiting for the screen, and not for a
+    /// fixed time, gives a quick answer on a quiet screen and a finished picture after a
+    /// transition.
+    fn settled_picture(&self, turn: u64, capturer: &mut Option<ScreenCapturer>) -> Option<Frame> {
+        let started = Instant::now();
+        let mut settler = Settler::new(SettleRule::default());
+        let mut latest: Option<Frame> = None;
+        loop {
+            if self.is_stale(turn) {
+                return None;
+            }
+            let Some(frame) = self.capture(capturer) else {
+                // One failed look must not cost the picture: an earlier one is better than none.
+                return latest;
+            };
+            if settler.observe(started.elapsed(), &frame.thumbnail) {
+                return Some(frame);
+            }
+            latest = Some(frame);
+            std::thread::sleep(SETTLE_POLL);
+        }
+    }
+
     fn capture(&self, capturer: &mut Option<ScreenCapturer>) -> Option<Frame> {
         if let Some(app) = protected_frontmost_app() {
             tracing::info!(app, "no picture taken while a protected app is frontmost");
