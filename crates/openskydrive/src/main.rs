@@ -476,6 +476,24 @@ mod tests {
     }
 
     #[test]
+    fn the_failure_dialog_takes_its_reason_as_one_argument() {
+        let Ok(Cli { command: Some(CliCommand::FailureDialog { reason }), .. }) =
+            parse_cli(&["failure-dialog", "the service closed the connection"])
+        else {
+            panic!("failure-dialog should parse");
+        };
+        assert_eq!(reason, "the service closed the connection");
+        assert!(parse_cli(&["failure-dialog"]).is_err());
+        // Passed after `--`, a reason that looks like an option is still the reason.
+        let Ok(Cli { command: Some(CliCommand::FailureDialog { reason }), .. }) =
+            parse_cli(&["failure-dialog", "--", "--odd reason"])
+        else {
+            panic!("a reason after -- should parse");
+        };
+        assert_eq!(reason, "--odd reason");
+    }
+
+    #[test]
     fn a_wake_phrase_without_the_wake_word_is_an_error() {
         assert!(parse_cli(&["start", "--wake-phrase", "hello computer"]).is_err());
     }
