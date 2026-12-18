@@ -119,6 +119,29 @@ impl Playback {
     }
 }
 
+/// How long to wait before each further try at restarting audio after a device change.
+///
+/// A device that has just connected is often not ready at once (Bluetooth headphones take a
+/// second or two), so the waits grow. After the last one the plan has nothing more to say
+/// and the caller goes on at its own, slower pace.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestartPlan {
+    failures: usize,
+}
+
+impl RestartPlan {
+    /// The waits between tries, in milliseconds: about 20 seconds in all.
+    const DELAYS_MS: [u64; 8] = [300, 600, 1200, 2400, 4000, 4000, 4000, 4000];
+
+    /// Records a failed try and says how long to wait before the next, or `None` when there
+    /// have been too many.
+    pub fn next_delay(&mut self) -> Option<Duration> {
+        let delay = Self::DELAYS_MS.get(self.failures).copied().map(Duration::from_millis);
+        self.failures = self.failures.saturating_add(1);
+        delay
+    }
+}
+
 /// Mixes interleaved frames down to mono by averaging the channels.
 pub fn downmix(interleaved: &[f32], channels: usize) -> Vec<f32> {
     if channels <= 1 {
@@ -154,6 +177,112 @@ mod tests {
         playback.push(&[16_384; 4]);
         playback.fill(&mut output, 1);
         assert!(output.iter().all(|sample| *sample > 0.4), "clearing also ends the pause");
+    }
+
+    #[test]
+    fn restarts_wait_longer_each_time_and_then_stop() {
+        let mut plan = RestartPlan::default();
+        let delays: Vec<u64> =
+            std::iter::from_fn(|| plan.next_delay()).map(|delay| delay.as_millis() as u64).collect();
+        assert_eq!(delays, [300, 600, 1200, 2400, 4000, 4000, 4000, 4000]);
+        assert!(delays.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(plan.next_delay(), None);
+        assert_eq!(plan.next_delay(), None, "giving up is final");
+    }
+
+    #[test]
+    fn a_fresh_plan_starts_again_from_the_shortest_wait() {
+        let mut plan = RestartPlan::default();
+        plan.next_delay();
+        plan.next_delay();
+        plan = RestartPlan::default();
+        assert_eq!(plan.next_delay(), Some(Duration::from_millis(300)));
+    }
+
+    #[test]
+    fn the_whole_restart_wait_is_between_fifteen_and_thirty_seconds() {
+        let mut plan = RestartPlan::default();
+        let total: Duration = std::iter::from_fn(|| plan.next_delay()).sum();
+        assert!(total >= Duration::from_secs(15) && total <= Duration::from_secs(30), "total {total:?}");
+    }
+
+    #[test]
+    fn a_plan_asked_thousands_of_times_keeps_answering_none() {
+        let mut plan = RestartPlan::default();
+        let answered = (0..10_000).filter(|_| plan.next_delay().is_some()).count();
+        assert_eq!(answered, 8);
+        assert_eq!(plan.next_delay(), None);
+    }
+
+    #[test]
+    fn a_cloned_plan_continues_independently_and_compares_by_failures() {
+        let mut plan = RestartPlan::default();
+        plan.next_delay();
+        let mut copy = plan.clone();
+        assert_eq!(copy, plan);
+        assert_eq!(copy.next_delay(), Some(Duration::from_millis(600)));
+        assert_ne!(copy, plan, "the copy has failed once more");
+        assert_eq!(plan.next_delay(), Some(Duration::from_millis(600)));
+        assert_eq!(copy, plan);
+        assert_ne!(plan, RestartPlan::default());
+    }
+
+    #[test]
+    fn speech_pushed_while_nothing_is_filling_is_played_later_in_order() {
+        let playback = Playback::new(24_000, 24_000);
+        playback.push(&[8_192, 16_384]);
+        playback.push(&[24_576]);
+        assert!(playback.is_active(), "queued speech counts as active during a gap");
+        let mut first = [0.0_f32; 2];
+        let mut second = [0.0_f32; 3];
+        playback.fill(&mut first, 1);
+        playback.fill(&mut second, 1);
+        assert_eq!(first, [0.25, 0.5]);
+        assert_eq!(second, [0.75, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn two_clones_filling_in_turn_drain_one_queue_without_repeats() {
+        let old_feeder = Playback::new(24_000, 24_000);
+        let new_feeder = old_feeder.clone();
+        old_feeder.push(&[8_192, 16_384, 24_576, -8_192]);
+        let mut from_old = [0.0_f32; 2];
+        let mut from_new = [0.0_f32; 3];
+        old_feeder.fill(&mut from_old, 1);
+        new_feeder.fill(&mut from_new, 1);
+        assert_eq!(from_old, [0.25, 0.5]);
+        assert_eq!(from_new, [0.75, -0.25, 0.0]);
+        assert_eq!(old_feeder.lock().queue.len(), 0);
+    }
+
+    #[test]
+    fn clearing_during_a_gap_empties_the_queue_for_the_next_feeder() {
+        let playback = Playback::new(24_000, 24_000);
+        let next_feeder = playback.clone();
+        playback.push(&[16_384; 100]);
+        playback.clear();
+        assert_eq!(playback.lock().queue.len(), 0);
+        let mut output = [1.0_f32; 4];
+        next_feeder.fill(&mut output, 1);
+        assert_eq!(output, [0.0; 4]);
+    }
+
+    #[test]
+    fn the_queue_stays_capped_and_keeps_the_newest_audio_when_nothing_drains() {
+        let rate = 24_000_u32;
+        let limit = rate as usize * MAX_QUEUED_SECONDS;
+        let playback = Playback::new(rate, rate);
+        let old_chunk = vec![8_192_i16; rate as usize];
+        for _ in 0..(MAX_QUEUED_SECONDS + 30) {
+            playback.push(&old_chunk);
+        }
+        assert_eq!(playback.lock().queue.len(), limit);
+        playback.push(&[-16_384; 10]);
+        assert_eq!(playback.lock().queue.len(), limit);
+        let mut output = vec![0.0_f32; limit];
+        playback.fill(&mut output, 1);
+        assert_eq!(output[limit - 10..], [-0.5; 10], "the newest audio survives");
+        assert_eq!(output[0], 0.25);
     }
 
     #[test]
