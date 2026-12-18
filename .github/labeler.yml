@@ -1,0 +1,71 @@
+# Labels for pull requests, by the parts of the code they change and by branch prefix.
+# Used by .github/workflows/labeler.yml. Labels missing from the repository are created
+# when first used.
+
+# Areas
+app:
+  - changed-files:
+      - any-glob-to-any-file: crates/openskydrive/**
+audio:
+  - changed-files:
+      - any-glob-to-any-file: crates/osd-audio/**
+capture:
+  - changed-files:
+      - any-glob-to-any-file: crates/osd-capture/**
+command:
+  - changed-files:
+      - any-glob-to-any-file: crates/osd-command/**
+engine:
+  - changed-files:
+      - any-glob-to-any-file: crates/osd-engine/**
+input:
+  - changed-files:
+      - any-glob-to-any-file: crates/osd-input/**
+inspect:
+  - changed-files:
+      - any-glob-to-any-file: crates/osd-inspect/**
+overlay:
+  - changed-files:
+      - any-glob-to-any-file: crates/osd-overlay/**
+wake word:
+  - changed-files:
+      - any-glob-to-any-file:
+          - crates/osd-engine/src/wake*.rs
+          - crates/osd-audio/src/speech.rs
+          - crates/osd-audio/src/ring.rs
+          - crates/openskydrive/src/live/wake_listener.rs
+
+# Kinds of files
+ci:
+  - changed-files:
+      - any-glob-to-any-file: .github/**
+packaging:
+  - changed-files:
+      - any-glob-to-any-file:
+          - packaging/**
+          - scripts/**
+dependencies:
+  - changed-files:
+      - any-glob-to-any-file:
+          - Cargo.lock
+          - Cargo.toml
+          - crates/*/Cargo.toml
+documentation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.md"
+          - assets/**
+
+# Kinds of change, from the branch name
+enhancement:
+  - head-branch: ["^feature/"]
+bug:
+  - head-branch: ["^fix/", "^hotfix/"]
+performance:
+  - head-branch: ["^perf/"]
+refactor:
+  - head-branch: ["^refactor/"]
+tests:
+  - head-branch: ["^test/"]
+chore:
+  - head-branch: ["^chore/", "^ci/"]
