@@ -233,14 +233,14 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         cancel,
     });
     let (signals, signal_queue) = mpsc::channel();
-    // Held until the app exits: the monitor stops when dropped.
-    let key_monitor = start_key_monitor(&shared, signals.clone());
 
     let is_ready = Arc::new(AtomicBool::new(false));
     // With the wake word, the listener takes the microphone once it exists; until then the
     // audio goes nowhere.
     let listener_slot: Arc<OnceLock<Arc<wake_listener::WakeListener>>> = Arc::new(OnceLock::new());
     let microphone_route = wake_phrase.is_some().then(|| Arc::clone(&listener_slot));
+    // Held until the app exits: the monitor stops when dropped.
+    let key_monitor = start_key_monitor(&shared, signals.clone(), Arc::clone(&listener_slot));
     // The streams stop when dropped, so they are held until the app exits.
     let audio = if options.no_audio {
         None
@@ -297,6 +297,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
             // Without echo cancellation the microphone is muted while anything plays, so a
             // chime on waking would silence the first words of the request.
             audio.as_ref().filter(|audio| audio.is_echo_cancelled()).map(osd_audio::AudioIo::playback),
+            options.talk_key,
         )?;
         // Set once, here; nothing else sets it.
         let _ = listener_slot.set(listener);
@@ -442,14 +443,23 @@ fn start_audio(
 }
 
 /// Watches the person's key presses. Any press takes the keyboard back from a running batch;
-/// Escape twice stops everything. Without the monitor the session still works, so a refusal
-/// from macOS is only reported.
+/// Escape twice stops everything; with `--wake-word`, holding right Option wakes the
+/// assistant. Without the monitor the session still works, so a refusal from macOS is only
+/// reported.
 fn start_key_monitor(
     shared: &Arc<Shared>,
     signals: mpsc::Sender<Signal>,
+    wake_listener: Arc<OnceLock<Arc<wake_listener::WakeListener>>>,
 ) -> Option<osd_input::macos::KeyMonitor> {
     let shared = Arc::clone(shared);
     let monitor = monitor_keys(move |key| {
+        if let Some(listener) = wake_listener.get() {
+            listener.on_key(key);
+        }
+        if matches!(key, PersonKey::TalkKeyDown | PersonKey::TalkKeyUp | PersonKey::Clicked) {
+            // Neither the talk key nor a click is typing, so the keyboard is not taken back.
+            return;
+        }
         shared.has_person_typed.store(true, Ordering::SeqCst);
         if shared.is_executing.load(Ordering::SeqCst) {
             shared.cancel.store(true, Ordering::SeqCst);

@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 /// Virtual key code of the Escape key.
 pub const ESCAPE_KEY_CODE: u16 = 53;
+/// Virtual key code of the right Option key, held to talk with `--wake-word`.
+pub const RIGHT_OPTION_KEY_CODE: u16 = 61;
 /// Two Escape presses this close together are the stop gesture.
 pub const STOP_GESTURE_WINDOW: Duration = Duration::from_millis(600);
 
@@ -28,6 +30,12 @@ pub enum PersonKey {
     Pressed,
     /// The person made the stop gesture: stop talking and acting now.
     Stop,
+    /// The talk key (right Option) went down.
+    TalkKeyDown,
+    /// The talk key went up.
+    TalkKeyUp,
+    /// The person pressed a mouse button. It does not count as typing.
+    Clicked,
 }
 
 /// Tracks key presses to recognise the stop gesture.
@@ -56,6 +64,15 @@ impl KeyWatch {
     }
 }
 
+/// Classifies a change of a modifier key: only the person's own right Option key means
+/// anything. It is not counted as typing, because it does nothing on its own.
+pub fn on_modifier_change(key_code: u16, is_down: bool, is_synthetic: bool) -> Option<PersonKey> {
+    if is_synthetic || key_code != RIGHT_OPTION_KEY_CODE {
+        return None;
+    }
+    Some(if is_down { PersonKey::TalkKeyDown } else { PersonKey::TalkKeyUp })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,6 +81,35 @@ mod tests {
 
     fn physical(key_code: u16) -> KeyDown {
         KeyDown { key_code, is_synthetic: false, is_repeat: false }
+    }
+
+    #[test]
+    fn the_right_option_key_is_the_talk_key() {
+        assert_eq!(on_modifier_change(RIGHT_OPTION_KEY_CODE, true, false), Some(PersonKey::TalkKeyDown));
+        assert_eq!(on_modifier_change(RIGHT_OPTION_KEY_CODE, false, false), Some(PersonKey::TalkKeyUp));
+    }
+
+    #[test]
+    fn other_modifiers_and_the_apps_own_events_mean_nothing() {
+        // Left Option, Shift, Command.
+        for key_code in [58, 56, 55] {
+            assert_eq!(on_modifier_change(key_code, true, false), None);
+        }
+        assert_eq!(on_modifier_change(RIGHT_OPTION_KEY_CODE, true, true), None);
+    }
+
+    #[test]
+    fn left_option_changing_while_right_option_is_held_means_nothing() {
+        // The tap reports key code 58 with the right Option device flag still set: is_down is true.
+        assert_eq!(on_modifier_change(58, true, false), None);
+        assert_eq!(on_modifier_change(58, false, false), None);
+    }
+
+    #[test]
+    fn a_synthetic_talk_key_release_is_ignored_and_odd_key_codes_mean_nothing() {
+        assert_eq!(on_modifier_change(RIGHT_OPTION_KEY_CODE, false, true), None);
+        assert_eq!(on_modifier_change(u16::MAX, true, false), None);
+        assert_eq!(on_modifier_change(0, false, false), None);
     }
 
     #[test]
