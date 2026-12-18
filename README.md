@@ -155,7 +155,7 @@ While a session runs:
 
 Useful `start` options: `--voice NAME`, `--model NAME`, `--picture-width PIXELS`,
 `--watch-seconds N` (how often to check for a changed screen; 0 turns it off),
-`--no-echo-cancellation`, `--no-log`, `--no-cursor` (start without the assistant's cursor), `--keychain-service NAME`, `--locator-model NAME` (the vision model that finds what `click on`, `move on`, `drag on` and `find` describe, from one more picture of the screen each time; empty turns it off), and `--record` (lets screen
+`--no-echo-cancellation`, `--no-log`, `--no-cursor` (start without the assistant's cursor), `--no-update-check` (do not ask GitHub at start whether a newer version exists), `--keychain-service NAME`, `--locator-model NAME` (the vision model that finds what `click on`, `move on`, `drag on` and `find` describe, from one more picture of the screen each time; empty turns it off), and `--record` (lets screen
 recordings see the drawings, which are hidden from them by default). `scripts/osd start --help`
 lists them all.
 

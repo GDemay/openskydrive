@@ -140,6 +140,9 @@ struct StartOptions {
     /// it is listening, thinking or speaking. It can be turned back on from the menu bar.
     #[arg(long)]
     no_cursor: bool,
+    /// Do not ask GitHub at start whether a newer version exists.
+    #[arg(long)]
+    no_update_check: bool,
     /// Do not use echo cancellation. The microphone is then muted while the assistant speaks.
     #[arg(long)]
     no_echo_cancellation: bool,
@@ -325,6 +328,25 @@ mod tests {
             panic!("start --no-cursor should parse");
         };
         assert!(options.no_cursor);
+    }
+
+    #[test]
+    fn start_looks_for_a_newer_version_unless_told_not_to() {
+        let Ok(Cli { command: CliCommand::Start(options), .. }) = parse_cli(&["start"]) else {
+            panic!("start should parse");
+        };
+        assert!(!options.no_update_check);
+        let Ok(Cli { command: CliCommand::Start(options), .. }) = parse_cli(&["start", "--no-update-check"])
+        else {
+            panic!("start --no-update-check should parse");
+        };
+        assert!(options.no_update_check);
+    }
+
+    #[test]
+    fn the_update_check_flag_takes_no_value() {
+        assert!(parse_cli(&["start", "--no-update-check=yes"]).is_err());
+        assert!(parse_cli(&["start", "--no-update-check", "yes"]).is_err());
     }
 
     #[test]
