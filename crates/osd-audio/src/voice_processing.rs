@@ -306,7 +306,7 @@ fn spawn_feeder(feeder: Feeder, playback: Playback, rate: u32, is_running: Arc<A
 }
 
 /// A mono float buffer holding `samples`.
-fn pcm_buffer(format: &AVAudioFormat, samples: &[f32]) -> Option<Retained<AVAudioPCMBuffer>> {
+pub(crate) fn pcm_buffer(format: &AVAudioFormat, samples: &[f32]) -> Option<Retained<AVAudioPCMBuffer>> {
     let frames = u32::try_from(samples.len()).ok()?;
     // SAFETY: the buffer is created with room for `frames` samples in one float channel, so
     // the copy stays inside it; `floatChannelData` is checked for null first.

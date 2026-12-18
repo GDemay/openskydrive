@@ -30,4 +30,15 @@ objc2-avf-audio = { version = "0.3.2", default-features = false, features = [
     "AVAudioTime",
     "AVAudioTypes",
 ] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSString"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSError", "NSLocale", "NSString"] }
+objc2-speech = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-avf-audio",
+    "SFSpeechRecognitionRequest",
+    "SFSpeechRecognitionResult",
+    "SFSpeechRecognitionTask",
+    "SFSpeechRecognizer",
+    "SFTranscription",
+    "SFTranscriptionSegment",
+] }
