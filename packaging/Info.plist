@@ -8,6 +8,8 @@
     <string>OpenSkyDrive</string>
     <key>CFBundleDisplayName</key>
     <string>OpenSkyDrive</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleExecutable</key>
     <string>openskydrive</string>
     <key>CFBundlePackageType</key>

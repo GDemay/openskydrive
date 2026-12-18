@@ -7,22 +7,36 @@
 #
 # Usage: scripts/bundle.sh [debug|release]
 # Signing identity: $OSD_SIGN_IDENTITY, else the first code-signing identity in the keychain,
-# else an ad hoc signature (grants then reset on every rebuild).
+# else an ad hoc signature (grants then reset on every rebuild). `-` asks for ad hoc.
+# $OSD_BINARY: a binary that is already built (a universal one, for a release) to bundle
+# instead of building one here.
 set -euo pipefail
 
 profile="${1:-debug}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 app="$root/target/OpenSkyDrive.app"
 
-if [ "$profile" = release ]; then
-    cargo build --manifest-path "$root/Cargo.toml" --release -p openskydrive
-else
-    cargo build --manifest-path "$root/Cargo.toml" -p openskydrive
+binary="${OSD_BINARY:-}"
+if [ -z "$binary" ]; then
+    if [ "$profile" = release ]; then
+        cargo build --manifest-path "$root/Cargo.toml" --release --locked -p openskydrive
+    else
+        cargo build --manifest-path "$root/Cargo.toml" -p openskydrive
+    fi
+    binary="$root/target/$profile/openskydrive"
 fi
 
-mkdir -p "$app/Contents/MacOS"
+# Start clean, so nothing from an earlier build stays inside the signed bundle.
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$root/packaging/Info.plist" "$app/Contents/Info.plist"
-cp "$root/target/$profile/openskydrive" "$app/Contents/MacOS/openskydrive"
+cp "$root/packaging/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
+cp "$binary" "$app/Contents/MacOS/openskydrive"
+
+# The app's version is the workspace's.
+version="$(awk -F'"' '/^\[workspace.package\]/ {found = 1} found && /^version/ {print $2; exit}' "$root/Cargo.toml")"
+[ -n "$version" ] || { echo "No version found in Cargo.toml." >&2; exit 1; }
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$app/Contents/Info.plist"
 
 identity="${OSD_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | awk 'NR==1 && $2 ~ /^[0-9A-F]{40}$/ {print $2}')}"
 if [ -z "$identity" ]; then

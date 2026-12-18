@@ -1,15 +1,25 @@
 //! The menu-bar item: shows that a session is running and offers Stop, Quit and a switch for
-//! the assistant's cursor.
+//! the assistant's cursor. When a newer version is known, a line in the menu says so.
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
+use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSControlStateValue, NSControlStateValueOff, NSControlStateValueOn, NSMenu, NSMenuItem, NSStatusBar,
-    NSStatusItem, NSVariableStatusItemLength,
+    NSControlStateValue, NSControlStateValueOff, NSControlStateValueOn, NSMenu, NSMenuDelegate, NSMenuItem,
+    NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol, NSString, ns_string};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSURL, ns_string};
 use std::cell::Cell;
+use std::sync::{Arc, OnceLock};
+
+/// Marks the menu line that tells of a newer version, so it can be found again.
+const UPDATE_ITEM_TAG: isize = 1;
+
+/// The menu line for a newer version.
+pub fn update_title(version: &str) -> String {
+    format!("Version {version} is available…")
+}
 
 /// What the menu's commands do.
 pub struct Actions {
@@ -21,6 +31,9 @@ pub struct Actions {
     pub on_stop: Box<dyn Fn()>,
     /// End the session and the app.
     pub on_quit: Box<dyn Fn()>,
+    /// The newer version, once it is known. Filled in from another thread; the menu reads
+    /// it each time it opens.
+    pub newer_version: Arc<OnceLock<String>>,
 }
 
 define_class!(
@@ -53,9 +66,28 @@ define_class!(
         fn quit(&self, _sender: Option<&AnyObject>) {
             (self.ivars().on_quit)();
         }
+
+        #[unsafe(method(openReleases:))]
+        fn open_releases(&self, _sender: Option<&AnyObject>) {
+            let page = NSURL::URLWithString(&NSString::from_str(osd_engine::update::RELEASES_PAGE));
+            if let Some(page) = page {
+                NSWorkspace::sharedWorkspace().openURL(&page);
+            }
+        }
     }
 
     unsafe impl NSObjectProtocol for MenuTarget {}
+
+    unsafe impl NSMenuDelegate for MenuTarget {
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, menu: &NSMenu) {
+            let Some(version) = self.ivars().newer_version.get() else { return };
+            if let Some(item) = menu.itemWithTag(UPDATE_ITEM_TAG) {
+                item.setTitle(&NSString::from_str(&update_title(version)));
+                item.setHidden(false);
+            }
+        }
+    }
 );
 
 impl MenuTarget {
@@ -97,8 +129,15 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     let cursor = menu_item(mtm, ns_string!("Show Cursor"), Some(sel!(toggleCursor:)), &target);
     cursor.setState(tick(target.ivars().is_cursor_shown.get()));
     menu.addItem(&cursor);
+    // Hidden until a newer version is known; see `menu_needs_update`.
+    let update = menu_item(mtm, ns_string!(""), Some(sel!(openReleases:)), &target);
+    update.setTag(UPDATE_ITEM_TAG);
+    update.setHidden(true);
+    menu.addItem(&update);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&menu_item(mtm, ns_string!("Quit OpenSkyDrive"), Some(sel!(quit:)), &target));
+    // The menu does not retain its delegate; `StatusItem` keeps the target alive.
+    menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     item.setMenu(Some(&menu));
     StatusItem { item, _target: target }
 }
@@ -125,5 +164,15 @@ fn menu_item(
         );
         item.setTarget(Some(target));
         item
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::update_title;
+
+    #[test]
+    fn the_update_line_names_the_version() {
+        assert_eq!(update_title("0.2.0"), "Version 0.2.0 is available…");
     }
 }
