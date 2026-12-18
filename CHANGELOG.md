@@ -57,6 +57,8 @@ Nothing has been released yet. This is what the first release, 0.1.0, will conta
 - **Install and release scripts:** the installer no longer skips the permission reset after an
   update, release signatures carry the secure timestamp notarisation needs, and the release
   workflow's checkout is pinned to a commit (#30).
+- **Restricted API keys:** a key that may not list models is no longer called wrong at
+  setup; only an answer naming the key as invalid refuses it (#32).
 
 ### Security
 - **No typed text in `run` failure logs:** the text of a failed command is no longer
