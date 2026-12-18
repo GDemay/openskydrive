@@ -528,6 +528,14 @@ fn protected_frontmost_app() -> Option<String> {
         .map(|app| app.name)
 }
 
+/// Refuses to go on while an app that holds secrets is frontmost.
+fn refuse_protected_app() -> Result<(), String> {
+    match protected_frontmost_app() {
+        Some(app) => Err(format!("{app} is protected; OpenSkyDrive does not control or read it")),
+        None => Ok(()),
+    }
+}
+
 /// Reacts to the model's events.
 struct Conductor {
     shared: Arc<Shared>,
@@ -1076,9 +1084,7 @@ impl Worker {
         if batch::has_pointer_drifted(Some(pointer_before), pointer_after) {
             return Err(batch::MOUSE_MOVED.to_owned());
         }
-        if let Some(app) = protected_frontmost_app() {
-            return Err(format!("{app} is protected; OpenSkyDrive does not control or read it"));
-        }
+        refuse_protected_app()?;
         let found = batch::aimed_points(targets, &positions)?;
         let note = osd_engine::locate::describe(targets, &positions);
         session_log::record("found", &format!("{note}({:.1} s)", started.elapsed().as_secs_f64()));
@@ -1214,9 +1220,7 @@ impl Worker {
             log.add_note(&format!("Opened: the frontmost app is now {app}."));
             return Ok(());
         }
-        if let Some(app) = protected_frontmost_app() {
-            return Err(format!("{app} is protected; OpenSkyDrive does not control or read it"));
-        }
+        refuse_protected_app()?;
         if matches!(command, Command::Inspect) {
             let text = runner::inspect_text(self.geometry).map_err(|error| error.to_string())?;
             log.add_note(&text);
@@ -1245,7 +1249,40 @@ impl Worker {
             }
             other => other,
         };
+        if let Command::Keys { chords, times } = command {
+            return self.press_row(chords, *times, turn, log);
+        }
+        self.act(command, turn, log, Duration::ZERO)
+    }
 
+    /// Presses a row of keys one press at a time, with everything that happens between two
+    /// lines of a call happening between two presses as well: a sound pauses the row, and a
+    /// protected app coming to the front, the person typing or speaking ends it. A row can
+    /// last seconds, far too long to run unchecked.
+    fn press_row(
+        &self,
+        chords: &[osd_command::KeyChord],
+        times: u32,
+        turn: u64,
+        log: &mut CallLog,
+    ) -> Result<(), String> {
+        let mut is_first = true;
+        for _ in 0..times {
+            for chord in chords {
+                if !std::mem::take(&mut is_first) {
+                    self.wait_while_held(turn);
+                    refuse_protected_app()?;
+                }
+                self.act(&Command::Press(*chord), turn, log, osd_input::KEY_GAP)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Carries out one input command, then waits `linger` so the app can take it in. Checked
+    /// first: that the turn still stands, that the person has not typed, and that the pointer
+    /// is where the last command left it.
+    fn act(&self, command: &Command, turn: u64, log: &mut CallLog, linger: Duration) -> Result<(), String> {
         let mut executor = lock(&self.executor);
         let _executing = ExecutingGuard::new(&self.shared.is_executing);
         // An interruption from an earlier turn is over once work from the current turn starts.
@@ -1266,14 +1303,20 @@ impl Worker {
         if let Some(target) = cursor_target(command) {
             self.overlay.set_cursor(target);
         }
-        executor.execute(command).map_err(|error| {
+        let explain = |error: osd_input::InputError| {
             // A key press cancels the running command; say why, not just that it was cancelled.
             if self.shared.has_person_typed.load(Ordering::SeqCst) {
                 batch::PERSON_TYPED.to_owned()
             } else {
                 error.to_string()
             }
-        })?;
+        };
+        executor.execute(command).map_err(explain)?;
+        if !linger.is_zero() {
+            // The executor's own pause, so that an interruption cuts it short.
+            let milliseconds = u64::try_from(linger.as_millis()).unwrap_or(u64::MAX);
+            executor.execute(&Command::Sleep { milliseconds }).map_err(explain)?;
+        }
         let after = executor.pointer_in_picture().map_err(|error| error.to_string())?;
         self.overlay.set_cursor(after);
         if matches!(command, Command::Click { .. } | Command::Drag { .. }) {

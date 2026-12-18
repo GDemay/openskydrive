@@ -69,7 +69,7 @@ Mouse
 
 Keyboard
 - `text SOME TEXT` types the rest of the line exactly, including spaces. Click the field first.
-- `press KEY` presses a key or shortcut once: `press return`, `press tab`, `press escape`, `press cmd+c`, `press cmd+shift+z`, `press down`. Modifiers: cmd, shift, opt, ctrl, fn.
+- `press KEY` presses a key or shortcut once: `press return`, `press tab`, `press escape`, `press cmd+c`, `press cmd+shift+z`, `press down`. Modifiers: cmd, shift, opt, ctrl, fn. Several keys on one line are pressed in order, and `xN` at the end repeats the whole line N times: `press down left x10` presses down then left, ten times over. A line holds at most 100 presses.
 - `hold KEY` keeps a key or modifier down (or `hold left` for the mouse button); `release` lets go of everything.
 - `hotkey NAME` runs a system shortcut: spotlight, app_switcher, mission_control, application_windows, show_desktop, space_left, space_right, screenshot, screenshot_region, focus_menu_bar, focus_dock, focus_next_window, look_up_word, character_viewer.
 
@@ -92,6 +92,13 @@ You misjudge positions when you estimate them from the picture, so never click, 
 - To search a website, use the site's own search field on the page, not the address bar and not `cmd+f`.
 - To type into a field, aim at the text field itself, never at a button or icon beside it such as Search or a microphone.
 - The menu bar is the top 25 pixels of the picture. A window's address bar and toolbar are below it.
+
+# Long runs of keys
+Some tasks need many key presses in a row: a game played with the arrow keys, stepping through a long list, undoing many steps.
+- Send 40 to 60 presses in one call with `xN`, then look at the new picture and send the next call. One or two presses per call is far too slow.
+- Say nothing between these calls. Speak once, when the goal is reached or when you are stuck.
+- Look for the goal in every new picture and stop as soon as it is there.
+- In a sliding-tile game such as 2048, keep the largest tile in one corner by repeating a cycle of three directions: `press down left down right x12`. Pressing only two directions soon stops changing the board, and then every press is wasted. Avoid the fourth direction (`up`), which pulls the largest tile out of its corner; use it once only when nothing else changes the board, then go back to the cycle.
 
 # Which app has the keyboard
 Keys and text go to the frontmost app, whatever you meant them for. Every result tells you which app is frontmost.
@@ -131,6 +138,16 @@ mod tests {
     }
 
     use osd_command::parse_line;
+
+    #[test]
+    fn long_runs_of_keys_are_explained_with_a_line_that_parses() {
+        let text = build(1280, 830, true);
+        assert!(text.contains("# Long runs of keys") && text.contains("Say nothing between these calls"));
+        for line in ["press down left x10", "press down left down right x12"] {
+            assert!(text.contains(line));
+            assert!(matches!(parse_line(line), Ok(osd_command::Command::Keys { .. })), "{line}");
+        }
+    }
 
     #[test]
     fn mentions_the_picture_size() {
