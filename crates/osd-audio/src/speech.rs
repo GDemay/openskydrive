@@ -1,0 +1,302 @@
+//! Speech to text on this Mac, through Apple's Speech framework with on-device recognition
+//! required: the audio given here never leaves the machine.
+//!
+//! It exists for the wake phrase. While the assistant sleeps the microphone feeds only this
+//! recogniser, and nothing is sent to the model's service.
+
+use crate::voice_processing::pcm_buffer;
+use crate::{AudioError, HeardWord, SpeechAccess, SpeechEvent};
+use block2::RcBlock;
+use objc2::AnyThread;
+use objc2::rc::Retained;
+use objc2_avf_audio::AVAudioFormat;
+use objc2_foundation::{NSError, NSLocale, NSString};
+use objc2_speech::{
+    SFSpeechAudioBufferRecognitionRequest, SFSpeechRecognitionResult, SFSpeechRecognitionTask,
+    SFSpeechRecognizer, SFSpeechRecognizerAuthorizationStatus,
+};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+/// Whether this app may recognise speech. Reading it never shows a prompt.
+pub fn access() -> SpeechAccess {
+    // SAFETY: a class method without arguments that only reads system state.
+    let status = unsafe { SFSpeechRecognizer::authorizationStatus() };
+    if status == SFSpeechRecognizerAuthorizationStatus::Authorized {
+        SpeechAccess::Granted
+    } else if status == SFSpeechRecognizerAuthorizationStatus::NotDetermined {
+        SpeechAccess::NotAsked
+    } else {
+        SpeechAccess::Denied
+    }
+}
+
+/// Asks macOS to show its Speech Recognition prompt. `on_answer` is called, on a thread of
+/// the system's choosing, with whether access was given. The app's `Info.plist` must hold
+/// `NSSpeechRecognitionUsageDescription`, or macOS ends the process.
+pub fn request_access(on_answer: impl Fn(bool) + Send + 'static) {
+    let answered = RcBlock::new(move |status: SFSpeechRecognizerAuthorizationStatus| {
+        on_answer(status == SFSpeechRecognizerAuthorizationStatus::Authorized);
+    });
+    // SAFETY: the block takes the status by value, as the method expects, and is copied by
+    // the system before this call returns.
+    unsafe { SFSpeechRecognizer::requestAuthorization(&answered) };
+}
+
+/// The language of the standard wake phrase. A phrase is matched by how its words sound in
+/// its own language, so that is the language to listen in, whatever the system's is.
+pub const STANDARD_LANGUAGE: &str = "en-US";
+
+/// The languages to try, in order: the wanted one, then the system's own if it is another.
+fn languages_to_try(wanted: &str, system: Option<&str>) -> Vec<String> {
+    let mut languages = vec![wanted.to_owned()];
+    if let Some(system) = system.filter(|system| !system.eq_ignore_ascii_case(wanted)) {
+        languages.push(system.to_owned());
+    }
+    languages
+}
+
+/// A recogniser that works without the network, and the language it listens for: `wanted`
+/// when this Mac has what that needs, otherwise the system's language. `None` when neither
+/// can be used.
+fn on_device_recogniser(wanted: &str) -> Option<(Retained<SFSpeechRecognizer>, String)> {
+    let system = NSLocale::currentLocale().localeIdentifier().to_string();
+    languages_to_try(wanted, Some(&system)).into_iter().find_map(|language| {
+        let locale = NSLocale::localeWithLocaleIdentifier(&NSString::from_str(&language));
+        // SAFETY: creating a recogniser and reading its properties have no preconditions; a
+        // locale the framework does not know gives no recogniser, which is handled.
+        let is_usable_recogniser = unsafe {
+            SFSpeechRecognizer::initWithLocale(SFSpeechRecognizer::alloc(), &locale)
+                .filter(|recogniser| recogniser.isAvailable() && recogniser.supportsOnDeviceRecognition())
+        };
+        is_usable_recogniser.map(|recogniser| (recogniser, language))
+    })
+}
+
+/// The language in which speech can be recognised on this Mac without the network: `wanted`
+/// if possible, otherwise the system's, otherwise none.
+pub fn on_device_language(wanted: &str) -> Option<String> {
+    on_device_recogniser(wanted).map(|(_, language)| language)
+}
+
+/// One recognition in progress: the request audio is appended to, and its task.
+struct Session {
+    request: Retained<SFSpeechAudioBufferRecognitionRequest>,
+    task: Retained<SFSpeechRecognitionTask>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // SAFETY: ending the audio and cancelling are valid in any state of a task.
+        unsafe {
+            self.request.endAudio();
+            self.task.cancel();
+        }
+    }
+}
+
+struct Inner {
+    recogniser: Retained<SFSpeechRecognizer>,
+    format: Retained<AVAudioFormat>,
+    session: Option<Session>,
+}
+// SAFETY: these objects are only used under the mutex in `LocalSpeech`, one thread at a
+// time. Appending audio to a request, and starting and cancelling tasks, are documented as
+// callable from any thread.
+unsafe impl Send for Inner {}
+
+/// A running local recogniser. It stops when dropped.
+pub struct LocalSpeech {
+    inner: Arc<Mutex<Inner>>,
+    rate: u32,
+    /// Samples fed since the start, which gives every word a time on one clock even though
+    /// each recognition counts from its own beginning.
+    fed: Arc<AtomicU64>,
+    /// Counts the recognitions started. A recognition that was replaced still reports its
+    /// end, and that report must not look like the end of the one that replaced it.
+    generation: Arc<AtomicU64>,
+    on_event: Arc<dyn Fn(SpeechEvent) + Send + Sync>,
+}
+
+impl LocalSpeech {
+    /// Starts recognising audio that will be given to [`Self::feed`] as mono 16-bit samples
+    /// at `rate`, in `language` (such as [`STANDARD_LANGUAGE`]) or, when this Mac cannot do
+    /// that one, the system's. `on_event` is called on the main thread, so the app's main
+    /// loop must run. It is never called for a recognition that [`Self::restart`] replaced.
+    ///
+    /// # Errors
+    /// Returns an error when access has not been given, or when this Mac cannot recognise
+    /// speech in either language without the network.
+    pub fn start(
+        rate: u32,
+        language: &str,
+        on_event: impl Fn(SpeechEvent) + Send + Sync + 'static,
+    ) -> Result<Self, AudioError> {
+        if access() != SpeechAccess::Granted {
+            return Err(AudioError::Device("Speech Recognition permission is missing".to_owned()));
+        }
+        let (recogniser, language) = on_device_recogniser(language).ok_or_else(|| {
+            AudioError::Device(
+                "this Mac cannot recognise speech without the network; turn on Dictation in System Settings > Keyboard to download what it needs".to_owned(),
+            )
+        })?;
+        tracing::info!(language, "local speech recognition");
+        // SAFETY: a documented initialiser with a positive rate and one channel.
+        let format = unsafe {
+            AVAudioFormat::initStandardFormatWithSampleRate_channels(
+                AVAudioFormat::alloc(),
+                f64::from(rate),
+                1,
+            )
+        }
+        .ok_or_else(|| AudioError::Device("the speech format is not supported".to_owned()))?;
+        let speech = Self {
+            inner: Arc::new(Mutex::new(Inner { recogniser, format, session: None })),
+            rate,
+            fed: Arc::new(AtomicU64::new(0)),
+            generation: Arc::new(AtomicU64::new(0)),
+            on_event: Arc::new(on_event),
+        };
+        speech.restart();
+        Ok(speech)
+    }
+
+    /// Ends the recognition in progress and begins a new one. The recogniser treats
+    /// everything it hears as one utterance that grows without end, so the caller restarts
+    /// it at a pause, and after [`SpeechEvent::Final`] or [`SpeechEvent::Ended`].
+    pub fn restart(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        // The old recognition is ended before the new one begins.
+        inner.session = None;
+        let began = audio_time(self.fed.load(Ordering::SeqCst), self.rate);
+        let on_event = Arc::clone(&self.on_event);
+        let generation = Arc::clone(&self.generation);
+        let mine = generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let handler = RcBlock::new(move |result: *mut SFSpeechRecognitionResult, error: *mut NSError| {
+            if generation.load(Ordering::SeqCst) != mine {
+                return;
+            }
+            // SAFETY: the system passes either a valid object or null for each argument, and
+            // keeps the objects alive for the duration of this call.
+            let (result, error) = unsafe { (result.as_ref(), error.as_ref()) };
+            if let Some(result) = result {
+                let words = heard_words(result, began);
+                // SAFETY: a property read on a valid result.
+                let is_final = unsafe { result.isFinal() };
+                on_event(if is_final { SpeechEvent::Final(words) } else { SpeechEvent::Partial(words) });
+            }
+            if let Some(error) = error {
+                on_event(SpeechEvent::Ended(format!(
+                    "{} (code {})",
+                    error.localizedDescription(),
+                    error.code()
+                )));
+            }
+        });
+        // SAFETY: a fresh request configured before use; the handler block is copied by the
+        // system and has the argument types the method expects.
+        let session = unsafe {
+            let request = SFSpeechAudioBufferRecognitionRequest::new();
+            request.setShouldReportPartialResults(true);
+            // The whole point: audio heard while asleep must stay on this Mac.
+            request.setRequiresOnDeviceRecognition(true);
+            let task = inner.recogniser.recognitionTaskWithRequest_resultHandler(&request, &handler);
+            Session { request, task }
+        };
+        inner.session = Some(session);
+    }
+
+    /// Gives the recogniser more audio. Quick enough to call from an audio thread.
+    pub fn feed(&self, samples: &[i16]) {
+        let floats: Vec<f32> = samples.iter().map(|sample| f32::from(*sample) / 32_768.0).collect();
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(session) = &inner.session else { return };
+        let Some(buffer) = pcm_buffer(&inner.format, &floats) else { return };
+        // SAFETY: a valid buffer in the format the request was told to expect; the request
+        // copies what it needs.
+        unsafe { session.request.appendAudioPCMBuffer(&buffer) };
+        self.fed.fetch_add(samples.len() as u64, Ordering::SeqCst);
+    }
+}
+
+impl Drop for LocalSpeech {
+    fn drop(&mut self) {
+        // The last recognition is cancelled when `inner` goes; its end is nobody's business.
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// The words of a result, each with the time it was said on the recogniser's own clock.
+fn heard_words(result: &SFSpeechRecognitionResult, began: Duration) -> Vec<HeardWord> {
+    // SAFETY: property reads on a valid result and on the objects it returns.
+    unsafe {
+        result
+            .bestTranscription()
+            .segments()
+            .iter()
+            .map(|segment| HeardWord {
+                text: segment.substring().to_string(),
+                at: word_time(began, segment.timestamp()),
+            })
+            .collect()
+    }
+}
+
+/// How much audio `samples` samples at `rate` are.
+fn audio_time(samples: u64, rate: u32) -> Duration {
+    Duration::from_secs_f64(samples as f64 / f64::from(rate.max(1)))
+}
+
+/// When a word was said on the recogniser's clock: `began` is when its recognition started,
+/// `offset_seconds` what the system reports from there. A value that is not a time (negative,
+/// not a number) counts as the start.
+fn word_time(began: Duration, offset_seconds: f64) -> Duration {
+    began.saturating_add(Duration::try_from_secs_f64(offset_seconds).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_time_follows_the_samples_fed() {
+        assert_eq!(audio_time(0, 24_000), Duration::ZERO);
+        assert_eq!(audio_time(24_000, 24_000), Duration::from_secs(1));
+        assert_eq!(audio_time(36_000, 24_000), Duration::from_millis(1500));
+        assert_eq!(audio_time(10, 0), Duration::from_secs(10), "a zero rate must not divide by zero");
+    }
+
+    #[test]
+    fn a_word_is_timed_from_the_start_of_its_recognition() {
+        let began = Duration::from_secs(60);
+        assert_eq!(word_time(began, 1.25), Duration::from_millis(61_250));
+        assert_eq!(word_time(began, 0.0), began);
+    }
+
+    #[test]
+    fn an_offset_that_is_not_a_time_counts_as_the_start() {
+        let began = Duration::from_secs(5);
+        for offset in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300] {
+            assert_eq!(word_time(began, offset), began, "{offset}");
+        }
+    }
+
+    #[test]
+    fn the_wanted_language_is_tried_before_the_systems() {
+        assert_eq!(languages_to_try("en-US", Some("fr-FR")), ["en-US", "fr-FR"]);
+        assert_eq!(languages_to_try("en-US", None), ["en-US"]);
+    }
+
+    #[test]
+    fn a_system_language_equal_to_the_wanted_one_is_tried_once() {
+        assert_eq!(languages_to_try("en-US", Some("en-US")), ["en-US"]);
+        assert_eq!(languages_to_try("en-US", Some("EN-us")), ["en-US"]);
+    }
+
+    #[test]
+    fn reading_the_permission_never_asks_for_it() {
+        // Only checks that the call returns; the answer depends on the machine.
+        let _ = access();
+    }
+}
