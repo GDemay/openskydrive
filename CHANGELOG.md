@@ -57,6 +57,9 @@ Nothing has been released yet. This is what the first release, 0.1.0, will conta
 - **Install and release scripts:** the installer no longer skips the permission reset after an
   update, release signatures carry the secure timestamp notarisation needs, and the release
   workflow's checkout is pinned to a commit (#30).
+- **Opened from Finder, the app no longer vanishes when the session fails:** a dialog says
+  why (no connection, a key without Realtime access, the display changed), and Reopen in
+  the permissions dialog keeps the start options (#35).
 
 ### Security
 - **No typed text in `run` failure logs:** the text of a failed command is no longer
