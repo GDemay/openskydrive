@@ -43,6 +43,13 @@ if [ -z "$identity" ]; then
     echo "No signing identity found; using an ad hoc signature." >&2
     identity="-"
 fi
+# Notarisation needs a secure timestamp, which asks Apple's server. Only a named identity
+# given for a release gets one, so everyday builds stay offline and fast; an ad hoc
+# signature cannot have one at all.
+timestamp="--timestamp=none"
+if [ -n "${OSD_SIGN_IDENTITY:-}" ] && [ "$identity" != "-" ]; then
+    timestamp="--timestamp"
+fi
 codesign --force --options runtime --entitlements "$root/packaging/entitlements.plist" \
-    --sign "$identity" "$app"
+    "$timestamp" --sign "$identity" "$app"
 echo "$app"
