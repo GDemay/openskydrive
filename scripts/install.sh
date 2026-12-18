@@ -58,8 +58,10 @@ ditto "$work/unpacked/OpenSkyDrive.app" "$destination/OpenSkyDrive.app"
 # An ad hoc signature is different in every build, so permissions given to the earlier copy
 # no longer apply to this one, yet System Settings still shows them switched on. Clearing
 # them lets the app ask again cleanly. A Developer ID build keeps its permissions.
-if [ "$is_update" = true ] \
-    && codesign -dv "$destination/OpenSkyDrive.app" 2>&1 | grep -q '^Signature=adhoc$'; then
+# The output is read whole first: `grep -q` stops at the match, and under `pipefail` the
+# signal codesign then gets would make the test fail although the signature is ad hoc.
+signature="$(codesign -dv "$destination/OpenSkyDrive.app" 2>&1 || true)"
+if [ "$is_update" = true ] && printf '%s\n' "$signature" | grep -qx 'Signature=adhoc'; then
     tccutil reset All dev.openskydrive.app >/dev/null 2>&1 || true
     echo "This update needs its permissions given again; the app will ask."
 fi
