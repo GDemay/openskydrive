@@ -24,5 +24,7 @@
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>OpenSkyDrive listens to your voice so you can tell it what to do.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>OpenSkyDrive listens for its name on this Mac, so that nothing is sent anywhere until you call it.</string>
 </dict>
 </plist>
