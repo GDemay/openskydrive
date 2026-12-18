@@ -1,7 +1,8 @@
 //! Reads the frontmost app through the macOS Accessibility interface.
 
-use crate::{Element, Frame, InspectError, Snapshot};
-use objc2_app_kit::NSWorkspace;
+use crate::{Element, Frame, InspectError, Snapshot, WindowChange};
+use objc2::MainThreadMarker;
+use objc2_app_kit::{NSScreen, NSWorkspace};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType, CGPoint, CGSize};
 use std::ffi::c_void;
@@ -107,6 +108,84 @@ fn read_element(element: &AXUIElement, depth: usize, budget: &mut Budget) -> Ele
             .collect()
     };
     Element { role: role.strip_prefix("AX").unwrap_or(&role).to_owned(), title, value, frame, children }
+}
+
+/// The part of the main screen that the menu bar and the Dock leave free, in global points
+/// measured from the top left, as Accessibility measures them.
+pub fn usable_area(mtm: MainThreadMarker) -> Option<Frame> {
+    // The first screen is the one with the menu bar; global coordinates start at its corner.
+    let screen = NSScreen::screens(mtm).firstObject()?;
+    let whole = screen.frame();
+    let visible = screen.visibleFrame();
+    Some(Frame {
+        x: visible.origin.x - whole.origin.x,
+        // AppKit measures from the bottom of the screen.
+        y: whole.size.height - (visible.origin.y - whole.origin.y) - visible.size.height,
+        width: visible.size.width,
+        height: visible.size.height,
+    })
+}
+
+/// Changes the focused window of the frontmost app.
+///
+/// # Errors
+/// Returns an error when Accessibility is not granted, when there is no app or window in
+/// front, or when the app does not carry out the change.
+pub fn change_frontmost_window(change: WindowChange) -> Result<(), InspectError> {
+    // SAFETY: takes no arguments and only reads system state.
+    if !unsafe { AXIsProcessTrusted() } {
+        return Err(InspectError::PermissionDenied);
+    }
+    let app = frontmost_app().ok_or(InspectError::NoFrontmostApp)?;
+    // SAFETY: any process id is accepted; a stale one only makes later calls fail.
+    let application = unsafe { AXUIElement::new_application(app.process_id) };
+    // SAFETY: a valid element and a positive, finite timeout.
+    unsafe {
+        application.set_messaging_timeout(MESSAGING_TIMEOUT_SECONDS);
+    }
+    let window = attribute(&application, "AXFocusedWindow")
+        .and_then(|value| value.downcast::<AXUIElement>().ok())
+        .ok_or(InspectError::NoWindow)?;
+    match change {
+        WindowChange::Place(frame) => {
+            let origin = CGPoint { x: frame.x, y: frame.y };
+            let size = CGSize { width: frame.width, height: frame.height };
+            // The position goes first and last: a window too large for where it stands is
+            // pushed back by the system when it is resized, and the second move corrects that.
+            let is_done = set_point(&window, origin) && set_size(&window, size) && set_point(&window, origin);
+            is_done.then_some(()).ok_or(InspectError::WindowRefused("be moved"))
+        }
+        WindowChange::Minimize => {
+            let name = CFString::from_str("AXMinimized");
+            // SAFETY: a valid element, attribute name and CoreFoundation boolean.
+            let status = unsafe { window.set_attribute_value(&name, CFBoolean::new(true)) };
+            (status == AXError::Success).then_some(()).ok_or(InspectError::WindowRefused("be minimized"))
+        }
+        WindowChange::Close => {
+            let button = attribute(&window, "AXCloseButton")
+                .and_then(|value| value.downcast::<AXUIElement>().ok())
+                .ok_or(InspectError::WindowRefused("be closed"))?;
+            // SAFETY: a valid element and the name of a standard action.
+            let status = unsafe { button.perform_action(&CFString::from_str("AXPress")) };
+            (status == AXError::Success).then_some(()).ok_or(InspectError::WindowRefused("be closed"))
+        }
+    }
+}
+
+fn set_point(window: &AXUIElement, mut point: CGPoint) -> bool {
+    // SAFETY: the pointer is to a `CGPoint`, the type named; the value is copied.
+    let value = unsafe { AXValue::new(AXValueType::CGPoint, NonNull::from(&mut point).cast::<c_void>()) };
+    let Some(value) = value else { return false };
+    // SAFETY: a valid element, attribute name and value object.
+    unsafe { window.set_attribute_value(&CFString::from_str("AXPosition"), &value) == AXError::Success }
+}
+
+fn set_size(window: &AXUIElement, mut size: CGSize) -> bool {
+    // SAFETY: the pointer is to a `CGSize`, the type named; the value is copied.
+    let value = unsafe { AXValue::new(AXValueType::CGSize, NonNull::from(&mut size).cast::<c_void>()) };
+    let Some(value) = value else { return false };
+    // SAFETY: a valid element, attribute name and value object.
+    unsafe { window.set_attribute_value(&CFString::from_str("AXSize"), &value) == AXError::Success }
 }
 
 /// Copies one attribute. Any failure, including an app that does not answer, reads as absent.

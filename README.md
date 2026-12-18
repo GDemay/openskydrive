@@ -245,6 +245,7 @@ Coordinates are pixels in the picture the model sees, origin at the top left.
 | `hold KEY\|BUTTON`, `release` | Hold a key or button; release everything |
 | `hotkey NAME` | A system shortcut, e.g. `spotlight`, `mission_control` |
 | `open APP NAME` | Bring an app to the front, starting it if needed |
+| `window left\|right\|maximize\|minimize\|close` | Arrange the frontmost window |
 | `sleep [MS]` | Wait |
 | `zoom X,Y` | Get an enlarged picture of the area around a point |
 | `click [right\|middle] [double\|triple] on DESCRIPTION`, `move on DESCRIPTION`, `drag on FIRST; SECOND` | Aim at something described in words; a vision model finds it and the command runs there, in the same call |

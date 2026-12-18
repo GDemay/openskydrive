@@ -75,6 +75,7 @@ Keyboard
 
 Other
 - `open APP NAME` brings an app to the front, for example `open Safari` or `open Visual Studio Code`.
+- `window left`, `window right`, `window maximize`, `window minimize` and `window close` arrange the frontmost window. Use them instead of clicking a window's buttons or dragging its edges.
 - `sleep MS` waits, for example `sleep 500` while something loads.
 - `zoom X,Y` gives you an enlarged, sharper picture of the area around a point, with the result. {zoom_use} The result explains how to turn a position in the enlarged picture back into full-picture coordinates.{find}
 - `inspect` returns the frontmost app's interface as text, with each element's position. Use it to read small text or find a control exactly.
@@ -146,6 +147,23 @@ mod tests {
         for line in ["press down left x10", "press down left down right x12"] {
             assert!(text.contains(line));
             assert!(matches!(parse_line(line), Ok(osd_command::Command::Keys { .. })), "{line}");
+        }
+    }
+
+    #[test]
+    fn every_window_form_in_the_instructions_parses() {
+        use osd_command::{Command, WindowAction};
+        let text = build(1280, 830, true);
+        let forms = [
+            ("window left", WindowAction::Left),
+            ("window right", WindowAction::Right),
+            ("window maximize", WindowAction::Maximize),
+            ("window minimize", WindowAction::Minimize),
+            ("window close", WindowAction::Close),
+        ];
+        for (line, action) in forms {
+            assert!(text.contains(&format!("`{line}`")), "{line} is not named");
+            assert_eq!(parse_line(line), Ok(Command::Window(action)), "{line}");
         }
     }
 

@@ -5,7 +5,7 @@ use anyhow::Context;
 use core_graphics::display::CGDisplay;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-use osd_command::{Command, MoveTarget, parse_line};
+use osd_command::{Command, MoveTarget, WindowAction, parse_line};
 use osd_input::macos::{CgSink, main_display_geometry};
 use osd_input::{Executor, ExecutorConfig, InputError, PictureGeometry, ScreenPoint};
 use osd_overlay::OverlayHandle;
@@ -32,6 +32,7 @@ pub(crate) type SharedExecutor = Arc<Mutex<Executor<CgSink>>>;
 /// requested without Accessibility permission.
 pub fn run(options: RunOptions) -> anyhow::Result<()> {
     let mtm = MainThreadMarker::new().context("the overlay must be started on the main thread")?;
+    remember_usable_area(mtm);
     let geometry = picture_geometry(options.picture_width);
     let executor = if options.no_input {
         None
@@ -108,6 +109,39 @@ fn picture_geometry(picture_width: Option<f64>) -> PictureGeometry {
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 /// Time for the app's window to appear once it is in front.
 const OPEN_SETTLE: Duration = Duration::from_millis(400);
+
+/// The part of the screen windows may fill, read once at start: the screen can only be asked
+/// on the main thread, and commands run on another.
+static USABLE_AREA: std::sync::OnceLock<Option<osd_inspect::Frame>> = std::sync::OnceLock::new();
+
+/// Reads the usable part of the screen for later `window` commands. Call it on the main
+/// thread before any command runs.
+pub fn remember_usable_area(mtm: MainThreadMarker) {
+    let _ = USABLE_AREA.set(osd_inspect::macos::usable_area(mtm));
+}
+
+/// Carries out `window ACTION` on the frontmost window and says what happened.
+///
+/// # Errors
+/// Returns a message for the model when the window could not be changed.
+pub fn arrange_window(action: WindowAction) -> Result<String, String> {
+    use osd_inspect::{Placement, WindowChange, placed};
+    let place = |placement| {
+        let area = USABLE_AREA.get().copied().flatten().ok_or("the screen's size is not known")?;
+        Ok::<_, String>(WindowChange::Place(placed(area, placement)))
+    };
+    let (change, done) = match action {
+        WindowAction::Left => (place(Placement::LeftHalf)?, "The window fills the left half of the screen."),
+        WindowAction::Right => {
+            (place(Placement::RightHalf)?, "The window fills the right half of the screen.")
+        }
+        WindowAction::Maximize => (place(Placement::Full)?, "The window fills the screen."),
+        WindowAction::Minimize => (WindowChange::Minimize, "The window is in the Dock."),
+        WindowAction::Close => (WindowChange::Close, "The window is closed."),
+    };
+    osd_inspect::macos::change_frontmost_window(change).map_err(|error| error.to_string())?;
+    Ok(done.to_owned())
+}
 
 /// Brings an app to the front by name, starting it if needed, and waits until it is there.
 /// Returns the name of the app that ended up in front.
@@ -269,6 +303,14 @@ impl Worker {
             if self.executor.is_some() {
                 let app = open_app(name).map_err(InputError::Other)?;
                 tracing::info!(app, "opened");
+            }
+            return Ok(());
+        }
+        if let Command::Window(action) = command {
+            if self.executor.is_some() {
+                refuse_protected_app()?;
+                let note = arrange_window(*action).map_err(InputError::Other)?;
+                tracing::info!(note, "window");
             }
             return Ok(());
         }
