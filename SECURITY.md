@@ -16,6 +16,10 @@ While a session runs, the app sends to the model provider (OpenAI today):
   (`click on`, `move on`, `drag on`) or uses `find`, which is most clicks, sent to a second model
   at the same provider (`--locator-model`; an empty name turns this off).
 
+Once at each start the app also asks GitHub whether a newer version exists. That request
+carries no key, no picture and nothing about you or the session; like any request, it shows
+GitHub your network address. `--no-update-check` turns it off.
+
 Nothing is sent anywhere else. The app keeps a log of each session on your Mac, in
 `~/Library/Logs/OpenSkyDrive` (the newest 30). It holds what was said and which commands
 ran. Text the model typed is recorded only as a length, but what you say is recorded as the
@@ -46,9 +50,13 @@ session running unattended, and do not run one while sensitive material is visib
 - A click can land on a protected app's window that is visible behind another app.
 - The model can type into the wrong app if the frontmost app changes between its looking
   and its typing.
-- The API key is stored as a generic keychain item that other processes running as you can
-  read with the `security` tool.
-- Builds are not notarized yet; you build and sign the app yourself.
+- A key pasted into the app is stored by the app itself, so the keychain asks you before
+  another program reads it. A key you add with the `security` tool can be read with that tool
+  by any process running as you.
+- Releases are not notarized yet and carry an ad hoc signature. The install script checks the
+  download against the checksum published beside it, which guards against a damaged
+  download, not against a compromised release. macOS asks for the permissions and for
+  keychain access again after each update, because the signature changes.
 
 ## Reporting a vulnerability
 

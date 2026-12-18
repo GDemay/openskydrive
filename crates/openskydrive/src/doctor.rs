@@ -78,7 +78,15 @@ pub fn report(should_request: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn request_missing() {
+/// Whether this app may take pictures of the screen.
+pub fn can_capture_screen() -> bool {
+    // SAFETY: takes no arguments, has no preconditions and only reads system state.
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+/// Asks macOS to show its prompts for the missing permissions, which also adds this app to
+/// the lists in System Settings.
+pub fn request_missing() {
     if !can_post_events() {
         request_input_permission();
     }

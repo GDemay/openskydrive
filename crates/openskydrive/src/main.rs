@@ -11,11 +11,15 @@ mod doctor;
 #[cfg(target_os = "macos")]
 mod gate;
 #[cfg(target_os = "macos")]
+mod key_store;
+#[cfg(target_os = "macos")]
 mod live;
 #[cfg(target_os = "macos")]
 mod runner;
 #[cfg(target_os = "macos")]
 mod session_log;
+#[cfg(target_os = "macos")]
+mod setup;
 #[cfg(target_os = "macos")]
 mod status_item;
 
@@ -24,8 +28,10 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Parser)]
 #[command(name = "openskydrive", version, about)]
 struct Cli {
+    /// With no subcommand the app sets up what is missing and starts a session, which is
+    /// what happens when it is opened from Finder.
     #[command(subcommand)]
-    command: CliCommand,
+    command: Option<CliCommand>,
     /// Set by `scripts/osd`: the directory relative paths in the arguments are resolved
     /// against. An app started through Launch Services runs in `/`.
     #[arg(long, global = true, hide = true)]
@@ -71,6 +77,11 @@ enum CliCommand {
     },
     /// Start a live voice session with the model.
     Start(StartOptions),
+    /// Ask for the API key again and check the permissions, then start a session.
+    Setup,
+    /// What opening the app from Finder does, with the options of `start`.
+    #[command(hide = true)]
+    Open(Box<OpenOptions>),
     /// Play a short test sound and report how well echo cancellation works here.
     AudioCheck,
     /// Show the agent cursor in every mood. Nothing is clicked or typed.
@@ -92,6 +103,24 @@ enum CliCommand {
     Run(RunOptions),
 }
 
+/// The keychain item `start` reads when none is named.
+const DEFAULT_KEYCHAIN_SERVICE: &str = "openskydrive.openai";
+/// The account of that item.
+const DEFAULT_KEYCHAIN_ACCOUNT: &str = "default";
+
+/// Options for opening the app the way a person does: set up what is missing, then start.
+#[derive(Debug, clap::Args)]
+struct OpenOptions {
+    #[command(flatten)]
+    start: StartOptions,
+    /// Ask for the API key even when one is stored.
+    #[arg(long, hide = true)]
+    ask_for_key: bool,
+    /// Set when the app reopens itself during setup: the closing dialog is still owed.
+    #[arg(long, hide = true)]
+    after_setup: bool,
+}
+
 /// Options for the `start` subcommand.
 #[derive(Debug, clap::Args)]
 struct StartOptions {
@@ -105,10 +134,10 @@ struct StartOptions {
     #[arg(long, default_value_t = 1280)]
     picture_width: u32,
     /// Keychain service that holds the OpenAI API key, used when OPENAI_API_KEY is not set.
-    #[arg(long, default_value = "openskydrive.openai")]
+    #[arg(long, default_value = DEFAULT_KEYCHAIN_SERVICE)]
     keychain_service: String,
     /// Keychain account that holds the OpenAI API key.
-    #[arg(long, default_value = "default")]
+    #[arg(long, default_value = DEFAULT_KEYCHAIN_ACCOUNT)]
     keychain_account: String,
     /// Send this text as the first request instead of waiting for speech.
     #[arg(long)]
@@ -140,6 +169,9 @@ struct StartOptions {
     /// it is listening, thinking or speaking. It can be turned back on from the menu bar.
     #[arg(long)]
     no_cursor: bool,
+    /// Do not ask GitHub at start whether a newer version exists.
+    #[arg(long)]
+    no_update_check: bool,
     /// Do not use echo cancellation. The microphone is then muted while the assistant speaks.
     #[arg(long)]
     no_echo_cancellation: bool,
@@ -177,7 +209,12 @@ fn main() -> anyhow::Result<()> {
     // the caller's folder would make every system library that asks for the current folder
     // wait on a privacy prompt when that folder is protected (Documents, Desktop, ...).
     let base = cli.working_dir.as_deref();
-    match cli.command {
+    let Some(command) = cli.command else {
+        return setup::launch(default_open_options(false));
+    };
+    match command {
+        CliCommand::Setup => setup::launch(default_open_options(true)),
+        CliCommand::Open(options) => setup::launch(*options),
         CliCommand::Doctor { request } => doctor::report(request),
         CliCommand::Inspect => {
             print_stdout(&runner::inspect_text(runner::default_geometry(None))?);
@@ -195,6 +232,19 @@ fn main() -> anyhow::Result<()> {
             runner::run(options)
         }
     }
+}
+
+/// The options of opening the app with nothing said.
+#[cfg(target_os = "macos")]
+fn default_open_options(should_ask_for_key: bool) -> OpenOptions {
+    #[derive(Parser)]
+    struct Defaults {
+        #[command(flatten)]
+        options: OpenOptions,
+    }
+    let mut options = Defaults::parse_from(["openskydrive"]).options;
+    options.ask_for_key = should_ask_for_key;
+    options
 }
 
 /// Writes `text` to standard output. A closed pipe is not an error worth reporting.
@@ -317,14 +367,68 @@ mod tests {
 
     #[test]
     fn start_shows_the_cursor_unless_told_not_to() {
-        let Ok(Cli { command: CliCommand::Start(options), .. }) = parse_cli(&["start"]) else {
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parse_cli(&["start"]) else {
             panic!("start should parse");
         };
         assert!(!options.no_cursor);
-        let Ok(Cli { command: CliCommand::Start(options), .. }) = parse_cli(&["start", "--no-cursor"]) else {
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parse_cli(&["start", "--no-cursor"])
+        else {
             panic!("start --no-cursor should parse");
         };
         assert!(options.no_cursor);
+    }
+
+    #[test]
+    fn no_subcommand_is_allowed_and_means_open_like_an_app() {
+        assert!(matches!(parse_cli(&[]), Ok(Cli { command: None, .. })));
+        assert!(matches!(parse_cli(&["setup"]), Ok(Cli { command: Some(CliCommand::Setup), .. })));
+    }
+
+    #[test]
+    fn global_flags_work_with_no_subcommand() {
+        let parsed = parse_cli(&["--working-dir", "/work", "--launch-id", "abc"]);
+        let Ok(Cli { command: None, working_dir, launch_id, .. }) = parsed else {
+            panic!("global flags alone should parse");
+        };
+        assert_eq!(working_dir.as_deref(), Some(std::path::Path::new("/work")));
+        assert_eq!(launch_id.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn an_unknown_subcommand_is_still_an_error() {
+        assert!(parse_cli(&["bogus"]).is_err());
+        assert!(parse_cli(&["setup", "extra"]).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_default_start_options_match_a_bare_start() {
+        let Ok(Cli { command: Some(CliCommand::Start(start)), .. }) = parse_cli(&["start"]) else {
+            panic!("start should parse");
+        };
+        assert_eq!(format!("{:?}", default_open_options(false).start), format!("{start:?}"));
+        assert!(default_open_options(true).ask_for_key);
+        assert!(!default_open_options(false).after_setup);
+    }
+
+    #[test]
+    fn start_looks_for_a_newer_version_unless_told_not_to() {
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parse_cli(&["start"]) else {
+            panic!("start should parse");
+        };
+        assert!(!options.no_update_check);
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) =
+            parse_cli(&["start", "--no-update-check"])
+        else {
+            panic!("start --no-update-check should parse");
+        };
+        assert!(options.no_update_check);
+    }
+
+    #[test]
+    fn the_update_check_flag_takes_no_value() {
+        assert!(parse_cli(&["start", "--no-update-check=yes"]).is_err());
+        assert!(parse_cli(&["start", "--no-update-check", "yes"]).is_err());
     }
 
     #[test]
@@ -336,12 +440,12 @@ mod tests {
     fn cursor_demo_parses_with_and_without_a_snapshot_folder() {
         assert!(matches!(
             parse_cli(&["cursor-demo"]),
-            Ok(Cli { command: CliCommand::CursorDemo { snapshots: None }, .. })
+            Ok(Cli { command: Some(CliCommand::CursorDemo { snapshots: None }), .. })
         ));
         let parsed = parse_cli(&["cursor-demo", "--snapshots", "out/pngs"]);
         assert!(matches!(
             parsed,
-            Ok(Cli { command: CliCommand::CursorDemo { snapshots: Some(ref folder) }, .. })
+            Ok(Cli { command: Some(CliCommand::CursorDemo { snapshots: Some(ref folder) }), .. })
                 if folder == std::path::Path::new("out/pngs")
         ));
     }
