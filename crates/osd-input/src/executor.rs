@@ -18,6 +18,8 @@ const DRAG_SETTLE: Duration = Duration::from_millis(40);
 const MIN_DRAG_SEGMENT: Duration = Duration::from_millis(120);
 /// Longest uninterrupted wait, so a cancelled session stops promptly.
 const PAUSE_SLICE: Duration = Duration::from_millis(20);
+/// Time left after each press in a row of keys, so the app sees every one of them.
+pub const KEY_GAP: Duration = Duration::from_millis(40);
 
 /// Tunable behaviour of the executor.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -123,6 +125,7 @@ impl<S: EventSink> Executor<S> {
             Command::Drag { button, path } => self.drag(*button, path),
             Command::Scroll { dy, dx } => self.sink.scroll(*dy, *dx, self.held_modifiers),
             Command::Press(chord) => self.press(*chord),
+            Command::Keys { chords, times } => self.press_row(chords, *times),
             Command::Hold(target) => self.hold(target),
             Command::Release => self.release_all(),
             Command::Text(text) => self.type_text(text),
@@ -278,6 +281,20 @@ impl<S: EventSink> Executor<S> {
             self.held_keys.push(stroke.keycode);
         }
         lifted
+    }
+
+    /// Presses a row of chords in order, the whole row `times` times over. A short gap after
+    /// each press gives the app time to take it; without one, presses sent in a burst can be
+    /// dropped. Stops at once when cancelled.
+    fn press_row(&mut self, chords: &[KeyChord], times: u32) -> Result<(), InputError> {
+        for _ in 0..times {
+            for chord in chords {
+                self.check_cancelled()?;
+                self.press(*chord)?;
+                self.pause(KEY_GAP);
+            }
+        }
+        Ok(())
     }
 
     /// Combines held modifiers, the chord's modifiers and the Shift a character may need.
@@ -514,6 +531,36 @@ mod tests {
             keys[2],
             RecordedEvent::Key { keycode: 0x2C, is_down: true, modifiers } if modifiers.shift
         ));
+    }
+
+    #[test]
+    fn a_row_of_keys_is_pressed_in_order_the_given_number_of_times() {
+        let mut executor = executor();
+        run(&mut executor, "press down left x3").expect("row");
+        let downs: Vec<u16> = executor
+            .sink()
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                RecordedEvent::Key { keycode, is_down: true, .. } => Some(*keycode),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(downs.len(), 6);
+        assert_eq!(downs[0], downs[2]);
+        assert_eq!(downs[1], downs[3]);
+        assert_ne!(downs[0], downs[1]);
+        // Every press is followed by a gap, so the app sees each one.
+        assert_eq!(executor.sink().paused, KEY_GAP * 6);
+        assert!(!executor.is_holding());
+    }
+
+    #[test]
+    fn a_cancelled_row_of_keys_stops_before_the_next_press() {
+        let mut executor = executor();
+        executor.cancel_flag().store(true, Ordering::Relaxed);
+        assert!(matches!(run(&mut executor, "press down x50"), Err(InputError::Cancelled)));
+        assert!(executor.sink().events.is_empty());
     }
 
     #[test]
@@ -808,6 +855,61 @@ mod tests {
         reversed.reverse();
         assert_eq!(downs.len(), 2);
         assert_eq!(ups, reversed);
+    }
+
+    #[test]
+    fn a_row_of_keys_applies_the_chord_modifiers_on_every_press() {
+        let mut executor = executor();
+        run(&mut executor, "press cmd+z tab x2").expect("row");
+        let downs: Vec<Modifiers> = executor
+            .sink()
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                RecordedEvent::Key { is_down: true, modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .collect();
+        // The modifier key itself is pressed too, so look at the presses that carry it.
+        let with_command = downs.iter().filter(|modifiers| modifiers.command).count();
+        let without_command = downs.iter().filter(|modifiers| !modifiers.command).count();
+        assert!(with_command >= 2, "cmd+z lost its modifier: {downs:?}");
+        assert!(without_command >= 2, "tab picked up a modifier: {downs:?}");
+    }
+
+    #[test]
+    fn a_row_of_keys_keeps_a_held_modifier_on_every_press() {
+        let mut executor = executor();
+        run(&mut executor, "hold shift").expect("hold");
+        let before = executor.sink().events.len();
+        run(&mut executor, "press down left x3").expect("row");
+        let presses: Vec<&RecordedEvent> = executor.sink().events[before..].iter().collect();
+        assert_eq!(presses.len(), 12);
+        assert!(
+            presses
+                .iter()
+                .all(|event| matches!(event, RecordedEvent::Key { modifiers, .. } if modifiers.shift))
+        );
+        assert!(executor.is_holding());
+        run(&mut executor, "release").expect("release");
+        assert!(!executor.is_holding());
+    }
+
+    #[test]
+    fn a_row_of_keys_stops_at_the_first_press_that_fails() {
+        // Each press is a key down and a key up, so key call 4 is the third press.
+        let mut executor = flaky_executor(4);
+        let command = parse_line("press down left x5").expect("valid command");
+        assert!(matches!(executor.execute(&command), Err(InputError::EventCreation(_))));
+        assert_eq!(key_events(&executor.sink().inner.events).len(), 4);
+        assert_eq!(executor.sink().inner.paused, KEY_GAP * 2);
+    }
+
+    #[test]
+    fn a_row_of_keys_with_an_unmapped_character_sends_nothing_before_it() {
+        let mut executor = executor();
+        assert_eq!(run(&mut executor, "press down é x2"), Err(InputError::UnmappedKey('é')));
+        assert_eq!(key_events(&executor.sink().events).len(), 2);
     }
 
     #[test]

@@ -187,7 +187,7 @@ Coordinates are pixels in the picture the model sees, origin at the top left.
 | `drag X1,Y1 X2,Y2 ...` | Press, move through the points, release |
 | `scroll DY[,DX]` | Scroll at the pointer; positive DY scrolls down |
 | `text TEXT` | Type the rest of the line exactly |
-| `press KEY` | Press a key or shortcut, e.g. `press cmd+shift+z` |
+| `press KEY [KEY ...] [xN]` | Press a key or shortcut, e.g. `press cmd+shift+z`; several keys are pressed in order and `xN` repeats them, e.g. `press down left x10` |
 | `hold KEY\|BUTTON`, `release` | Hold a key or button; release everything |
 | `hotkey NAME` | A system shortcut, e.g. `spotlight`, `mission_control` |
 | `open APP NAME` | Bring an app to the front, starting it if needed |

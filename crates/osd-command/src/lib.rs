@@ -22,7 +22,7 @@ mod parse;
 pub use color::Color;
 pub use draw::{Shape, ShapeKind, Style};
 pub use key::{Key, KeyChord, Modifiers, NamedKey};
-pub use parse::{MAX_TARGETS, ParseError, parse_batch, parse_line};
+pub use parse::{MAX_KEY_PRESSES, MAX_TARGETS, ParseError, parse_batch, parse_line};
 
 /// A point in picture pixels, origin top-left.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -145,6 +145,13 @@ pub enum Command {
     },
     /// Press and release a key chord.
     Press(KeyChord),
+    /// Press several key chords one after another, the whole row `times` times over.
+    Keys {
+        /// The chords, in the order they are pressed. Never empty.
+        chords: Vec<KeyChord>,
+        /// How many times the row is pressed. At least 1.
+        times: u32,
+    },
     /// Hold a key, modifier chord or mouse button until `release`.
     Hold(HoldTarget),
     /// Release everything currently held.

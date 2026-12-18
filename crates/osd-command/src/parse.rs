@@ -257,12 +257,43 @@ fn parse_scroll(rest: &str) -> Result<Command, ParseError> {
     }
 }
 
+/// The most key presses one `press` line may ask for, so a mistaken count cannot run away.
+pub const MAX_KEY_PRESSES: u32 = 100;
+
+/// Parses `press KEY`, and the row form `press KEY KEY ... [xN]`: the keys are pressed in
+/// order and the whole row N times over.
 fn parse_press(rest: &str) -> Result<Command, ParseError> {
-    const USAGE: &str = "press KEY, for example press return or press cmd+shift+s";
-    match KeyChord::parse(rest) {
-        Some(chord) if chord.key.is_some() => Ok(Command::Press(chord)),
-        _ => Err(usage("press", USAGE)),
+    const USAGE: &str = "press KEY, for example press return or press cmd+shift+s; several keys are pressed in order and xN repeats them, as in press down left x10 (at most 100 presses a line)";
+    let error = || usage("press", USAGE);
+    let key_chord = |text: &str| KeyChord::parse(text).filter(|chord| chord.key.is_some());
+    // One chord first, so that a chord written with spaces (`cmd + c`) stays one chord.
+    if let Some(chord) = key_chord(rest) {
+        return Ok(Command::Press(chord));
     }
+    let mut tokens: Vec<&str> = rest.split_whitespace().collect();
+    let times = match tokens.last().and_then(|token| repeat_count(token)) {
+        Some(times) => {
+            tokens.pop();
+            times
+        }
+        None => 1,
+    };
+    let chords = tokens.into_iter().map(key_chord).collect::<Option<Vec<_>>>().ok_or_else(error)?;
+    let presses = u32::try_from(chords.len()).ok().and_then(|count| count.checked_mul(times));
+    if chords.is_empty() || times == 0 || !presses.is_some_and(|presses| presses <= MAX_KEY_PRESSES) {
+        return Err(error());
+    }
+    Ok(Command::Keys { chords, times })
+}
+
+/// Reads a repeat count written `xN`, as in `x10`. A bare `x` is the key, not a count.
+fn repeat_count(token: &str) -> Option<u32> {
+    let digits = token.strip_prefix(['x', 'X'])?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    // A count too large to read is still a count; the limit check then refuses it.
+    Some(digits.parse().unwrap_or(u32::MAX))
 }
 
 fn parse_hold(rest: &str) -> Result<Command, ParseError> {
@@ -784,6 +815,95 @@ mod tests {
     }
 
     #[test]
+    fn parses_rows_of_keys_with_a_repeat_count() {
+        let chord = |text: &str| KeyChord::parse(text).expect("a chord");
+        assert_eq!(parse("press down"), Command::Press(chord("down")));
+        // A chord written with spaces is still one chord.
+        assert_eq!(parse("press cmd + c"), Command::Press(chord("cmd+c")));
+        assert_eq!(parse("press x"), Command::Press(chord("x")));
+        assert_eq!(
+            parse("press down left x10"),
+            Command::Keys { chords: vec![chord("down"), chord("left")], times: 10 }
+        );
+        assert_eq!(parse("press tab X3"), Command::Keys { chords: vec![chord("tab")], times: 3 });
+        assert_eq!(
+            parse("press cmd+z cmd+shift+z"),
+            Command::Keys { chords: vec![chord("cmd+z"), chord("cmd+shift+z")], times: 1 }
+        );
+        // The key x followed by a count: x, three times.
+        assert_eq!(parse("press x x3"), Command::Keys { chords: vec![chord("x")], times: 3 });
+        assert_eq!(parse("press down x100"), Command::Keys { chords: vec![chord("down")], times: 100 });
+    }
+
+    #[test]
+    fn rejects_bad_rows_of_keys() {
+        for bad in [
+            "press x3",
+            "press down x0",
+            "press down x101",
+            "press down left x51",
+            "press down x99999999999999999999",
+            "press down x-2",
+            "press down x2 left",
+            "press down nosuchkey x2",
+            "press cmd x2",
+            "press down x2 x2",
+        ] {
+            assert!(is_usage_error(bad, "press"), "accepted: {bad}");
+        }
+    }
+
+    #[test]
+    fn the_press_limit_counts_every_press_in_the_row() {
+        let chord = |text: &str| KeyChord::parse(text).expect("a chord");
+        let row = ["down", "left", "up", "right"];
+        let line = |times: u32| format!("press {} x{times}", row.join(" "));
+        assert_eq!(
+            parse(&line(25)),
+            Command::Keys { chords: row.iter().map(|key| chord(key)).collect(), times: 25 }
+        );
+        assert!(is_usage_error(&line(26), "press"));
+        let hundred = vec!["a"; 100].join(" ");
+        assert!(matches!(parse(&format!("press {hundred}")), Command::Keys { times: 1, .. }));
+        assert!(is_usage_error(&format!("press {hundred} a"), "press"));
+        assert!(is_usage_error(&format!("press {hundred} x2"), "press"));
+    }
+
+    #[test]
+    fn repeat_counts_are_ascii_digits_only() {
+        let chord = |text: &str| KeyChord::parse(text).expect("a chord");
+        assert_eq!(parse("press down x1"), Command::Keys { chords: vec![chord("down")], times: 1 });
+        assert_eq!(parse("press down x007"), Command::Keys { chords: vec![chord("down")], times: 7 });
+        assert_eq!(parse("press down X10"), Command::Keys { chords: vec![chord("down")], times: 10 });
+        for bad in [
+            "press down x\u{663}",
+            "press down x+3",
+            "press down x\u{ff13}",
+            "press down x3x",
+            "press down x0x1",
+        ] {
+            assert!(is_usage_error(bad, "press"), "accepted: {bad}");
+        }
+        // A space after the x makes the x and the 3 two keys, not a count.
+        assert_eq!(
+            parse("press down x 3"),
+            Command::Keys { chords: vec![chord("down"), chord("x"), chord("3")], times: 1 }
+        );
+        // A count with nothing to repeat is not a key press.
+        assert!(is_usage_error("press x10", "press"));
+        assert!(is_usage_error("press X1", "press"));
+    }
+
+    #[test]
+    fn rows_of_keys_allow_modifiers_and_any_spacing() {
+        let chord = |text: &str| KeyChord::parse(text).expect("a chord");
+        let expected =
+            Command::Keys { chords: vec![chord("cmd+shift+z"), chord("tab"), chord("alt+left")], times: 4 };
+        assert_eq!(parse("press cmd+shift+z tab alt+left x4"), expected);
+        assert_eq!(parse("press   cmd+shift+z \t tab\t\talt+left   x4  "), expected);
+    }
+
+    #[test]
     fn parses_hold_and_release() {
         assert_eq!(parse("hold left"), Command::Hold(HoldTarget::Button(MouseButton::Left)));
         assert!(matches!(parse("hold shift"), Command::Hold(HoldTarget::Key(_))));
@@ -1029,6 +1149,14 @@ mod tests {
             "press +".to_owned(),
             "press ++".to_owned(),
             "press cmd+".to_owned(),
+            "press x".to_owned(),
+            "press x x".to_owned(),
+            "press down x\u{663}".to_owned(),
+            "press down x\u{0}".to_owned(),
+            "press \u{3000}down\u{3000}x3".to_owned(),
+            "press down x".to_owned() + &"9".repeat(10_000),
+            "press ".to_owned() + &"down ".repeat(10_000) + "x3",
+            "press ".to_owned() + &"x ".repeat(5_000),
             "press +++a".to_owned(),
             "hold +".to_owned(),
             "hold cmd+cmd+cmd".to_owned(),
