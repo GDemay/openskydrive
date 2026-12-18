@@ -34,15 +34,45 @@ window and no wake word: you start it, you talk, and it works on the screen in f
 
 ## Demo
 
-<p align="center">
-  <a href="assets/demo/openskydrive-demo.mp4">
-    <img src="assets/demo/poster.jpg" alt="Watch the OpenSkyDrive demo (2 min 25 s)" width="100%">
-  </a>
-</p>
+Real sessions, recorded on a Mac. The request is the line at the top or bottom of each clip.
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="assets/demo/search.gif" alt="The assistant finds the search field on YouTube, types a query and opens the results" width="100%">
+      <p><b>Finds things by description.</b> It looks for "the search field", clicks it, types and submits, in one step.</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="assets/demo/draw.gif" alt="The assistant circles the Filters button and frames the search field on the page" width="100%">
+      <p><b>Points things out.</b> Ask where something is and it draws on the screen.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="assets/demo/game.gif" alt="The assistant plays 2048 with the arrow keys until a 256 tile appears" width="100%">
+      <p><b>Works fast with the keyboard.</b> 2048 to a 256 tile in 20 seconds, shown at real speed.</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="assets/demo/write.gif" alt="The assistant writes a release checklist in a TextEdit document" width="100%">
+      <p><b>Writes where you are.</b> A checklist typed straight into the open document.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="assets/demo/chess.gif" alt="The assistant plays a chess move by dragging a piece and explains it" width="100%">
+      <p><b>Drags and explains.</b> It plays a chess move and says why. Shown at 1.5× speed.</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="assets/demo/explain.gif" alt="The assistant draws a blackboard over a paused video to explain it" width="100%">
+      <p><b>Teaches with a blackboard.</b> It explains a paused video with its own drawing. Shown at 2× speed.</p>
+    </td>
+  </tr>
+</table>
 
 <p align="center">
-  <a href="assets/demo/openskydrive-demo.mp4"><b>Watch the demo</b></a> · 2 min 25 s, recorded in one real
-  session with the waits shortened.
+  The last two clips are from the <a href="assets/demo/openskydrive-demo.mp4">full voice demo</a>
+  (2 min 25 s, one real session with the waits shortened; download to play). It was recorded before
+  the cursor became the wing mark.
 </p>
 
 ## What it does
