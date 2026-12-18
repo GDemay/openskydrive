@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="#demo">Demo</a> ·
-  <a href="#quick-start">Quick start</a> ·
+  <a href="#install">Install</a> ·
   <a href="#things-to-say">Things to say</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#command-language">Command language</a> ·
@@ -97,11 +97,33 @@ Real sessions, recorded on a Mac. The request is the line at the top or bottom o
 - "What does this error mean?"
 - "Stop." (or just start talking over it)
 
-## Quick start
+## Install
 
-You need a Mac on macOS 14 or later, the Xcode command line tools (`xcode-select --install`),
-[Rust](https://rustup.rs), and an OpenAI API key with access to the Realtime API. Sessions are
-billed to that key.
+You need a Mac on macOS 14 or later (Apple silicon or Intel) and an OpenAI API key with access
+to the Realtime API. Sessions are billed to that key.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/OpenSkyDrive/openskydrive/main/scripts/install.sh | bash
+```
+
+This downloads the latest release, checks it against its checksum, puts OpenSkyDrive in
+Applications and opens it. The app then asks for two things, once:
+
+1. **Your API key.** Paste it; it is kept in your Mac's keychain and sent only to OpenAI.
+2. **Three permissions**: Accessibility, Screen Recording and Microphone. The app opens the
+   right page of System Settings for each.
+
+After that it is listening. Open OpenSkyDrive from Applications or Spotlight whenever you want
+it; `◉ OSD` in the menu bar stops or quits it, and pressing Escape twice stops what it is doing.
+
+> Releases are not yet notarised by Apple. The command above works as it is; an app
+> downloaded in a browser is blocked by macOS until you allow it under System Settings >
+> Privacy & Security. macOS also asks for the permissions again after each update.
+
+## Build from source
+
+You also need the Xcode command line tools (`xcode-select --install`) and
+[Rust](https://rustup.rs). The full Xcode is not needed.
 
 ```bash
 git clone https://github.com/OpenSkyDrive/openskydrive.git
@@ -121,6 +143,8 @@ security add-generic-password -s openskydrive.openai -a default -w
 # 4. Talk to it.
 scripts/osd start
 ```
+
+Steps 2 and 3 can also be done in the app's own dialogs: `open target/OpenSkyDrive.app`.
 
 `scripts/bundle.sh` signs the app with the first code-signing identity in your keychain.
 Without one it uses an ad hoc signature, which works, but macOS then asks for the permissions
@@ -263,7 +287,7 @@ your screen can influence it. [SECURITY.md](SECURITY.md) has the details and the
 |---|---|
 | `doctor` says a permission is missing after you granted it | Quit and reopen the terminal; if you rebuilt with an ad hoc signature, grant it again |
 | The assistant interrupts itself | `scripts/osd audio-check`; lower the volume, use headphones, or pass `--no-echo-cancellation` |
-| "no OpenAI API key" | Repeat quick-start step 3, or pass `--keychain-service` with the name you used |
+| "no OpenAI API key" | Open the app and paste your key (or `scripts/osd setup`), or pass `--keychain-service` with the name you used |
 | It clicks slightly off target | Ask it to zoom first, or try `--picture-width 1600` |
 | Something went wrong and you want to see why | `scripts/osd logs` |
 
