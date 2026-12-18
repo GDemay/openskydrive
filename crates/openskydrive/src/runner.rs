@@ -401,12 +401,7 @@ where
             Ok(Command::Stop) => return true,
             Ok(command) => command,
             Err(error) => {
-                // `UnknownCommand` echoes the first word of the line, which can be a stray
-                // line of private text.
-                let reason = match &error {
-                    osd_command::ParseError::UnknownCommand(_) => "Unsupported command.".to_owned(),
-                    other => other.to_string(),
-                };
+                let reason = crate::batch::loggable_error(&error);
                 tracing::error!(error = %reason, line = %crate::batch::loggable(&line), "stopped: invalid command");
                 return false;
             }

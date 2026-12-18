@@ -57,10 +57,17 @@ Nothing has been released yet. This is what the first release, 0.1.0, will conta
 - **Install and release scripts:** the installer no longer skips the permission reset after an
   update, release signatures carry the secure timestamp notarisation needs, and the release
   workflow's checkout is pinned to a commit (#30).
+- **Aiming by description:** a click after a `find` in the same call is refused instead of
+  landing on a guess (drawings may still follow it); a pause of more than half a second
+  after a lookup drops the positions it found; refusals turn lookups off only when they
+  come in a row; and a picture is not sent once the person has spoken (#34).
 
 ### Security
 - **No typed text in `run` failure logs:** the text of a failed command is no longer
   logged (#29, thanks @GDemay).
+- **Fewer private details in the session log:** descriptions in `find` and `click on`
+  lines, the lookup results, failure reasons and unknown commands are logged by length,
+  and a refused key is no longer quoted from the lookup service (#34).
 
 ### Internal
 - **Groundwork for the wake word, not switched on yet:** a sound-alike phrase matcher
