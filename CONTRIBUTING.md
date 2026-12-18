@@ -40,6 +40,8 @@ terminal happens to have.
   `fix(input): release modifiers when a drag is cancelled`.
 - Describe the problem, the approach and how you tested it. For anything touching input,
   capture or the model's instructions, say what you tried in a live session.
+- Add a line under **Unreleased** in [`CHANGELOG.md`](CHANGELOG.md) for anything a user
+  would notice, with the pull request number.
 
 ## Provenance
 
