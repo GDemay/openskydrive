@@ -1,0 +1,109 @@
+name: Release
+
+# Pushing a tag such as v0.2.0 builds the universal app and publishes it as a GitHub release.
+# With the signing secrets set, the app is signed with a Developer ID and notarised; without
+# them it gets an ad hoc signature and the release notes say so.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check that the tag matches the version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(awk -F'"' '/^\[workspace.package\]/ {found = 1} found && /^version/ {print $2; exit}' Cargo.toml)"
+          if [ "v$version" != "$TAG" ]; then
+            echo "The tag is $TAG but Cargo.toml says $version." >&2
+            exit 1
+          fi
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Import the signing certificate
+        id: signing
+        env:
+          CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          NOTARY_KEY: ${{ secrets.NOTARY_API_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_API_ISSUER_ID }}
+        run: |
+          if [ -z "$CERTIFICATE_P12" ] || [ -z "$SIGN_IDENTITY" ]; then
+            echo "No signing secrets: the app gets an ad hoc signature."
+            echo "is_notarised=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The key files never outlive this step, even when it fails part-way.
+          trap 'rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"' EXIT
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          printf '%s' "$CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" \
+            -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          echo "OSD_SIGN_IDENTITY=$SIGN_IDENTITY" >> "$GITHUB_ENV"
+          if [ -n "$NOTARY_KEY" ] && [ -n "$NOTARY_KEY_ID" ] && [ -n "$NOTARY_ISSUER" ]; then
+            printf '%s' "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
+            xcrun notarytool store-credentials openskydrive-notary --key "$RUNNER_TEMP/notary.p8" \
+              --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --keychain "$keychain"
+            rm "$RUNNER_TEMP/notary.p8"
+            echo "OSD_NOTARY_PROFILE=openskydrive-notary" >> "$GITHUB_ENV"
+            echo "OSD_NOTARY_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+            echo "is_notarised=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_notarised=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build the download
+        run: scripts/package.sh
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          IS_NOTARISED: ${{ steps.signing.outputs.is_notarised }}
+        run: |
+          {
+            echo "## Install"
+            echo
+            echo '```'
+            echo "curl -fsSL https://raw.githubusercontent.com/OpenSkyDrive/openskydrive/main/scripts/install.sh | bash"
+            echo '```'
+            echo
+            if [ "$IS_NOTARISED" = true ]; then
+              echo "Or download OpenSkyDrive.zip below, unzip it and move the app to Applications. It is signed and notarised."
+            else
+              echo "This build is not notarised by Apple. Use the command above; an app downloaded in a browser is blocked by macOS until you allow it under System Settings > Privacy & Security."
+            fi
+            echo
+            echo "SHA-256: \`$(awk '{print $1}' dist/OpenSkyDrive.zip.sha256)\`"
+          } > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" dist/OpenSkyDrive.zip dist/OpenSkyDrive.zip.sha256 \
+            --title "OpenSkyDrive $TAG" --notes-file "$RUNNER_TEMP/notes.md" --generate-notes
