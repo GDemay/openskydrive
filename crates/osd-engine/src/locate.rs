@@ -37,9 +37,10 @@ impl LocateError {
     }
 
     /// True when the service turned the request down for a reason that may lie in this one
-    /// request (a picture or a description it will not take) or in the settings.
+    /// request (a picture or a description it will not take) or in the settings. Being asked
+    /// to slow down or a request timing out says nothing about either, so they do not count.
     pub fn is_refusal(&self) -> bool {
-        matches!(self, Self::Refused(400..=499, _))
+        matches!(self, Self::Refused(status @ 400..=499, _) if !matches!(status, 408 | 429))
     }
 }
 
@@ -253,7 +254,10 @@ mod tests {
             assert!(refused(status).is_permanent() && refused(status).is_refusal());
         }
         assert!(!refused(400).is_permanent() && refused(400).is_refusal());
-        assert!(!refused(429).is_permanent() && refused(429).is_refusal());
+        assert!(!refused(422).is_permanent() && refused(422).is_refusal());
+        for status in [408, 429] {
+            assert!(!refused(status).is_permanent() && !refused(status).is_refusal());
+        }
         assert!(!refused(500).is_permanent() && !refused(500).is_refusal());
         assert!(!LocateError::Unreadable.is_refusal());
     }

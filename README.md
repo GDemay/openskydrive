@@ -106,6 +106,7 @@ scripts/osd start --no-audio --say "Circle the Apple menu" --exit-when-idle
 scripts/osd logs                                # what was said and done in the last session
 scripts/osd audio-check                         # how well echo cancellation works on this Mac
 scripts/osd doctor                              # permission status
+scripts/osd cursor-demo                         # the assistant's cursor in every state; nothing is clicked
 ```
 
 While a session runs:
@@ -114,11 +115,17 @@ While a session runs:
   "wow" only pauses it for a moment, and it carries on where it was.
 - **Press Escape twice** to stop it without speaking.
 - **Use the mouse or keyboard yourself** and the running batch of actions is abandoned.
-- **The menu-bar item** has Stop and Quit. Ctrl-C in the terminal also quits.
+- **Watch the wing.** The assistant has its own cursor, shaped like the logo, with the tip
+  where it clicks. It flies to where it acts and leaves a short trail, and a ring spreads
+  out when it clicks. Around it you can see what the assistant is doing: a ring closing in
+  while it listens to you, a circling dot while it thinks, a sweeping arc while it looks
+  for something on the screen, and waves leaving its tail while it speaks. The moment you
+  speak it stops and listens.
+- **The menu-bar item** has Stop, Quit and Show Cursor. Ctrl-C in the terminal also quits.
 
 Useful `start` options: `--voice NAME`, `--model NAME`, `--picture-width PIXELS`,
 `--watch-seconds N` (how often to check for a changed screen; 0 turns it off),
-`--no-echo-cancellation`, `--no-log`, `--keychain-service NAME`, `--locator-model NAME` (the vision model that finds what `click on`, `move on`, `drag on` and `find` describe, from one more picture of the screen each time; empty turns it off), and `--record` (lets screen
+`--no-echo-cancellation`, `--no-log`, `--no-cursor` (start without the assistant's cursor), `--keychain-service NAME`, `--locator-model NAME` (the vision model that finds what `click on`, `move on`, `drag on` and `find` describe, from one more picture of the screen each time; empty turns it off), and `--record` (lets screen
 recordings see the drawings, which are hidden from them by default). `scripts/osd start --help`
 lists them all.
 

@@ -5,6 +5,8 @@ mod audio_check;
 #[cfg(target_os = "macos")]
 mod batch;
 #[cfg(target_os = "macos")]
+mod cursor_demo;
+#[cfg(target_os = "macos")]
 mod doctor;
 #[cfg(target_os = "macos")]
 mod gate;
@@ -71,6 +73,12 @@ enum CliCommand {
     Start(StartOptions),
     /// Play a short test sound and report how well echo cancellation works here.
     AudioCheck,
+    /// Show the agent cursor in every mood. Nothing is clicked or typed.
+    CursorDemo {
+        /// Also write one PNG of the overlay per mood into this folder.
+        #[arg(long)]
+        snapshots: Option<std::path::PathBuf>,
+    },
     /// Print the record of the latest live session.
     Logs {
         /// Print the file's path instead of its contents.
@@ -128,6 +136,10 @@ struct StartOptions {
     /// `find` off.
     #[arg(long, default_value = "gpt-6-luna")]
     locator_model: String,
+    /// Do not show the assistant's cursor, the wing that moves where it acts and shows whether
+    /// it is listening, thinking or speaking. It can be turned back on from the menu bar.
+    #[arg(long)]
+    no_cursor: bool,
     /// Do not use echo cancellation. The microphone is then muted while the assistant speaks.
     #[arg(long)]
     no_echo_cancellation: bool,
@@ -175,6 +187,9 @@ fn main() -> anyhow::Result<()> {
         CliCommand::Start(options) => live::run(options),
         CliCommand::Logs { path, list } => show_logs(path, list),
         CliCommand::AudioCheck => audio_check::run(),
+        CliCommand::CursorDemo { snapshots } => {
+            cursor_demo::run(snapshots.map(|folder| resolve(base, &folder)))
+        }
         CliCommand::Run(mut options) => {
             options.snapshot = options.snapshot.map(|path| resolve(base, &path));
             runner::run(options)
@@ -294,5 +309,46 @@ mod tests {
     #[test]
     fn the_seconds_error_message_says_what_is_expected() {
         assert_eq!(parse_seconds("x"), Err("expected a number of seconds, zero or more".to_owned()));
+    }
+
+    fn parse_cli(arguments: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("openskydrive").chain(arguments.iter().copied()))
+    }
+
+    #[test]
+    fn start_shows_the_cursor_unless_told_not_to() {
+        let Ok(Cli { command: CliCommand::Start(options), .. }) = parse_cli(&["start"]) else {
+            panic!("start should parse");
+        };
+        assert!(!options.no_cursor);
+        let Ok(Cli { command: CliCommand::Start(options), .. }) = parse_cli(&["start", "--no-cursor"]) else {
+            panic!("start --no-cursor should parse");
+        };
+        assert!(options.no_cursor);
+    }
+
+    #[test]
+    fn the_cursor_flag_takes_no_value() {
+        assert!(parse_cli(&["start", "--no-cursor=yes"]).is_err());
+    }
+
+    #[test]
+    fn cursor_demo_parses_with_and_without_a_snapshot_folder() {
+        assert!(matches!(
+            parse_cli(&["cursor-demo"]),
+            Ok(Cli { command: CliCommand::CursorDemo { snapshots: None }, .. })
+        ));
+        let parsed = parse_cli(&["cursor-demo", "--snapshots", "out/pngs"]);
+        assert!(matches!(
+            parsed,
+            Ok(Cli { command: CliCommand::CursorDemo { snapshots: Some(ref folder) }, .. })
+                if folder == std::path::Path::new("out/pngs")
+        ));
+    }
+
+    #[test]
+    fn cursor_demo_needs_a_folder_after_snapshots_and_rejects_unknown_flags() {
+        assert!(parse_cli(&["cursor-demo", "--snapshots"]).is_err());
+        assert!(parse_cli(&["cursor-demo", "--no-cursor"]).is_err());
     }
 }

@@ -4,11 +4,15 @@
 //! click-through window on the main thread and returns an [`OverlayHandle`] that any thread can
 //! use to draw.
 
+pub mod cursor;
 mod scene;
 
 #[cfg(target_os = "macos")]
+mod cursor_layer;
+#[cfg(target_os = "macos")]
 mod window;
 
+pub use cursor::Mood;
 pub use scene::{Scene, SceneChange, ShapeKey};
 
 #[cfg(target_os = "macos")]
@@ -16,6 +20,7 @@ pub use handle::{OverlayHandle, install};
 
 #[cfg(target_os = "macos")]
 mod handle {
+    use crate::cursor::Mood;
     use crate::window::OverlayWindow;
     use dispatch2::DispatchQueue;
     use objc2::MainThreadMarker;
@@ -68,9 +73,24 @@ mod handle {
             Self::on_main(move |overlay| overlay.set_cursor(point));
         }
 
-        /// Hides the agent cursor.
+        /// Takes the agent cursor off the screen until it is next given a position.
         pub fn hide_cursor(&self) {
             Self::on_main(OverlayWindow::hide_cursor);
+        }
+
+        /// Shows a click where the agent cursor is.
+        pub fn click_cursor(&self) {
+            Self::on_main(OverlayWindow::click_cursor);
+        }
+
+        /// Shows on the agent cursor what the assistant is doing.
+        pub fn set_cursor_mood(&self, mood: Mood) {
+            Self::on_main(move |overlay| overlay.set_cursor_mood(mood));
+        }
+
+        /// Turns the agent cursor on or off. Drawings are not affected.
+        pub fn set_cursor_enabled(&self, is_enabled: bool) {
+            Self::on_main(move |overlay| overlay.set_cursor_enabled(is_enabled));
         }
 
         /// Lets screen recordings see the drawings. The caller must then keep this app's
@@ -84,17 +104,31 @@ mod handle {
             Self::on_main(move |overlay| overlay.set_points_per_pixel(points_per_pixel));
         }
 
-        /// Renders the overlay to a PNG file and waits until it is written.
+        /// Renders the overlay to a PNG file, with every drawing complete, and waits until
+        /// it is written.
         ///
         /// Must not be called from the main thread, which is where the rendering happens.
         ///
         /// # Errors
         /// Returns a description of the failure, including the main thread not answering.
         pub fn snapshot_png(&self, path: PathBuf) -> Result<(), String> {
+            Self::snapshot(path, false)
+        }
+
+        /// As [`OverlayHandle::snapshot_png`], but of this very instant: animations are shown
+        /// part-way through, as they are on screen.
+        ///
+        /// # Errors
+        /// Returns a description of the failure, including the main thread not answering.
+        pub fn snapshot_moment_png(&self, path: PathBuf) -> Result<(), String> {
+            Self::snapshot(path, true)
+        }
+
+        fn snapshot(path: PathBuf, is_in_motion: bool) -> Result<(), String> {
             let (sender, receiver) = mpsc::channel();
             Self::on_main(move |overlay| {
                 // The receiver only disappears if the caller gave up waiting.
-                let _ = sender.send(overlay.snapshot_png(&path));
+                let _ = sender.send(overlay.snapshot_png(&path, is_in_motion));
             });
             receiver
                 .recv_timeout(SNAPSHOT_TIMEOUT)
