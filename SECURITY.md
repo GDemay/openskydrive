@@ -46,9 +46,13 @@ session running unattended, and do not run one while sensitive material is visib
 - A click can land on a protected app's window that is visible behind another app.
 - The model can type into the wrong app if the frontmost app changes between its looking
   and its typing.
-- The API key is stored as a generic keychain item that other processes running as you can
-  read with the `security` tool.
-- Builds are not notarized yet; you build and sign the app yourself.
+- A key pasted into the app is stored by the app itself, so the keychain asks you before
+  another program reads it. A key you add with the `security` tool can be read with that tool
+  by any process running as you.
+- Releases are not notarized yet and carry an ad hoc signature. The install script checks the
+  download against the checksum published beside it, which guards against a damaged
+  download, not against a compromised release. macOS asks for the permissions and for
+  keychain access again after each update, because the signature changes.
 
 ## Reporting a vulnerability
 
