@@ -2,6 +2,9 @@
 
 use osd_command::Point;
 
+/// The failure recorded when the pointer is not where the last command left it.
+pub const MOUSE_MOVED: &str = "the user moved the mouse, so the remaining commands were not run";
+
 /// The failure recorded when the person starts speaking while commands are running.
 pub const INTERRUPTED: &str = "the user started speaking, so the remaining commands were not run";
 
@@ -22,12 +25,18 @@ pub fn loggable(line: &str) -> String {
         }
         // A line that is not a command is most likely the rest of some text the model broke
         // over two lines, so it is as private as typed text.
-        _ if !trimmed.is_empty() && osd_command::parse_line(trimmed).is_err() => {
-            format!("<not a command, {} characters>", trimmed.chars().count())
-        }
+        _ if !trimmed.is_empty() && osd_command::parse_line(trimmed).is_err() => hidden(trimmed),
         _ => trimmed.to_owned(),
     }
 }
+
+/// A line shown only by its length, for one that is probably private text.
+pub fn hidden(line: &str) -> String {
+    format!("<not a command, {} characters>", line.trim_start().chars().count())
+}
+
+/// The failure recorded when a line that aims by description comes right after typed text.
+pub const AIMED_AFTER_TEXT: &str = "a line that aims by description cannot come right after a `text` line; if it was meant as a command, send it in a new call";
 
 /// How far, in picture pixels, the pointer may be from where the last command left it before
 /// the person is assumed to have taken the mouse.
@@ -197,6 +206,26 @@ pub fn has_pointer_drifted(expected: Option<Point>, actual: Point) -> bool {
     expected.is_some_and(|expected| (expected.x - actual.x).hypot(expected.y - actual.y) > DRIFT_TOLERANCE)
 }
 
+/// The points for a pointer command aimed by description: one per target, in order.
+///
+/// # Errors
+/// Names the first target that was not found, so the command is refused instead of being
+/// carried out on a guess.
+pub fn aimed_points(targets: &[String], positions: &[Option<(u32, u32)>]) -> Result<Vec<Point>, String> {
+    if targets.len() != positions.len() {
+        return Err("the lookup gave an answer that does not match the request".to_owned());
+    }
+    targets
+        .iter()
+        .zip(positions)
+        .map(|(target, position)| {
+            position.map(|(x, y)| Point::new(f64::from(x), f64::from(y))).ok_or_else(|| {
+                format!("could not find \"{target}\" on the screen, so nothing was done; look at the picture and describe it differently")
+            })
+        })
+        .collect()
+}
+
 /// What happened while running one batch.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct CallLog {
@@ -206,6 +235,7 @@ pub struct CallLog {
     expected_pointer: Option<Point>,
     zoom: Option<Point>,
     zoom_note: Option<String>,
+    follows_text: bool,
 }
 
 impl CallLog {
@@ -219,6 +249,16 @@ impl CallLog {
         if self.failure.is_none() {
             self.failure = Some(reason.to_owned());
         }
+    }
+
+    /// True when the line before this one typed text.
+    pub fn follows_text(&self) -> bool {
+        self.follows_text
+    }
+
+    /// Remembers whether the line just read types text.
+    pub fn set_follows_text(&mut self, follows_text: bool) {
+        self.follows_text = follows_text;
     }
 
     /// True when no command of this batch has run yet.
@@ -431,6 +471,28 @@ mod tests {
         assert!(is_hidden_from_pictures("com.bitwarden.desktop"));
         assert!(!is_hidden_from_pictures("com.apple.Safari"));
         assert!(!is_protected_bundle(OWN_BUNDLE_ID), "commands must still run while this app is in front");
+    }
+
+    #[test]
+    fn aimed_points_need_every_target_found() {
+        let targets = ["a".to_owned(), "b".to_owned()];
+        assert_eq!(
+            aimed_points(&targets, &[Some((1, 2)), Some((3, 4))]),
+            Ok(vec![Point::new(1.0, 2.0), Point::new(3.0, 4.0)])
+        );
+        let missing = aimed_points(&targets, &[Some((1, 2)), None]);
+        assert!(missing.is_err_and(|reason| reason.contains("could not find \"b\"")));
+        assert!(aimed_points(&targets, &[Some((1, 2))]).is_err());
+        assert_eq!(aimed_points(&[], &[]), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_hidden_line_shows_only_its_length() {
+        assert_eq!(hidden("  move on to card 4111"), "<not a command, 20 characters>");
+        let mut log = CallLog::default();
+        assert!(!log.follows_text());
+        log.set_follows_text(true);
+        assert!(log.follows_text());
     }
 
     #[test]
