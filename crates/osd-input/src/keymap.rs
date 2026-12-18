@@ -164,11 +164,6 @@ pub(crate) fn modifier_parts(modifiers: Modifiers) -> Vec<(u16, Modifiers)> {
     .collect()
 }
 
-/// Keycodes of the modifier keys set in `modifiers`, in press order.
-pub(crate) fn modifier_keycodes(modifiers: Modifiers) -> Vec<u16> {
-    modifier_parts(modifiers).into_iter().map(|(keycode, _)| keycode).collect()
-}
-
 /// Named system shortcuts and their default macOS key chords.
 ///
 /// These are the factory defaults. A user who rebinds one in System Settings will get the
@@ -256,9 +251,10 @@ mod tests {
     }
 
     #[test]
-    fn orders_modifier_keycodes() {
+    fn orders_modifier_parts() {
         let modifiers = Modifiers { command: true, shift: true, ..Modifiers::default() };
-        assert_eq!(modifier_keycodes(modifiers), vec![SHIFT, COMMAND]);
+        let keycodes: Vec<u16> = modifier_parts(modifiers).into_iter().map(|(keycode, _)| keycode).collect();
+        assert_eq!(keycodes, vec![SHIFT, COMMAND]);
     }
 
     #[test]

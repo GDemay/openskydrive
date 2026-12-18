@@ -216,6 +216,11 @@ impl TranscriptCache {
         let heard = self.heard();
         join(heard.get(from..).unwrap_or_default())
     }
+
+    /// Every word currently kept, settled and pending, in the order said.
+    pub(crate) fn text(&self) -> String {
+        join(&self.heard())
+    }
 }
 
 fn join(words: &[&TimedWord]) -> String {
