@@ -20,7 +20,8 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use osd_capture::macos::ScreenCapturer;
 use osd_capture::{ChangeDetector, Frame};
-use osd_command::{Command, MoveTarget, Point, parse_line};
+use osd_command::{AimedAction, Command, MoveTarget, Point, parse_line};
+use osd_engine::locate::LocateClient;
 use osd_engine::protocol::SessionSettings;
 use osd_engine::realtime::{ApiKey, RealtimeConfig, SessionEnd};
 use osd_engine::{EngineEvent, EngineInput, SAMPLE_RATE, instructions};
@@ -30,7 +31,7 @@ use osd_overlay::OverlayHandle;
 use std::collections::HashMap;
 use std::io::Write;
 use std::process::Command as Process;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -192,7 +193,9 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
     let locator = (!options.locator_model.trim().is_empty()).then(|| Locator {
         api_key: api_key.clone(),
         model: options.locator_model.trim().to_owned(),
+        client: LocateClient::new(),
         is_broken: AtomicBool::new(false),
+        refusals: AtomicU32::new(0),
     });
     let config = RealtimeConfig {
         api_key,
@@ -769,9 +772,16 @@ fn print_line(speaker: &str, text: &str) {
 struct Locator {
     api_key: osd_engine::realtime::ApiKey,
     model: String,
+    /// Kept for the whole session, so only the first lookup opens a connection.
+    client: LocateClient,
     /// Set once the service has refused the model or the key, so it is not asked again.
     is_broken: AtomicBool,
+    /// Requests refused in a row for a reason that may lie in the request itself.
+    refusals: AtomicU32,
 }
+
+/// Refused lookups in a row after which lookups are turned off for the session.
+const MAX_REFUSALS: u32 = 3;
 
 /// Executes commands and takes pictures, one thing at a time.
 struct Worker {
@@ -823,7 +833,7 @@ impl Worker {
                     if self.is_stale(turn) {
                         log.fail(batch::INTERRUPTED);
                     } else {
-                        self.run_line(&line, turn, log);
+                        self.run_line(&line, turn, log, &mut capturer);
                     }
                 }
                 Work::Reset => {
@@ -906,30 +916,31 @@ impl Worker {
         }
     }
 
-    /// Takes an enlarged picture of `region`, under the same rule as [`Worker::capture`].
-    /// Takes a fresh picture and asks the vision model where the described things are.
-    /// Runs after the protected-app check, so such a window is never sent.
-    fn find(&self, text: &str, turn: u64) -> Result<String, String> {
-        const UNAVAILABLE: &str = "find is not available in this session; do not use it again";
+    /// Takes a fresh picture and asks the vision model where the described things are: one
+    /// entry per target, `None` for one that is not visible. Runs after the protected-app
+    /// check, so such a window is never sent.
+    fn locate(
+        &self,
+        targets: &[String],
+        turn: u64,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Result<Vec<Option<(u32, u32)>>, String> {
+        const UNAVAILABLE: &str = "finding things by description is not available in this session; do not use `find`, `click on`, `move on` or `drag on` again. Take positions from `inspect` boxes instead, and use `zoom` for small targets";
         let locator = self.locator.as_ref().ok_or(UNAVAILABLE)?;
         if locator.is_broken.load(Ordering::SeqCst) {
             return Err(UNAVAILABLE.to_owned());
         }
-        let targets = osd_engine::locate::targets(text);
         if targets.is_empty() || targets.len() > osd_engine::locate::MAX_TARGETS {
             return Err(format!("name 1 to {} things, separated by `;`", osd_engine::locate::MAX_TARGETS));
         }
-        self.exit_if_display_changed();
-        let frame = ScreenCapturer::new(self.picture_width, batch::is_hidden_from_pictures)
-            .and_then(|capturer| capturer.capture())
-            .map_err(|error| format!("could not take a picture: {error}"))?;
+        let frame = self.capture(capturer).ok_or("could not take a picture")?;
         // The request runs on its own thread so that an interruption is noticed at once
         // instead of after the service answers.
         let (sender, receiver) = mpsc::channel();
-        let (api_key, model, wanted) = (locator.api_key.clone(), locator.model.clone(), targets.clone());
+        let (client, api_key) = (locator.client.clone(), locator.api_key.clone());
+        let (model, wanted) = (locator.model.clone(), targets.to_vec());
         std::thread::spawn(move || {
-            let result =
-                osd_engine::locate::locate(&api_key, &model, &frame.jpeg, frame.width, frame.height, &wanted);
+            let result = client.locate(&api_key, &model, &frame.jpeg, frame.width, frame.height, &wanted);
             // The receiver is gone when the lookup was abandoned.
             let _ = sender.send(result);
         });
@@ -946,20 +957,76 @@ impl Worker {
             }
         };
         match positions {
-            Ok(positions) => Ok(osd_engine::locate::describe(&targets, &positions)),
-            Err(error) if error.is_permanent() => {
+            Ok(positions) => {
+                locator.refusals.store(0, Ordering::SeqCst);
+                Ok(positions)
+            }
+            // One refused request can be about that picture alone; several in a row are not.
+            Err(error)
+                if error.is_permanent()
+                    || (error.is_refusal()
+                        && locator.refusals.fetch_add(1, Ordering::SeqCst) + 1 >= MAX_REFUSALS) =>
+            {
                 locator.is_broken.store(true, Ordering::SeqCst);
                 let reason = match &error {
                     osd_engine::locate::LocateError::Refused(_, reason) => reason.as_str(),
                     _ => "",
                 };
-                tracing::error!(%error, reason, "find is turned off for this session; check --locator-model");
+                tracing::error!(%error, reason, "lookups are turned off for this session; check --locator-model");
                 Err(UNAVAILABLE.to_owned())
             }
             Err(error) => Err(error.to_string()),
         }
     }
 
+    /// Turns a pointer command aimed by description into one with coordinates, so the model
+    /// can aim and act in the same call instead of spending a call on the lookup. Fails,
+    /// which stops the batch, when a target is not visible: nothing is ever clicked on a guess.
+    fn aim(
+        &self,
+        action: AimedAction,
+        targets: &[String],
+        turn: u64,
+        log: &mut CallLog,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Result<Command, String> {
+        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return Err(batch::INTERRUPTED.to_owned());
+        }
+        // A lookup takes a second or two; nothing may stay held down for that long.
+        if lock(&self.executor).is_holding() {
+            return Err("release what is held before aiming at a description".to_owned());
+        }
+        if !log.is_untouched() {
+            // Earlier lines of this call may have changed the screen; look once it is still.
+            std::thread::sleep(SETTLE);
+        }
+        let started = Instant::now();
+        let pointer_before = lock(&self.executor).pointer_in_picture().map_err(|error| error.to_string())?;
+        let positions = self.locate(targets, turn, capturer)?;
+        // The lookup took a moment. The positions belong to the picture it was given, so they
+        // are dropped when the person has since moved the mouse or a protected app came up.
+        let pointer_after = lock(&self.executor).pointer_in_picture().map_err(|error| error.to_string())?;
+        if batch::has_pointer_drifted(Some(pointer_before), pointer_after) {
+            return Err(batch::MOUSE_MOVED.to_owned());
+        }
+        if let Some(app) = protected_frontmost_app() {
+            return Err(format!("{app} is protected; OpenSkyDrive does not control or read it"));
+        }
+        // A sound during the lookup pauses the assistant like it does between lines.
+        self.wait_while_held(turn);
+        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return Err(batch::INTERRUPTED.to_owned());
+        }
+        let found = batch::aimed_points(targets, &positions)?;
+        let note = osd_engine::locate::describe(targets, &positions);
+        session_log::record("found", &format!("{note}({:.1} s)", started.elapsed().as_secs_f64()));
+        // The positions go back to the model too, so it can reuse them without a lookup.
+        log.add_note(&note);
+        action.at(&found).ok_or_else(|| "the wrong number of things was described".to_owned())
+    }
+
+    /// Takes an enlarged picture of `region`, under the same rule as [`Worker::capture`].
     fn capture_zoom(&self, capturer: &Option<ScreenCapturer>, region: osd_capture::Region) -> Option<Frame> {
         if protected_frontmost_app().is_some() {
             return None;
@@ -1020,13 +1087,25 @@ impl Worker {
         }
     }
 
-    fn run_line(&self, line: &str, turn: u64, log: &mut CallLog) {
+    fn run_line(&self, line: &str, turn: u64, log: &mut CallLog, capturer: &mut Option<ScreenCapturer>) {
         if log.has_failed() {
             return;
         }
-        tracing::info!(command = %batch::loggable(line), "command");
-        session_log::record("command", &batch::loggable(line));
-        let command = match parse_line(line) {
+        let parsed = parse_line(line);
+        // A line that aims by description right after typed text is most likely the rest of
+        // that text, broken over two lines: it is private, and must not be sent to the lookup
+        // model or acted on.
+        let is_stray_text = log.follows_text() && matches!(parsed, Ok(Command::Aimed { .. }));
+        log.set_follows_text(matches!(parsed, Ok(Command::Text(_))));
+        let shown = if is_stray_text { batch::hidden(line) } else { batch::loggable(line) };
+        tracing::info!(command = %shown, "command");
+        session_log::record("command", &shown);
+        if is_stray_text {
+            release(&self.executor);
+            session_log::record("failed", batch::AIMED_AFTER_TEXT);
+            return log.fail(batch::AIMED_AFTER_TEXT);
+        }
+        let command = match parsed {
             Ok(command) => command,
             Err(error) => {
                 release(&self.executor);
@@ -1034,7 +1113,7 @@ impl Worker {
                 return log.fail(&format!("`{line}`: {error}"));
             }
         };
-        if let Err(reason) = self.execute(&command, turn, log) {
+        if let Err(reason) = self.execute(&command, turn, log, capturer) {
             release(&self.executor);
             session_log::record("failed", &reason);
             log.fail(&format!("`{line}`: {reason}"));
@@ -1043,7 +1122,13 @@ impl Worker {
         }
     }
 
-    fn execute(&self, command: &Command, turn: u64, log: &mut CallLog) -> Result<(), String> {
+    fn execute(
+        &self,
+        command: &Command,
+        turn: u64,
+        log: &mut CallLog,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Result<(), String> {
         if command.is_annotation() {
             self.overlay.apply(command.clone());
             return Ok(());
@@ -1085,9 +1170,19 @@ impl Worker {
             if !log.is_untouched() {
                 return Err("find must be the only line of a call".to_owned());
             }
-            log.add_note(&self.find(text, turn)?);
+            let targets = osd_engine::locate::targets(text);
+            let positions = self.locate(&targets, turn, capturer)?;
+            log.add_note(&osd_engine::locate::describe(&targets, &positions));
             return Ok(());
         }
+        let aimed;
+        let command = match command {
+            Command::Aimed { action, targets } => {
+                aimed = self.aim(*action, targets, turn, log, capturer)?;
+                &aimed
+            }
+            other => other,
+        };
 
         let mut executor = lock(&self.executor);
         let _executing = ExecutingGuard::new(&self.shared.is_executing);
@@ -1104,7 +1199,7 @@ impl Worker {
         }
         let before = executor.pointer_in_picture().map_err(|error| error.to_string())?;
         if batch::has_pointer_drifted(log.expected_pointer(), before) {
-            return Err("the user moved the mouse, so the remaining commands were not run".to_owned());
+            return Err(batch::MOUSE_MOVED.to_owned());
         }
         if let Some(target) = cursor_target(command) {
             self.overlay.set_cursor(target);

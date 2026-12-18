@@ -272,9 +272,9 @@ impl Worker {
             }
             return Ok(());
         }
-        if matches!(command, Command::Find(_)) {
+        if matches!(command, Command::Find(_) | Command::Aimed { .. }) {
             return Err(InputError::Other(
-                "find needs a live session; it is not available in run".to_owned(),
+                "finding things by description needs a live session; it is not available in run".to_owned(),
             ));
         }
         self.show_cursor_target(command);
