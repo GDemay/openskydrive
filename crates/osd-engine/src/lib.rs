@@ -11,6 +11,7 @@ pub mod protocol;
 pub mod realtime;
 pub mod session;
 pub mod wake;
+pub mod wake_cache;
 
 /// Samples per second of all audio exchanged with the engine: mono, signed 16-bit.
 pub const SAMPLE_RATE: u32 = 24_000;
