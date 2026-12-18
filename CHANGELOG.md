@@ -58,3 +58,4 @@ Nothing has been released yet. This is what the first release, 0.1.0, will conta
   (#17), a cache of the words heard around the phrase (#18), on-device speech
   recognition (#20), and the asleep and awake states (#21).
 - **Readme demo:** GIFs and a demo video (#5, #9).
+- **Automatic labels:** pull requests are labelled by area and branch (#22).
