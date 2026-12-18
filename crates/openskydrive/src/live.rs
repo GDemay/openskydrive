@@ -962,6 +962,13 @@ impl Worker {
             log.fail(batch::INTERRUPTED);
             picture = None;
         }
+        // A click that changes nothing on screen has usually missed; the model is told, since
+        // it otherwise goes on as if the click had worked.
+        let is_unchanged = picture.as_ref().is_some_and(|frame| detector.shows_the_same(frame));
+        if is_unchanged && log.has_clicked_cleanly() {
+            log.set_screen_unchanged();
+            session_log::record("click", "the screen looks the same as before it");
+        }
         let zoom = picture.as_ref().and(log.zoom()).and_then(|point| {
             let region =
                 osd_capture::zoom_region(point.x, point.y, self.geometry.width, self.geometry.height);
@@ -1381,6 +1388,9 @@ impl Worker {
         self.overlay.set_cursor(after);
         if matches!(command, Command::Click { .. } | Command::Drag { .. }) {
             self.overlay.click_cursor();
+        }
+        if matches!(command, Command::Click { .. }) {
+            log.record_click(after);
         }
         log.set_expected_pointer(after);
         Ok(())
