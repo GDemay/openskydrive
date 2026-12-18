@@ -185,9 +185,9 @@ impl WakeGate {
         // the name: the words that follow it. After a key there is no name, and the words
         // of this utterance from before the key were already left out.
         let after_name = words(&self.cache.since_wake(&self.phrase));
-        let since_key: Vec<&str> =
-            fresh.iter().filter(|_| awake.is_by_key).map(|word| word.text.as_str()).collect();
-        let since_key = words(&since_key.join(" "));
+        // `wake_now` clears the cache and records `ended_words`, so everything kept since then
+        // (settled and pending) was said after the key wake.
+        let since_key = if awake.is_by_key { words(&self.cache.text()) } else { Vec::new() };
         let is_told_to_sleep = self
             .sleep_phrase
             .as_ref()
@@ -709,6 +709,54 @@ mod tests {
         woken(&mut gate, 1000);
         assert_eq!(gate.heard(said("thanks go to", 2000), true, ms(3500)), None);
         assert_eq!(gate.heard(said("sleep", 3600), false, ms(4000)), Some(WakeAction::Sleep));
+    }
+
+    #[test]
+    fn go_to_sleep_split_over_utterances_still_counts_after_a_key_wake() {
+        let mut gate = gate();
+        assert!(gate.wake_now(ms(1000)).is_some());
+        assert_eq!(gate.heard(said("thanks go to", 2000), true, ms(3500)), None);
+        assert_eq!(gate.heard(said("sleep", 3600), false, ms(4000)), Some(WakeAction::Sleep));
+        assert!(!gate.is_awake());
+
+        let mut three_parts = gate;
+        assert!(three_parts.wake_now(ms(5000)).is_some());
+        assert_eq!(three_parts.heard(said("go", 5500), true, ms(6000)), None);
+        assert_eq!(three_parts.heard(said("to", 6100), true, ms(6500)), None);
+        assert_eq!(three_parts.heard(said("sleep", 6600), false, ms(7000)), Some(WakeAction::Sleep));
+    }
+
+    #[test]
+    fn words_before_a_key_wake_do_not_combine_with_sleep_after_it() {
+        // Settled before the key wake.
+        let mut gate = gate();
+        assert_eq!(gate.heard(said("kids go to", 1000), true, ms(2000)), None);
+        assert!(gate.wake_now(ms(2500)).is_some());
+        assert_eq!(gate.heard(said("sleep timer", 2800), false, ms(3400)), None);
+        assert!(gate.is_awake());
+
+        // Still pending when the key wake happens, then revised with "sleep".
+        let mut pending = self::gate();
+        assert_eq!(pending.heard(said("kids go to", 1000), false, ms(2000)), None);
+        assert!(pending.wake_now(ms(2500)).is_some());
+        assert_eq!(pending.heard(said("kids go to sleep", 1000), false, ms(2800)), None);
+        assert!(pending.is_awake());
+
+        // Left over from an earlier key-woken conversation that already ended.
+        let mut prior = self::gate();
+        assert!(prior.wake_now(ms(1000)).is_some());
+        assert_eq!(prior.heard(said("go to", 1500), true, ms(2000)), None);
+        assert_eq!(prior.sleep_now(ms(2500)), Some(WakeAction::Sleep));
+        assert!(prior.wake_now(ms(3000)).is_some());
+        assert_eq!(prior.heard(said("sleep", 3500), false, ms(4000)), None);
+        assert!(prior.is_awake());
+
+        // Voice wake still ignores "go to" spoken before the wake phrase.
+        let mut voice = self::gate();
+        assert_eq!(voice.heard(said("go to", 1000), true, ms(1500)), None);
+        assert!(matches!(voice.heard(said("hey sky", 1800), true, ms(2400)), Some(WakeAction::Wake { .. })));
+        assert_eq!(voice.heard(said("sleep", 2600), false, ms(3000)), None);
+        assert!(voice.is_awake());
     }
 
     #[test]
