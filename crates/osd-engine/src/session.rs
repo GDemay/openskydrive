@@ -220,7 +220,12 @@ impl Session {
                 self.is_reply_requested = false;
                 self.is_cancel_pending = false;
                 let is_owed = !self.is_response_active && std::mem::take(&mut self.is_reply_owed);
-                let messages = if is_owed { self.request_reply() } else { Vec::new() };
+                let messages = if is_owed {
+                    self.is_reply_owed_to_person = false;
+                    self.request_reply()
+                } else {
+                    Vec::new()
+                };
                 let text = match code {
                     Some(code) => format!("{code}: {message}"),
                     None => message,
@@ -994,5 +999,38 @@ mod reply_tests {
         assert_eq!(messages[0]["type"], "response.create");
         let (messages, _) = session.incoming(r#"{"type":"error","error":{"message":"y"}}"#);
         assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn an_error_that_sends_an_owed_person_reply_clears_its_person_flag() {
+        let mut session = session();
+        // Start a pending reply, then owe a reply to the person while it is still requested.
+        session.outgoing(EngineInput::Text("go".to_owned()));
+        assert!(session.outgoing(EngineInput::Reply).is_empty());
+        // The error consumes the owed reply and requests it immediately while idle.
+        let (messages, _) = session.incoming(r#"{"type":"error","error":{"message":"x"}}"#);
+        assert_eq!(types(&messages), vec!["response.create"]);
+        session.incoming(r#"{"type":"response.created"}"#);
+        // A later tool result owes an ordinary reply (not a person reply).
+        assert_eq!(types(&session.outgoing(result_with(None, None, true))), vec!["conversation.item.create"]);
+        // Cancelling the running reply must drop that non-person owed reply.
+        let (messages, events) =
+            session.incoming(r#"{"type":"response.done","response":{"status":"cancelled"}}"#);
+        assert!(messages.is_empty(), "stale person flag must not request a reply after cancel");
+        assert_eq!(
+            events,
+            vec![EngineEvent::ResponseDone { status: "cancelled".to_owned(), is_followup_requested: false }]
+        );
+    }
+
+    #[test]
+    fn an_error_while_a_reply_runs_keeps_an_owed_person_reply_across_cancel() {
+        let mut session = session();
+        session.incoming(r#"{"type":"response.created"}"#);
+        assert!(session.outgoing(EngineInput::Reply).is_empty());
+        let (messages, _) = session.incoming(r#"{"type":"error","error":{"message":"bad picture"}}"#);
+        assert!(messages.is_empty());
+        let (messages, _) = session.incoming(r#"{"type":"response.done","response":{"status":"cancelled"}}"#);
+        assert_eq!(types(&messages), vec!["response.create"]);
     }
 }
