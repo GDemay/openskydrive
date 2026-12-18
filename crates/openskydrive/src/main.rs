@@ -172,6 +172,14 @@ struct StartOptions {
     /// Do not ask GitHub at start whether a newer version exists.
     #[arg(long)]
     no_update_check: bool,
+    /// Sleep until the wake phrase is heard. While asleep the microphone is heard only on
+    /// this Mac and nothing is sent; it sleeps again after a quiet spell or "go to sleep".
+    /// Needs the Speech Recognition permission.
+    #[arg(long)]
+    wake_word: bool,
+    /// The phrase that wakes it with --wake-word: two to four words.
+    #[arg(long, default_value = "hey sky", requires = "wake_word")]
+    wake_phrase: String,
     /// Do not use echo cancellation. The microphone is then muted while the assistant speaks.
     #[arg(long)]
     no_echo_cancellation: bool,
@@ -423,6 +431,69 @@ mod tests {
             panic!("start --no-update-check should parse");
         };
         assert!(options.no_update_check);
+    }
+
+    #[test]
+    fn the_wake_word_is_off_unless_asked_for() {
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parse_cli(&["start"]) else {
+            panic!("start should parse");
+        };
+        assert!(!options.wake_word);
+        assert_eq!(options.wake_phrase, "hey sky");
+        let parsed = parse_cli(&["start", "--wake-word", "--wake-phrase", "hello computer"]);
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parsed else {
+            panic!("--wake-word with a phrase should parse");
+        };
+        assert!(options.wake_word);
+        assert_eq!(options.wake_phrase, "hello computer");
+    }
+
+    #[test]
+    fn a_wake_phrase_without_the_wake_word_is_an_error() {
+        assert!(parse_cli(&["start", "--wake-phrase", "hello computer"]).is_err());
+    }
+
+    #[test]
+    fn an_empty_wake_phrase_parses_and_is_left_for_the_run_to_refuse() {
+        let parsed = parse_cli(&["start", "--wake-word", "--wake-phrase", ""]);
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parsed else {
+            panic!("an empty phrase should parse");
+        };
+        assert_eq!(options.wake_phrase, "");
+    }
+
+    #[test]
+    fn a_very_long_wake_phrase_parses_unchanged() {
+        let phrase = "word ".repeat(10_000);
+        let parsed = parse_cli(&["start", "--wake-word", "--wake-phrase", &phrase]);
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parsed else {
+            panic!("a long phrase should parse");
+        };
+        assert_eq!(options.wake_phrase, phrase);
+    }
+
+    #[test]
+    fn the_wake_word_with_no_audio_parses_and_is_left_for_the_run_to_refuse() {
+        let parsed = parse_cli(&["start", "--wake-word", "--no-audio"]);
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parsed else {
+            panic!("the flags should parse");
+        };
+        assert!(options.wake_word && options.no_audio);
+    }
+
+    #[test]
+    fn the_wake_phrase_may_come_before_the_wake_word_and_use_an_equals_sign() {
+        let parsed = parse_cli(&["start", "--wake-phrase=hello computer", "--wake-word"]);
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parsed else {
+            panic!("order should not matter");
+        };
+        assert_eq!(options.wake_phrase, "hello computer");
+    }
+
+    #[test]
+    fn the_wake_word_flag_takes_no_value_and_the_phrase_needs_one() {
+        assert!(parse_cli(&["start", "--wake-word=yes"]).is_err());
+        assert!(parse_cli(&["start", "--wake-word", "--wake-phrase"]).is_err());
     }
 
     #[test]
