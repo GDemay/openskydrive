@@ -180,6 +180,10 @@ struct StartOptions {
     /// The phrase that wakes it with --wake-word: two to four words.
     #[arg(long, default_value = "hey sky", requires = "wake_word")]
     wake_phrase: String,
+    /// With --wake-word, holding the right Option key on its own also wakes it. Off by
+    /// default: right Option is AltGr on many keyboards.
+    #[arg(long, requires = "wake_word")]
+    talk_key: bool,
     /// Do not use echo cancellation. The microphone is then muted while the assistant speaks.
     #[arg(long)]
     no_echo_cancellation: bool,
@@ -446,6 +450,22 @@ mod tests {
         };
         assert!(options.wake_word);
         assert_eq!(options.wake_phrase, "hello computer");
+    }
+
+    #[test]
+    fn the_talk_key_is_off_unless_asked_for_and_needs_the_wake_word() {
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) = parse_cli(&["start", "--wake-word"])
+        else {
+            panic!("--wake-word should parse");
+        };
+        assert!(!options.talk_key);
+        let Ok(Cli { command: Some(CliCommand::Start(options)), .. }) =
+            parse_cli(&["start", "--wake-word", "--talk-key"])
+        else {
+            panic!("--talk-key with --wake-word should parse");
+        };
+        assert!(options.talk_key);
+        assert!(parse_cli(&["start", "--talk-key"]).is_err());
     }
 
     #[test]
