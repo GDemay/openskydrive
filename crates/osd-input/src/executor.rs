@@ -165,23 +165,35 @@ impl<S: EventSink> Executor<S> {
     /// Returns the first error met, after still attempting every release.
     pub fn release_all(&mut self) -> Result<(), InputError> {
         let mut first_error = None;
-        let mut record = |result: Result<(), InputError>| {
-            if let Err(error) = result {
-                first_error.get_or_insert(error);
-            }
-        };
+        let mut remaining_keys = Vec::new();
         for keycode in std::mem::take(&mut self.held_keys).into_iter().rev() {
-            record(self.sink.key(keycode, false, self.held_modifiers));
+            if let Err(error) = self.sink.key(keycode, false, self.held_modifiers) {
+                first_error.get_or_insert(error);
+                remaining_keys.push(keycode);
+            }
         }
-        let modifiers = std::mem::take(&mut self.held_modifiers);
-        for keycode in keymap::modifier_keycodes(modifiers).into_iter().rev() {
-            record(self.sink.key(keycode, false, Modifiers::default()));
+        remaining_keys.reverse();
+        self.held_keys = remaining_keys;
+
+        let mut remaining_modifiers = Modifiers::default();
+        for (keycode, single) in
+            keymap::modifier_parts(std::mem::take(&mut self.held_modifiers)).into_iter().rev()
+        {
+            if let Err(error) = self.sink.key(keycode, false, Modifiers::default()) {
+                first_error.get_or_insert(error);
+                remaining_modifiers = union(remaining_modifiers, single);
+            }
         }
+        self.held_modifiers = remaining_modifiers;
+
         if let Some(button) = self.held_button.take() {
             let lifted = self.sink.pointer_position().and_then(|position| {
                 self.sink.mouse(MouseAction::Up, button, position, 1, Modifiers::default())
             });
-            record(lifted);
+            if let Err(error) = lifted {
+                first_error.get_or_insert(error);
+                self.held_button = Some(button);
+            }
         }
         first_error.map_or(Ok(()), Err)
     }
@@ -240,7 +252,11 @@ impl<S: EventSink> Executor<S> {
             }
             self.sink.mouse(MouseAction::Down, button, position, click, self.held_modifiers)?;
             self.pause(CLICK_HOLD);
-            self.sink.mouse(MouseAction::Up, button, position, click, self.held_modifiers)?;
+            let lifted = self.sink.mouse(MouseAction::Up, button, position, click, self.held_modifiers);
+            if lifted.is_err() {
+                self.held_button = Some(button);
+            }
+            lifted?;
         }
         Ok(())
     }
@@ -260,12 +276,14 @@ impl<S: EventSink> Executor<S> {
         self.sink.mouse(MouseAction::Down, button, start, 1, self.held_modifiers)?;
         self.held_button = Some(button);
         let dragged = self.drag_through(start, rest);
-        self.held_button = None;
         let modifiers = self.held_modifiers;
         let released = self
             .sink
             .pointer_position()
             .and_then(|end| self.sink.mouse(MouseAction::Up, button, end, 1, modifiers));
+        if released.is_ok() {
+            self.held_button = None;
+        }
         dragged.and(released)
     }
 
@@ -288,13 +306,7 @@ impl<S: EventSink> Executor<S> {
         };
         let stroke = stroke_or_error(key)?;
         let modifiers = self.modifiers_for(chord.modifiers, stroke);
-        self.sink.key(stroke.keycode, true, modifiers)?;
-        let lifted = self.sink.key(stroke.keycode, false, modifiers);
-        if lifted.is_err() {
-            // Remember the key so a later `release` tries again instead of leaving it down.
-            self.held_keys.push(stroke.keycode);
-        }
-        lifted
+        self.tap_with_modifiers(stroke.keycode, modifiers)
     }
 
     /// Presses a row of chords in order, the whole row `times` times over. A short gap after
@@ -378,8 +390,17 @@ impl<S: EventSink> Executor<S> {
     }
 
     fn tap(&mut self, keycode: u16) -> Result<(), InputError> {
-        self.sink.key(keycode, true, Modifiers::default())?;
-        self.sink.key(keycode, false, Modifiers::default())
+        self.tap_with_modifiers(keycode, Modifiers::default())
+    }
+
+    fn tap_with_modifiers(&mut self, keycode: u16, modifiers: Modifiers) -> Result<(), InputError> {
+        self.sink.key(keycode, true, modifiers)?;
+        let lifted = self.sink.key(keycode, false, modifiers);
+        if lifted.is_err() && !self.held_keys.contains(&keycode) {
+            // Remember the key so a later `release` tries again instead of leaving it down.
+            self.held_keys.push(keycode);
+        }
+        lifted
     }
 
     fn hotkey(&mut self, name: &str) -> Result<(), InputError> {
@@ -949,5 +970,330 @@ mod tests {
         let command = Command::Drag { button: MouseButton::Left, path: Vec::new() };
         executor.execute(&command).expect("drag");
         assert!(executor.sink().events.is_empty());
+    }
+
+    /// A sink that can fail individual mouse, key or pointer-position calls by zero-based index.
+    #[derive(Debug)]
+    struct FaultySink {
+        inner: RecordingSink,
+        mouse_calls: usize,
+        fail_mouse_at: Option<usize>,
+        key_calls: usize,
+        fail_key_at: Option<usize>,
+        pointer_calls: usize,
+        fail_pointer_at: Option<usize>,
+    }
+
+    impl FaultySink {
+        fn new() -> Self {
+            Self {
+                inner: RecordingSink::starting_at(ScreenPoint { x: 10.0, y: 10.0 }),
+                mouse_calls: 0,
+                fail_mouse_at: None,
+                key_calls: 0,
+                fail_key_at: None,
+                pointer_calls: 0,
+                fail_pointer_at: None,
+            }
+        }
+    }
+
+    impl EventSink for FaultySink {
+        fn pointer_position(&mut self) -> Result<ScreenPoint, InputError> {
+            let call = self.pointer_calls;
+            self.pointer_calls += 1;
+            if self.fail_pointer_at == Some(call) {
+                return Err(InputError::PointerUnavailable);
+            }
+            self.inner.pointer_position()
+        }
+
+        fn mouse(
+            &mut self,
+            action: MouseAction,
+            button: MouseButton,
+            at: ScreenPoint,
+            click_count: u8,
+            modifiers: Modifiers,
+        ) -> Result<(), InputError> {
+            let call = self.mouse_calls;
+            self.mouse_calls += 1;
+            if self.fail_mouse_at == Some(call) {
+                return Err(InputError::EventCreation("a mouse event"));
+            }
+            self.inner.mouse(action, button, at, click_count, modifiers)
+        }
+
+        fn key(&mut self, keycode: u16, is_down: bool, modifiers: Modifiers) -> Result<(), InputError> {
+            let call = self.key_calls;
+            self.key_calls += 1;
+            if self.fail_key_at == Some(call) {
+                return Err(InputError::EventCreation("a keyboard event"));
+            }
+            self.inner.key(keycode, is_down, modifiers)
+        }
+
+        fn type_character(&mut self, character: char) -> Result<(), InputError> {
+            self.inner.type_character(character)
+        }
+
+        fn scroll(&mut self, dy: i32, dx: i32, modifiers: Modifiers) -> Result<(), InputError> {
+            self.inner.scroll(dy, dx, modifiers)
+        }
+
+        fn pause(&mut self, duration: Duration) {
+            self.inner.pause(duration);
+        }
+    }
+
+    fn faulty_executor(sink: FaultySink) -> Executor<FaultySink> {
+        let geometry = PictureGeometry {
+            display_origin: ScreenPoint { x: 0.0, y: 0.0 },
+            points_per_pixel: 0.5,
+            width: 2000.0,
+            height: 1200.0,
+        };
+        Executor::new(sink, geometry, ExecutorConfig::default())
+    }
+
+    #[test]
+    fn failed_button_up_in_click_is_retried_by_release() {
+        let mut sink = FaultySink::new();
+        sink.fail_mouse_at = Some(1);
+        let mut executor = faulty_executor(sink);
+        let result = executor.execute(&parse_line("click right double").expect("valid"));
+        assert_eq!(result, Err(InputError::EventCreation("a mouse event")));
+        assert!(executor.is_button_held());
+        assert!(executor.is_holding());
+        assert_eq!(executor.sink().inner.events.len(), 1, "second click must not start while held");
+
+        executor.release_all().expect("release recovers");
+        assert!(!executor.is_button_held());
+        assert!(!executor.is_holding());
+        assert_eq!(
+            executor.sink().inner.events,
+            vec![
+                RecordedEvent::Mouse {
+                    action: MouseAction::Down,
+                    button: MouseButton::Right,
+                    at: ScreenPoint { x: 10.0, y: 10.0 },
+                    click_count: 1,
+                    modifiers: Modifiers::default(),
+                },
+                RecordedEvent::Mouse {
+                    action: MouseAction::Up,
+                    button: MouseButton::Right,
+                    at: ScreenPoint { x: 10.0, y: 10.0 },
+                    click_count: 1,
+                    modifiers: Modifiers::default(),
+                },
+            ]
+        );
+
+        // A failed button-down must not mark the button held.
+        let mut down_fail = FaultySink::new();
+        down_fail.fail_mouse_at = Some(0);
+        let mut executor = faulty_executor(down_fail);
+        assert!(executor.execute(&parse_line("click").expect("valid")).is_err());
+        assert!(!executor.is_holding());
+    }
+
+    #[test]
+    fn failed_release_at_end_of_drag_is_retried_by_release_all() {
+        // pointer_position call 0 is glide_to(start); call 1 is reading the end point for release.
+        let mut sink = FaultySink::new();
+        sink.fail_pointer_at = Some(1);
+        let mut executor = faulty_executor(sink);
+        assert_eq!(
+            executor.execute(&parse_line("drag 20,20 20,20").expect("valid")),
+            Err(InputError::PointerUnavailable)
+        );
+        assert!(executor.is_button_held());
+        executor.release_all().expect("release recovers");
+        assert!(!executor.is_button_held());
+        assert_eq!(
+            executor
+                .sink()
+                .inner
+                .events
+                .iter()
+                .filter(|event| matches!(event, RecordedEvent::Mouse { action: MouseAction::Up, .. }))
+                .count(),
+            1
+        );
+
+        // MouseAction::Up failing directly also leaves the button tracked.
+        let mut probe = FaultySink::new();
+        probe.inner = RecordingSink::starting_at(ScreenPoint { x: 10.0, y: 10.0 });
+        let mut baseline = faulty_executor(probe);
+        baseline.execute(&parse_line("drag 20,20 20,20").expect("valid")).expect("baseline");
+        let up_index = baseline.sink().mouse_calls - 1;
+
+        let mut up_fail = FaultySink::new();
+        up_fail.fail_mouse_at = Some(up_index);
+        let mut executor = faulty_executor(up_fail);
+        assert_eq!(
+            executor.execute(&parse_line("drag 20,20 20,20").expect("valid")),
+            Err(InputError::EventCreation("a mouse event"))
+        );
+        assert!(executor.is_button_held());
+        executor.release_all().expect("release recovers");
+        assert!(!executor.is_button_held());
+        assert_eq!(
+            executor
+                .sink()
+                .inner
+                .events
+                .iter()
+                .filter(|event| matches!(event, RecordedEvent::Mouse { action: MouseAction::Up, .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn failed_key_up_while_typing_newline_or_tab_is_retried_by_release() {
+        for (text, keycode) in [("\n", keymap::RETURN), ("\t", keymap::TAB)] {
+            let mut executor = flaky_executor(1);
+            assert_eq!(
+                executor.execute(&Command::Text(text.to_owned())),
+                Err(InputError::EventCreation("a keyboard event"))
+            );
+            assert!(executor.is_holding());
+            executor.release_all().expect("release recovers");
+            assert!(!executor.is_holding());
+            assert_eq!(key_events(&executor.sink().inner.events), vec![(keycode, true), (keycode, false)]);
+        }
+
+        // Key-down failure leaves nothing held.
+        let mut executor = flaky_executor(0);
+        assert!(executor.execute(&Command::Text("\n".to_owned())).is_err());
+        assert!(!executor.is_holding());
+    }
+
+    #[test]
+    fn release_all_keeps_only_the_inputs_that_failed_to_release() {
+        // Hold two keys (a, b), two modifiers (shift, cmd) and a button.
+        let mut sink = FaultySink::new();
+        // Press calls: 0=a down, 1=b down, 2=shift down, 3=cmd down.
+        // First release_all calls (reverse order): 4=b up (FAIL), 5=a up, 6=cmd up, 7=shift up.
+        sink.fail_key_at = Some(4);
+        // Pointer calls: 0=hold left, 1=first release_all (FAIL).
+        sink.fail_pointer_at = Some(1);
+        let mut executor = faulty_executor(sink);
+        executor.execute(&parse_line("hold a").expect("valid")).expect("hold a");
+        executor.execute(&parse_line("hold b").expect("valid")).expect("hold b");
+        executor.execute(&parse_line("hold cmd+shift").expect("valid")).expect("hold mods");
+        executor.execute(&parse_line("hold left").expect("valid")).expect("hold left");
+
+        assert_eq!(executor.release_all(), Err(InputError::EventCreation("a keyboard event")));
+        assert!(executor.is_holding());
+        assert!(executor.is_button_held());
+
+        let before_retry = executor.sink().inner.events.len();
+        executor.release_all().expect("retry lifts remaining inputs");
+        assert!(!executor.is_holding());
+        assert!(!executor.is_button_held());
+        let retry_events = &executor.sink().inner.events[before_retry..];
+        assert_eq!(
+            retry_events,
+            &[
+                RecordedEvent::Key { keycode: 0x0B, is_down: false, modifiers: Modifiers::default() },
+                RecordedEvent::Mouse {
+                    action: MouseAction::Up,
+                    button: MouseButton::Left,
+                    at: ScreenPoint { x: 10.0, y: 10.0 },
+                    click_count: 1,
+                    modifiers: Modifiers::default(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn release_all_keeps_a_modifier_that_failed_to_release_and_retries_it_alone() {
+        // 0=shift down, 1=cmd down; release_all: 2=cmd up (FAIL), 3=shift up.
+        let mut executor = flaky_executor(2);
+        executor.execute(&parse_line("hold cmd+shift").expect("valid")).expect("hold");
+        assert_eq!(executor.release_all(), Err(InputError::EventCreation("a keyboard event")));
+        assert!(executor.is_holding());
+
+        let before_retry = executor.sink().inner.events.len();
+        executor.release_all().expect("retry lifts command");
+        assert!(!executor.is_holding());
+        assert_eq!(key_events(&executor.sink().inner.events[before_retry..]), vec![(keymap::COMMAND, false)]);
+    }
+
+    #[test]
+    fn release_all_retries_multiple_failed_keys_in_reverse_press_order() {
+        struct FailKeyRange {
+            inner: RecordingSink,
+            calls: usize,
+            fail: std::ops::Range<usize>,
+        }
+
+        impl EventSink for FailKeyRange {
+            fn pointer_position(&mut self) -> Result<ScreenPoint, InputError> {
+                self.inner.pointer_position()
+            }
+
+            fn mouse(
+                &mut self,
+                action: MouseAction,
+                button: MouseButton,
+                at: ScreenPoint,
+                click_count: u8,
+                modifiers: Modifiers,
+            ) -> Result<(), InputError> {
+                self.inner.mouse(action, button, at, click_count, modifiers)
+            }
+
+            fn key(&mut self, keycode: u16, is_down: bool, modifiers: Modifiers) -> Result<(), InputError> {
+                let call = self.calls;
+                self.calls += 1;
+                if self.fail.contains(&call) {
+                    return Err(InputError::EventCreation("a keyboard event"));
+                }
+                self.inner.key(keycode, is_down, modifiers)
+            }
+
+            fn type_character(&mut self, character: char) -> Result<(), InputError> {
+                self.inner.type_character(character)
+            }
+
+            fn scroll(&mut self, dy: i32, dx: i32, modifiers: Modifiers) -> Result<(), InputError> {
+                self.inner.scroll(dy, dx, modifiers)
+            }
+
+            fn pause(&mut self, duration: Duration) {
+                self.inner.pause(duration);
+            }
+        }
+
+        let geometry = PictureGeometry {
+            display_origin: ScreenPoint { x: 0.0, y: 0.0 },
+            points_per_pixel: 1.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        // 0=a down, 1=b down; 2=b up (FAIL), 3=a up (FAIL).
+        let sink = FailKeyRange {
+            inner: RecordingSink::starting_at(ScreenPoint { x: 0.0, y: 0.0 }),
+            calls: 0,
+            fail: 2..4,
+        };
+        let mut executor = Executor::new(sink, geometry, ExecutorConfig::default());
+        executor.execute(&parse_line("hold a").expect("valid")).expect("hold a");
+        executor.execute(&parse_line("hold b").expect("valid")).expect("hold b");
+        assert_eq!(executor.release_all(), Err(InputError::EventCreation("a keyboard event")));
+        assert!(executor.is_holding());
+
+        let before_retry = executor.sink().inner.events.len();
+        executor.release_all().expect("retry succeeds");
+        assert!(!executor.is_holding());
+        assert_eq!(
+            key_events(&executor.sink().inner.events[before_retry..]),
+            vec![(0x0B, false), (0x00, false)]
+        );
     }
 }
