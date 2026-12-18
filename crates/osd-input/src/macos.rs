@@ -115,8 +115,12 @@ pub struct KeyMonitor {
     _tap: CGEventTap<'static>,
 }
 
+/// The device-dependent flag macOS sets while the right Option key is down
+/// (`NX_DEVICERALTKEYMASK`), which tells it apart from the left one.
+const RIGHT_OPTION_DOWN_FLAG: u64 = 0x40;
+
 /// Watches every key press on the Mac, without changing or blocking any, and reports what
-/// the person's own presses mean. Events posted by this app are recognised by their tag and
+/// the person's own presses mean, including the talk key going down and up. Events posted by this app are recognised by their tag and
 /// ignored. Must be called on the thread whose run loop will keep running (the main thread);
 /// `on_key` is called on that thread and must return quickly.
 ///
@@ -132,7 +136,13 @@ pub fn monitor_keys(on_key: impl Fn(PersonKey) + Send + 'static) -> Result<KeyMo
         CGEventTapLocation::Session,
         CGEventTapPlacement::HeadInsertEventTap,
         CGEventTapOptions::ListenOnly,
-        vec![CGEventType::KeyDown],
+        vec![
+            CGEventType::KeyDown,
+            CGEventType::FlagsChanged,
+            CGEventType::LeftMouseDown,
+            CGEventType::RightMouseDown,
+            CGEventType::OtherMouseDown,
+        ],
         move |_, event_type, event| {
             if matches!(event_type, CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput) {
                 // macOS switches a tap off when it thinks it is slow. Without this the stop
@@ -142,6 +152,27 @@ pub fn monitor_keys(on_key: impl Fn(PersonKey) + Send + 'static) -> Result<KeyMo
                     // SAFETY: the address is the tap's own mach port, stored below right after
                     // the tap was created; the tap, and so the port, lives until the app exits.
                     unsafe { CGEventTapEnable(address as *mut std::ffi::c_void, true) };
+                }
+                return CallbackResult::Keep;
+            }
+            if matches!(
+                event_type,
+                CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown
+            ) {
+                if event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA) != SYNTHETIC_EVENT_TAG {
+                    on_key(PersonKey::Clicked);
+                }
+                return CallbackResult::Keep;
+            }
+            if matches!(event_type, CGEventType::FlagsChanged) {
+                let key_code =
+                    u16::try_from(event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE))
+                        .unwrap_or(u16::MAX);
+                let is_down = event.get_flags().bits() & RIGHT_OPTION_DOWN_FLAG != 0;
+                let is_synthetic =
+                    event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA) == SYNTHETIC_EVENT_TAG;
+                if let Some(meaning) = crate::on_modifier_change(key_code, is_down, is_synthetic) {
+                    on_key(meaning);
                 }
                 return CallbackResult::Keep;
             }

@@ -13,6 +13,7 @@ use osd_engine::wake::{WakePhrase, words};
 use osd_engine::wake_cache::TimedWord;
 use osd_engine::wake_gate::{WakeAction, WakeGate, WakeSettings};
 use osd_engine::{EngineInput, SAMPLE_RATE};
+use osd_input::PersonKey;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -25,6 +26,9 @@ const TICK: Duration = Duration::from_millis(250);
 /// The shortest time between two starts of the recogniser after it ended by itself, so a
 /// recogniser that keeps failing does not spin.
 const RESTART_GAP: Duration = Duration::from_millis(500);
+/// How long the talk key must be held on its own to wake the assistant. Option with a
+/// letter types a character; that must not wake it.
+const TALK_HOLD: Duration = Duration::from_millis(400);
 /// How long to wait for the person to answer the Speech Recognition prompt.
 const PERMISSION_WAIT: Duration = Duration::from_secs(120);
 
@@ -69,11 +73,56 @@ struct State {
     /// A wake not yet passed on because the session was not ready (starting, or renewing).
     /// The kept audio from `audio_from` on still holds the request when it is.
     held_wake: Option<HeldWake>,
+    talk_key: TalkKey,
+    /// Where the kept audio stood when the talk key went down: the request starts there.
+    talk_key_audio: Duration,
 }
 
 struct HeldWake {
     audio_from: Duration,
     said_before: String,
+}
+
+/// The talk key: held on its own for [`TALK_HOLD`], it wakes the assistant once. Letting
+/// go does not send it to sleep, so the reply is not cut off; the quiet time or "go to
+/// sleep" ends the conversation as after the name.
+#[derive(Debug, Default)]
+struct TalkKey {
+    /// When the key went down, while it is held and nothing else was pressed.
+    down_since: Option<Instant>,
+    /// A hold long enough was let go before the wake thread looked: it still counts.
+    is_due: bool,
+}
+
+impl TalkKey {
+    fn down(&mut self, now: Instant) {
+        self.down_since = Some(now);
+    }
+
+    fn up(&mut self, now: Instant) {
+        if self.down_since.is_some_and(|since| now.saturating_duration_since(since) >= TALK_HOLD) {
+            self.is_due = true;
+        }
+        self.down_since = None;
+    }
+
+    /// Another key while the talk key is held: the person is typing a character.
+    fn other_key(&mut self) {
+        self.down_since = None;
+    }
+
+    /// True once per hold, when the key has been held long enough.
+    fn is_held_long_enough(&mut self, now: Instant) -> bool {
+        if std::mem::take(&mut self.is_due) {
+            return true;
+        }
+        let is_long_enough =
+            self.down_since.is_some_and(|since| now.saturating_duration_since(since) >= TALK_HOLD);
+        if is_long_enough {
+            self.down_since = None;
+        }
+        is_long_enough
+    }
 }
 
 /// What a step of the wake thread did.
@@ -94,6 +143,8 @@ pub(super) struct WakeListener {
     signals: mpsc::Sender<Signal>,
     /// For the chime; `None` when there is to be no chime.
     playback: Option<Playback>,
+    /// True with `--talk-key`: holding right Option wakes the assistant.
+    is_talk_key_on: bool,
 }
 
 impl WakeListener {
@@ -108,6 +159,7 @@ impl WakeListener {
         work: mpsc::Sender<Work>,
         signals: mpsc::Sender<Signal>,
         playback: Option<Playback>,
+        is_talk_key_on: bool,
     ) -> anyhow::Result<Arc<Self>> {
         let (events, event_queue) = mpsc::channel();
         let speech = LocalSpeech::start(SAMPLE_RATE, STANDARD_LANGUAGE, move |recognition, event| {
@@ -120,6 +172,8 @@ impl WakeListener {
                 gate: WakeGate::new(phrase, WakeSettings::default()),
                 ring: AudioRing::new(SAMPLE_RATE, KEPT_AUDIO),
                 held_wake: None,
+                talk_key: TalkKey::default(),
+                talk_key_audio: Duration::ZERO,
             })),
             speech: Arc::new(speech),
             shared,
@@ -127,6 +181,7 @@ impl WakeListener {
             work,
             signals,
             playback,
+            is_talk_key_on,
         });
         session_log::record("wake", "asleep until the name is heard");
         let thread_listener = Arc::clone(&listener);
@@ -143,6 +198,22 @@ impl WakeListener {
         let is_open = state.gate.is_awake() && state.held_wake.is_none();
         if let Some(input) = live_audio(is_open, self.is_ready.load(Ordering::SeqCst), samples) {
             self.shared.send(input);
+        }
+    }
+
+    /// Takes a key the person pressed, for the talk key.
+    pub(super) fn on_key(&self, key: PersonKey) {
+        let now = Instant::now();
+        let mut state = self.lock();
+        match key {
+            PersonKey::TalkKeyDown if self.is_talk_key_on => {
+                state.talk_key.down(now);
+                state.talk_key_audio = state.ring.heard();
+            }
+            PersonKey::TalkKeyDown => {}
+            PersonKey::TalkKeyUp => state.talk_key.up(now),
+            // Option with a letter or a click (Option-drag) is not a call.
+            PersonKey::Pressed | PersonKey::Stop | PersonKey::Clicked => state.talk_key.other_key(),
         }
     }
 
@@ -181,7 +252,16 @@ impl WakeListener {
                     }
                     None => None,
                 };
-                let action = action.or_else(|| state.gate.tick(now));
+                let action = action
+                    .or_else(|| {
+                        let from = state.talk_key_audio;
+                        let is_held = state.talk_key.is_held_long_enough(Instant::now());
+                        is_held
+                            .then(|| state.gate.wake_now(now))
+                            .flatten()
+                            .map(|wake| from_key_down(wake, from))
+                    })
+                    .or_else(|| state.gate.tick(now));
                 self.apply(&mut state, action)
             };
             self.after(outcome);
@@ -259,6 +339,17 @@ impl WakeListener {
     }
 }
 
+/// A wake by the talk key sends the audio from when the key went down: people start
+/// talking as they press it, before the hold is long enough.
+fn from_key_down(wake: WakeAction, key_down: Duration) -> WakeAction {
+    match wake {
+        WakeAction::Wake { audio_from, said_before } => {
+            WakeAction::Wake { audio_from: audio_from.min(key_down), said_before }
+        }
+        WakeAction::Sleep => WakeAction::Sleep,
+    }
+}
+
 /// What live microphone audio becomes: sent only while awake and once the session is ready.
 fn live_audio(is_awake: bool, is_ready: bool, samples: Vec<i16>) -> Option<EngineInput> {
     (is_awake && is_ready).then_some(EngineInput::Audio(samples))
@@ -303,6 +394,129 @@ fn chime(is_rising: bool, rate: u32) -> Vec<i16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_enough_hold_let_go_before_the_next_look_still_wakes() {
+        let start = Instant::now();
+        let mut key = TalkKey::default();
+        key.down(start);
+        key.up(start + TALK_HOLD + Duration::from_millis(50));
+        assert!(key.is_held_long_enough(start + TALK_HOLD + Duration::from_millis(100)));
+        assert!(!key.is_held_long_enough(start + TALK_HOLD + Duration::from_millis(200)), "once");
+    }
+
+    #[test]
+    fn a_short_hold_let_go_does_not_count_later() {
+        let start = Instant::now();
+        let mut key = TalkKey::default();
+        key.down(start);
+        key.up(start + Duration::from_millis(100));
+        assert!(!key.is_held_long_enough(start + Duration::from_millis(400)));
+    }
+
+    #[test]
+    fn a_talk_key_wake_sends_the_audio_from_the_key_going_down() {
+        let wake = WakeAction::Wake { audio_from: Duration::from_millis(5600), said_before: String::new() };
+        assert_eq!(
+            from_key_down(wake, Duration::from_millis(5000)),
+            WakeAction::Wake { audio_from: Duration::from_millis(5000), said_before: String::new() }
+        );
+        assert_eq!(from_key_down(WakeAction::Sleep, Duration::ZERO), WakeAction::Sleep);
+    }
+
+    #[test]
+    fn holding_the_talk_key_long_enough_wakes_once() {
+        let start = Instant::now();
+        let mut key = TalkKey::default();
+        key.down(start);
+        assert!(!key.is_held_long_enough(start + Duration::from_millis(249)));
+        assert!(key.is_held_long_enough(start + TALK_HOLD));
+        assert!(!key.is_held_long_enough(start + Duration::from_secs(5)), "once per hold");
+    }
+
+    #[test]
+    fn a_short_tap_or_option_with_a_letter_does_not_wake() {
+        let start = Instant::now();
+        let mut key = TalkKey::default();
+        key.down(start);
+        key.up(start);
+        assert!(!key.is_held_long_enough(start + Duration::from_secs(1)));
+        key.down(start);
+        key.other_key();
+        assert!(!key.is_held_long_enough(start + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_new_hold_after_letting_go_wakes_again() {
+        let start = Instant::now();
+        let mut key = TalkKey::default();
+        key.down(start);
+        assert!(key.is_held_long_enough(start + TALK_HOLD));
+        key.up(start);
+        let again = start + Duration::from_secs(3);
+        key.down(again);
+        assert!(key.is_held_long_enough(again + TALK_HOLD));
+    }
+
+    #[test]
+    fn nothing_held_never_wakes() {
+        let mut key = TalkKey::default();
+        assert!(!key.is_held_long_enough(Instant::now()));
+        key.up(Instant::now());
+        key.other_key();
+        assert!(!key.is_held_long_enough(Instant::now() + Duration::from_secs(9)));
+    }
+
+    #[test]
+    fn a_second_down_without_an_up_restarts_the_hold() {
+        let start = Instant::now();
+        let mut key = TalkKey::default();
+        key.down(start);
+        let again = start + Duration::from_millis(200);
+        key.down(again);
+        assert!(!key.is_held_long_enough(start + TALK_HOLD));
+        assert!(key.is_held_long_enough(again + TALK_HOLD));
+    }
+
+    #[test]
+    fn an_up_without_a_down_does_not_arm_the_key() {
+        let start = Instant::now();
+        let mut key = TalkKey::default();
+        key.up(start);
+        assert!(!key.is_held_long_enough(start + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn another_key_after_the_hold_already_woke_changes_nothing_and_a_new_hold_still_wakes() {
+        let start = Instant::now();
+        let mut key = TalkKey::default();
+        key.down(start);
+        assert!(key.is_held_long_enough(start + TALK_HOLD));
+        key.other_key();
+        assert!(!key.is_held_long_enough(start + Duration::from_secs(2)));
+        key.up(start);
+        let again = start + Duration::from_secs(3);
+        key.down(again);
+        assert!(key.is_held_long_enough(again + TALK_HOLD));
+    }
+
+    #[test]
+    fn a_hold_one_nanosecond_short_does_not_wake_and_is_not_spent() {
+        let start = Instant::now();
+        let mut key = TalkKey::default();
+        key.down(start);
+        assert!(!key.is_held_long_enough(start + TALK_HOLD - Duration::from_nanos(1)));
+        assert!(key.is_held_long_enough(start + TALK_HOLD));
+    }
+
+    #[test]
+    fn a_check_earlier_than_the_key_down_never_wakes() {
+        let start = Instant::now() + Duration::from_secs(10);
+        let mut key = TalkKey::default();
+        key.down(start);
+        assert!(!key.is_held_long_enough(start - Duration::from_secs(5)));
+        assert!(key.is_held_long_enough(start + TALK_HOLD), "the early check must not spend the hold");
+    }
 
     #[test]
     fn live_audio_reaches_the_model_only_while_awake_and_ready() {
