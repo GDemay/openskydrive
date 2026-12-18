@@ -93,13 +93,13 @@ pub fn parse_response(
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|item| item["type"].as_str() == Some("message"))
         .filter_map(|item| item["content"].as_array())
         .flatten()
+        .filter(|part| part["type"].as_str() == Some("output_text"))
         .filter_map(|part| part["text"].as_str())
         .collect();
-    let (start, end) = text.find('{').zip(text.rfind('}')).ok_or(LocateError::Unreadable)?;
-    let answer: Value = serde_json::from_str(text.get(start..=end).ok_or(LocateError::Unreadable)?)
-        .map_err(|_| LocateError::Unreadable)?;
+    let answer = last_json_object(&text).ok_or(LocateError::Unreadable)?;
     let position = |value: &Value| -> Option<(u32, u32)> {
         let pair = value.as_array().filter(|pair| pair.len() == 2)?;
         let (x, y) = (pair[0].as_f64()?, pair[1].as_f64()?);
@@ -109,6 +109,26 @@ pub fn parse_response(
         is_inside.then_some((x as u32, y as u32))
     };
     Ok((1..=count).map(|number| position(&answer[number.to_string()])).collect())
+}
+
+/// Returns the last complete top-level JSON object in `text`, ignoring stray braces in
+/// surrounding prose and skipping nested objects inside one that already parsed.
+fn last_json_object(text: &str) -> Option<Value> {
+    let mut last = None;
+    let mut cursor = 0;
+    while let Some(offset) = text[cursor..].find('{') {
+        let start = cursor + offset;
+        let mut stream = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
+        if let Some(Ok(value)) = stream.next()
+            && value.is_object()
+        {
+            cursor = start + stream.byte_offset().max(1);
+            last = Some(value);
+        } else {
+            cursor = start + 1;
+        }
+    }
+    last
 }
 
 /// Writes the result of a lookup as a note for the voice model.
@@ -266,5 +286,73 @@ mod tests {
     fn the_note_lists_found_and_missing_targets() {
         let note = describe(&["a".to_owned(), "b".to_owned()], &[Some((1, 2)), None]);
         assert_eq!(note, "Found \"a\" at 1,2. Not found: \"b\". ");
+    }
+
+    #[test]
+    fn reasoning_and_refusal_text_are_ignored() {
+        let body = json!({
+            "output": [
+                { "type": "reasoning", "content": [{ "type": "reasoning_text", "text": "maybe {\"1\":[1,2]}" }] },
+                { "type": "message", "content": [
+                    { "type": "refusal", "text": "{\"1\":[3,4]}" },
+                    { "type": "output_text", "text": "{\"1\":[500,600]}" },
+                    { "type": "refusal", "text": "{\"1\":[7,8]}" }
+                ] },
+                { "type": "reasoning", "content": [{ "type": "output_text", "text": "{\"1\":[9,9]}" }] }
+            ]
+        });
+        assert_eq!(parse_response(&body, 1, 1280, 828).ok(), Some(vec![Some((500, 600))]));
+
+        let only_reasoning = json!({
+            "output": [
+                { "type": "reasoning", "content": [
+                    { "type": "reasoning_text", "text": "{\"1\":[1,2]}" },
+                    { "type": "output_text", "text": "{\"1\":[9,9]}" }
+                ] },
+                { "type": "message", "content": [
+                    { "type": "refusal", "refusal": "cannot" },
+                    { "type": "refusal", "text": "{\"1\":[7,8]}" }
+                ] }
+            ]
+        });
+        assert!(matches!(parse_response(&only_reasoning, 1, 1280, 828), Err(LocateError::Unreadable)));
+    }
+
+    #[test]
+    fn stray_braces_in_prose_and_nested_objects_do_not_break_parsing() {
+        assert_eq!(
+            parse_response(&response("The {Save} button is at {\"1\":[100,200]}."), 1, 1280, 828).ok(),
+            Some(vec![Some((100, 200))])
+        );
+        assert_eq!(
+            parse_response(&response("{\"1\":[100,200]} (format {x, y})"), 1, 1280, 828).ok(),
+            Some(vec![Some((100, 200))])
+        );
+        assert_eq!(
+            parse_response(&response("é{保存} {\"1\":[5,6]} 🎉"), 1, 1280, 828).ok(),
+            Some(vec![Some((5, 6))])
+        );
+        assert_eq!(
+            parse_response(&response("{\"1\":\"a{b}c\",\"2\":[3,4]}"), 2, 1280, 828).ok(),
+            Some(vec![None, Some((3, 4))])
+        );
+        assert_eq!(
+            parse_response(&response("{\"1\":{\"nested\":[1,2]},\"2\":[3,4]}"), 2, 1280, 828).ok(),
+            Some(vec![None, Some((3, 4))])
+        );
+        assert_eq!(
+            parse_response(&response("first {\"1\":[1,2]}, actually {\"1\":[30,40]}"), 1, 1280, 828).ok(),
+            Some(vec![Some((30, 40))])
+        );
+        let split_parts = json!({
+            "output": [{
+                "type": "message",
+                "content": [
+                    { "type": "output_text", "text": "{\"1\":" },
+                    { "type": "output_text", "text": "[7,8]}" }
+                ]
+            }]
+        });
+        assert_eq!(parse_response(&split_parts, 1, 1280, 828).ok(), Some(vec![Some((7, 8))]));
     }
 }

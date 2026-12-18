@@ -3,14 +3,14 @@
 use crate::protocol::SessionSettings;
 use crate::session::Session;
 use crate::{EngineError, EngineEvent, EngineInput};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::Value;
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 /// The service endpoint. The model name is appended as a query parameter.
 const ENDPOINT: &str = "wss://api.openai.com/v1/realtime";
@@ -82,8 +82,19 @@ pub async fn run(
 
 /// How long the service may take to answer the connection, and then to accept the session.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long sending one message may wait before the connection is treated as stalled.
+const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a courtesy close frame may wait before dropping the connection.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long past its planned length a busy session may run before it is renewed anyway.
 const RENEWAL_GRACE: Duration = Duration::from_secs(4 * 60);
+
+#[derive(Debug, Clone, Copy)]
+struct Timeouts {
+    ready: Duration,
+    send: Duration,
+    close: Duration,
+}
 
 /// Runs one session and says why it ended. `inputs` is borrowed, so the caller can start
 /// another session on the same channel afterwards. Each event is passed to `on_event`, in
@@ -118,21 +129,43 @@ pub async fn run_session(
         .await
         .map_err(|_| EngineError::Connection("the service did not answer in time".to_owned()))?
         .map_err(|error| EngineError::Connection(error.to_string()))?;
+    drive_session(
+        socket,
+        config.settings,
+        config.max_session,
+        Timeouts { ready: SETUP_TIMEOUT, send: SEND_TIMEOUT, close: CLOSE_TIMEOUT },
+        inputs,
+        on_event,
+    )
+    .await
+}
+
+async fn drive_session<S>(
+    socket: S,
+    settings: SessionSettings,
+    max_session: Option<Duration>,
+    timeouts: Timeouts,
+    inputs: &mut UnboundedReceiver<EngineInput>,
+    on_event: &mut (dyn FnMut(EngineEvent) -> bool + Send),
+) -> Result<SessionEnd, EngineError>
+where
+    S: Sink<Message, Error = WsError> + Stream<Item = Result<Message, WsError>> + Unpin,
+{
     let (mut writer, mut reader) = socket.split();
-    let mut session = Session::new(config.settings);
+    let mut session = Session::new(settings);
     let time_limit = async {
-        match config.max_session {
+        match max_session {
             Some(limit) => tokio::time::sleep(limit).await,
             None => std::future::pending().await,
         }
     };
     let hard_limit = async {
-        match config.max_session {
+        match max_session {
             Some(limit) => tokio::time::sleep(limit + RENEWAL_GRACE).await,
             None => std::future::pending().await,
         }
     };
-    let ready_deadline = tokio::time::sleep(SETUP_TIMEOUT);
+    let ready_deadline = tokio::time::sleep(timeouts.ready);
     tokio::pin!(time_limit, hard_limit, ready_deadline);
     let mut is_ready = false;
     let mut is_renewal_due = false;
@@ -169,9 +202,11 @@ pub async fn run_session(
             },
         };
         for message in outgoing {
-            writer
-                .send(Message::Text(message.to_string().into()))
+            tokio::time::timeout(timeouts.send, writer.send(Message::Text(message.to_string().into())))
                 .await
+                .map_err(|_| {
+                    EngineError::Connection("the service did not accept a message in time".to_owned())
+                })?
                 .map_err(|error| EngineError::Connection(error.to_string()))?;
         }
         // Renewing in the middle of a reply or a batch would cut it off.
@@ -180,7 +215,7 @@ pub async fn run_session(
         }
     };
     // Closing is a courtesy; the session is over either way.
-    let _ = writer.close().await;
+    let _ = tokio::time::timeout(timeouts.close, writer.close()).await;
     Ok(end)
 }
 
@@ -194,5 +229,149 @@ mod tests {
         assert_eq!(key.0, "sk-test-123456789");
         assert_eq!(format!("{key:?}"), "ApiKey(redacted)");
         assert!(ApiKey::new("  ").is_empty());
+    }
+
+    use std::collections::VecDeque;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+
+    struct FakeSocket {
+        incoming: VecDeque<Result<Message, WsError>>,
+        sent: Arc<Mutex<Vec<Message>>>,
+        stall_ready: bool,
+        stall_flush: bool,
+        stall_close: bool,
+    }
+
+    impl FakeSocket {
+        fn new(incoming: Vec<Message>) -> (Self, Arc<Mutex<Vec<Message>>>) {
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let socket = Self {
+                incoming: incoming.into_iter().map(Ok).collect(),
+                sent: Arc::clone(&sent),
+                stall_ready: false,
+                stall_flush: false,
+                stall_close: false,
+            };
+            (socket, sent)
+        }
+    }
+
+    impl Stream for FakeSocket {
+        type Item = Result<Message, WsError>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            match self.incoming.pop_front() {
+                Some(item) => Poll::Ready(Some(item)),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    impl Sink<Message> for FakeSocket {
+        type Error = WsError;
+
+        fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            if self.stall_ready { Poll::Pending } else { Poll::Ready(Ok(())) }
+        }
+
+        fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            self.sent.lock().expect("sent lock").push(item);
+            Ok(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            if self.stall_flush { Poll::Pending } else { Poll::Ready(Ok(())) }
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            if self.stall_close { Poll::Pending } else { Poll::Ready(Ok(())) }
+        }
+    }
+
+    fn settings() -> SessionSettings {
+        SessionSettings { instructions: "test".to_owned(), voice: "marin".to_owned() }
+    }
+
+    #[tokio::test]
+    async fn stalled_send_times_out_instead_of_hanging() {
+        for (stall_ready, stall_flush) in [(true, false), (false, true)] {
+            let (mut socket, _) =
+                FakeSocket::new(vec![Message::Text(r#"{"type":"session.created"}"#.into())]);
+            socket.stall_ready = stall_ready;
+            socket.stall_flush = stall_flush;
+            let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut on_event = |_| true;
+            let timeouts = Timeouts {
+                ready: Duration::from_secs(5),
+                send: Duration::ZERO,
+                close: Duration::from_secs(5),
+            };
+            let outcome = drive_session(socket, settings(), None, timeouts, &mut rx, &mut on_event).await;
+            match outcome {
+                Err(EngineError::Connection(message)) => {
+                    assert_eq!(message, "the service did not accept a message in time");
+                }
+                other => {
+                    panic!("expected send timeout (ready={stall_ready}, flush={stall_flush}), got {other:?}")
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_close_returns_the_session_end_reason() {
+        let timeouts =
+            Timeouts { ready: Duration::from_secs(5), send: Duration::from_secs(5), close: Duration::ZERO };
+
+        let (mut socket, _) = FakeSocket::new(vec![]);
+        socket.stall_close = true;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(tx);
+        let mut on_event = |_| true;
+        let end = drive_session(socket, settings(), None, timeouts, &mut rx, &mut on_event).await;
+        assert_eq!(end.ok(), Some(SessionEnd::InputsClosed));
+
+        let (mut socket, _) = FakeSocket::new(vec![Message::Close(None)]);
+        socket.stall_close = true;
+        let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut on_event = |_| true;
+        let end = drive_session(socket, settings(), None, timeouts, &mut rx, &mut on_event).await;
+        assert_eq!(end.ok(), Some(SessionEnd::ServerClosed));
+
+        let (mut socket, _) = FakeSocket::new(vec![]);
+        socket.stall_close = true;
+        let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut on_event = |_| true;
+        let end =
+            drive_session(socket, settings(), Some(Duration::ZERO), timeouts, &mut rx, &mut on_event).await;
+        assert_eq!(end.ok(), Some(SessionEnd::TimeLimit));
+    }
+
+    #[tokio::test]
+    async fn healthy_send_and_close_complete_handshake() {
+        let (socket, sent) = FakeSocket::new(vec![
+            Message::Text(r#"{"type":"session.created"}"#.into()),
+            Message::Text(r#"{"type":"session.updated"}"#.into()),
+            Message::Close(None),
+        ]);
+        let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut events = Vec::new();
+        let mut on_event = |event| {
+            events.push(event);
+            true
+        };
+        let timeouts = Timeouts {
+            ready: Duration::from_secs(5),
+            send: Duration::from_secs(5),
+            close: Duration::from_secs(5),
+        };
+        let end = drive_session(socket, settings(), None, timeouts, &mut rx, &mut on_event).await;
+        assert_eq!(end.ok(), Some(SessionEnd::ServerClosed));
+        assert_eq!(events, vec![EngineEvent::Ready]);
+        let sent = sent.lock().expect("sent lock");
+        assert_eq!(sent.len(), 1);
+        assert!(matches!(&sent[0], Message::Text(text) if text.contains("session.update")));
     }
 }
