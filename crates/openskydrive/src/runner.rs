@@ -299,31 +299,7 @@ impl Worker {
     }
 
     fn run_lines(&self) -> bool {
-        for line in std::io::stdin().lock().lines() {
-            let line = match line {
-                Ok(line) => line,
-                Err(error) => {
-                    tracing::error!(%error, "could not read standard input");
-                    return false;
-                }
-            };
-            if line.trim().is_empty() {
-                continue;
-            }
-            let command = match parse_line(&line) {
-                Ok(Command::Stop) => return true,
-                Ok(command) => command,
-                Err(error) => {
-                    tracing::error!(%error, line, "stopped: invalid command");
-                    return false;
-                }
-            };
-            if let Err(error) = self.execute(&command) {
-                tracing::error!(%error, line, "stopped: command failed");
-                return false;
-            }
-        }
-        true
+        execute_lines(std::io::stdin().lock(), |command| self.execute(command))
     }
 
     fn execute(&self, command: &Command) -> Result<(), InputError> {
@@ -399,5 +375,124 @@ impl Worker {
         if let Some(point) = target {
             self.overlay.set_cursor(point);
         }
+    }
+}
+
+/// Reads commands from `reader` line by line and passes each to `execute`, stopping on the
+/// first error or `stop`. Failed and invalid lines are redacted before logging so typed text
+/// and unrecognised lines never appear in logs.
+fn execute_lines<R, F>(reader: R, mut execute: F) -> bool
+where
+    R: BufRead,
+    F: FnMut(&Command) -> Result<(), InputError>,
+{
+    for line in reader.lines() {
+        let line = match line {
+            Ok(line) => line,
+            Err(error) => {
+                tracing::error!(%error, "could not read standard input");
+                return false;
+            }
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let command = match parse_line(&line) {
+            Ok(Command::Stop) => return true,
+            Ok(command) => command,
+            Err(error) => {
+                // `UnknownCommand` echoes the first word of the line, which can be a stray
+                // line of private text.
+                let reason = match &error {
+                    osd_command::ParseError::UnknownCommand(_) => "Unsupported command.".to_owned(),
+                    other => other.to_string(),
+                };
+                tracing::error!(error = %reason, line = %crate::batch::loggable(&line), "stopped: invalid command");
+                return false;
+            }
+        };
+        if let Err(error) = execute(&command) {
+            tracing::error!(%error, line = %crate::batch::loggable(&line), "stopped: command failed");
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[derive(Clone, Default)]
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture(input: &str, execute: impl FnMut(&Command) -> Result<(), InputError>) -> (bool, String) {
+        let writer = SharedWriter::default();
+        let sink = writer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || sink.clone())
+            .finish();
+        let ok = tracing::subscriber::with_default(subscriber, || execute_lines(input.as_bytes(), execute));
+        let logged = String::from_utf8(writer.0.lock().expect("log lock").clone()).expect("utf-8 logs");
+        (ok, logged)
+    }
+
+    #[test]
+    fn failed_text_command_is_logged_only_as_a_length() {
+        let mut ran = 0;
+        let (ok, logged) = capture("text hunter2-secret\nclick 1,2\n", |_| {
+            ran += 1;
+            Err(InputError::ProtectedApp("1Password".to_owned()))
+        });
+        assert!(!ok);
+        assert_eq!(ran, 1);
+        assert!(!logged.contains("hunter2"), "secret leaked: {logged}");
+        assert!(logged.contains("text <14 characters>"), "{logged}");
+        assert!(logged.contains("1Password"), "{logged}");
+    }
+
+    #[test]
+    fn invalid_line_and_unknown_command_are_redacted() {
+        let (ok, logged) = capture("hunter2 my secret pin\n", |_| Ok(()));
+        assert!(!ok);
+        assert!(!logged.contains("hunter2"), "first word leaked: {logged}");
+        assert!(!logged.contains("secret"), "rest leaked: {logged}");
+        assert!(logged.contains("<not a command, 21 characters>"), "{logged}");
+        assert!(logged.contains("Unsupported command."), "{logged}");
+
+        let (ok, logged) = capture("text\n", |_| Ok(()));
+        assert!(!ok);
+        assert!(logged.contains("Usage: text TEXT"), "{logged}");
+        assert!(logged.contains("<not a command, 4 characters>"), "{logged}");
+    }
+
+    #[test]
+    fn non_text_failure_keeps_the_command_and_stop_ends_cleanly() {
+        let (ok, logged) = capture("click 10,20\n", |_| Err(InputError::Cancelled));
+        assert!(!ok);
+        assert!(logged.contains("click 10,20"), "{logged}");
+
+        let mut ran = 0;
+        let (ok, logged) = capture("\nclick 1,2\nstop\ntext never\n", |_| {
+            ran += 1;
+            Ok(())
+        });
+        assert!(ok);
+        assert_eq!(ran, 1);
+        assert!(logged.is_empty(), "{logged}");
     }
 }
