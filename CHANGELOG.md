@@ -34,6 +34,8 @@ Nothing has been released yet. This is what the first release, 0.1.0, will conta
   `--wake-phrase`). Speech is recognised on this Mac, nothing is sent while it sleeps,
   and the words said just before the name go with the request. It goes back to sleep
   after 20 quiet seconds or "go to sleep" (#23, built on #17, #18, #20, #21).
+- **Push-to-talk:** with `--wake-word --talk-key`, holding the right Option key wakes the
+  assistant without saying its name (#24).
 
 ### Changed
 - **The result picture waits for a still screen** instead of a fixed delay (#11).
