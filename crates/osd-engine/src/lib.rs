@@ -52,6 +52,12 @@ pub enum EngineInput {
     Reply,
     /// Remove a piece of microphone audio from the conversation, because it was only noise.
     Discard(String),
+    /// Words the person said, given as text because they were heard before the microphone
+    /// went to the model. No reply is requested: that comes when they stop speaking.
+    Words(String),
+    /// Forget microphone audio sent but not yet taken into the conversation, because the
+    /// assistant went to sleep in the middle of it.
+    ClearAudio,
 }
 
 /// Something the engine tells the app.

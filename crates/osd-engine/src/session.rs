@@ -111,6 +111,12 @@ impl Session {
                 self.is_sound_unanswered = false;
                 vec![protocol::delete_item(&item_id)]
             }
+            EngineInput::Words(text) => vec![protocol::text_item(&text)],
+            EngineInput::ClearAudio => {
+                // The speech that was cleared can never be answered.
+                self.is_sound_unanswered = false;
+                vec![protocol::audio_clear()]
+            }
             EngineInput::Cancel => {
                 self.is_reply_owed = false;
                 self.is_reply_owed_to_person = false;
@@ -272,6 +278,54 @@ mod tests {
     }
 
     const CALL_STARTED: &str = r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"i1","call_id":"c1","name":"act"}}"#;
+
+    #[test]
+    fn words_heard_before_a_wake_go_in_as_the_persons_text_without_a_reply() {
+        let mut session = session();
+        let messages = session.outgoing(EngineInput::Words("open the mail".to_owned()));
+        assert_eq!(types(&messages), vec!["conversation.item.create"]);
+        assert_eq!(messages[0]["item"]["role"], "user");
+        assert_eq!(messages[0]["item"]["content"][0]["text"], "open the mail");
+    }
+
+    #[test]
+    fn going_to_sleep_clears_the_audio_not_yet_taken_in() {
+        let mut session = session();
+        assert_eq!(types(&session.outgoing(EngineInput::ClearAudio)), vec!["input_audio_buffer.clear"]);
+    }
+
+    #[test]
+    fn words_heard_before_a_wake_keep_their_text_exactly_and_leave_the_session_idle() {
+        let mut session = fresh_session();
+        let text = "say \"hi\"\nthen \u{e9}";
+        let messages = session.outgoing(EngineInput::Words(text.to_owned()));
+        assert_eq!(messages[0]["item"]["content"][0]["text"], text);
+        assert!(!session.is_busy());
+    }
+
+    #[test]
+    fn empty_words_still_make_one_item_and_no_reply() {
+        let mut session = fresh_session();
+        let messages = session.outgoing(EngineInput::Words(String::new()));
+        assert_eq!(types(&messages), vec!["conversation.item.create"]);
+    }
+
+    #[test]
+    fn clearing_audio_twice_sends_a_clear_each_time_and_nothing_else() {
+        let mut session = fresh_session();
+        for _ in 0..2 {
+            assert_eq!(types(&session.outgoing(EngineInput::ClearAudio)), vec!["input_audio_buffer.clear"]);
+        }
+    }
+
+    #[test]
+    fn going_to_sleep_in_the_middle_of_speech_leaves_the_session_not_busy() {
+        let mut session = fresh_session();
+        session.incoming(r#"{"type":"input_audio_buffer.speech_started"}"#);
+        assert!(session.is_busy());
+        session.outgoing(EngineInput::ClearAudio);
+        assert!(!session.is_busy(), "the cleared speech can never be answered");
+    }
 
     #[test]
     fn configures_the_session_then_reports_ready() {
