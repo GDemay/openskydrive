@@ -127,8 +127,16 @@ impl Shared {
 /// # Errors
 /// Returns an error when a permission, the API key, the screen or an audio device is missing.
 pub fn run(options: StartOptions) -> anyhow::Result<()> {
-    let mtm = MainThreadMarker::new().context("the session must be started on the main thread")?;
     let api_key = load_api_key(&options.keychain_service, &options.keychain_account)?;
+    run_with_key(options, api_key)
+}
+
+/// Runs a live session with a key that is already loaded.
+///
+/// # Errors
+/// As [`run`].
+pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()> {
+    let mtm = MainThreadMarker::new().context("the session must be started on the main thread")?;
     if !osd_capture::macos::has_capture_permission() {
         anyhow::bail!("Screen Recording permission is missing; run `openskydrive doctor --request`");
     }
@@ -295,14 +303,23 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reads the API key from the environment, or from the macOS keychain through the system's
-/// own `security` tool, which the keychain already trusts to read the item.
-fn load_api_key(service: &str, account: &str) -> anyhow::Result<ApiKey> {
+/// Reads the API key. The environment comes first. With the default item names, the key
+/// pasted into the app comes next, so that a key entered in setup is the one used. Last is
+/// the keychain item named by `service` and `account`, read through the system's own
+/// `security` tool, which the keychain already trusts to read an item made on the command
+/// line. When an item is named, the app's own key is never used in its place: a mistyped name
+/// must not start a session on another key.
+pub(crate) fn load_api_key(service: &str, account: &str) -> anyhow::Result<ApiKey> {
     if let Ok(key) = std::env::var("OPENAI_API_KEY") {
         let key = ApiKey::new(&key);
         if !key.is_empty() {
             return Ok(key);
         }
+    }
+    let is_default_item =
+        service == crate::DEFAULT_KEYCHAIN_SERVICE && account == crate::DEFAULT_KEYCHAIN_ACCOUNT;
+    if is_default_item && let Some(key) = crate::key_store::load() {
+        return Ok(ApiKey::new(&key));
     }
     let output = Process::new("/usr/bin/security")
         .args(["find-generic-password", "-s", service, "-a", account, "-w"])
@@ -311,7 +328,7 @@ fn load_api_key(service: &str, account: &str) -> anyhow::Result<ApiKey> {
     let key = ApiKey::new(&String::from_utf8_lossy(&output.stdout));
     if !output.status.success() || key.is_empty() {
         anyhow::bail!(
-            "no OpenAI API key: set OPENAI_API_KEY, or store one in the keychain under service `{service}`, account `{account}`"
+            "no OpenAI API key: open the OpenSkyDrive app to set one up, set OPENAI_API_KEY, or store one in the keychain under service `{service}`, account `{account}`"
         );
     }
     Ok(key)
