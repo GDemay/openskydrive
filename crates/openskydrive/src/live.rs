@@ -1367,6 +1367,11 @@ impl Worker {
         if batch::has_pointer_drifted(log.expected_pointer(), before) {
             return Err(batch::MOUSE_MOVED.to_owned());
         }
+        // The frontmost app was checked already; this covers a protected window that is
+        // visible behind or beside it.
+        runner::touched_places(&mut executor, command, self.geometry)
+            .and_then(|places| runner::refuse_protected_window(&places))
+            .map_err(|error| error.to_string())?;
         if let Some(target) = cursor_target(command) {
             self.overlay.set_cursor(target);
         }
