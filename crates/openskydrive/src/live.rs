@@ -261,10 +261,22 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
         is_reply_interrupted: false,
     };
     let is_cursor_shown = !conductor.options.no_cursor;
+    let should_check_for_update = !conductor.options.no_update_check;
     let menu_executor = Arc::clone(&conductor.executor);
     let menu_cancel = Arc::clone(&conductor.shared.cancel);
     std::thread::spawn(move || conductor.run(signal_queue));
 
+    let newer_version = Arc::new(std::sync::OnceLock::new());
+    if should_check_for_update {
+        let newer_version = Arc::clone(&newer_version);
+        // On its own thread: the answer only matters to the menu, and never delays a session.
+        std::thread::spawn(move || {
+            if let Some(version) = osd_engine::update::check(env!("CARGO_PKG_VERSION")) {
+                session_log::record("update", &format!("version {version} is available"));
+                let _ = newer_version.set(version);
+            }
+        });
+    }
     // Held until the app exits: the item leaves the menu bar when dropped.
     let status_item = crate::status_item::install(
         mtm,
@@ -278,6 +290,7 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
                 // The conductor only stops when the process exits.
                 let _ = signals.send(Signal::StopKey);
             }),
+            newer_version,
             on_quit: Box::new(move || {
                 IS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
                 menu_cancel.store(true, Ordering::SeqCst);
