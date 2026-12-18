@@ -281,12 +281,13 @@ fn accept_key(text: &str) -> Result<ApiKey, String> {
 
 /// The arguments for the copy started by Reopen: the ones this copy was given, so the start
 /// options are kept, marked as coming back from setup. A request to ask for the key again
-/// is dropped: the key was just given.
+/// is dropped: the key was just given. Global options before `open`, such as the ones
+/// `scripts/osd` adds, are kept with it.
 pub fn reopen_arguments(given: &[String]) -> Vec<String> {
     let mut arguments: Vec<String> =
         given.iter().filter(|argument| argument.as_str() != "--ask-for-key").cloned().collect();
     // A bare launch from Finder, or `setup`, has no `open` to carry the options.
-    if !matches!(arguments.first().map(String::as_str), Some("open")) {
+    if !arguments.iter().any(|argument| argument == "open") {
         arguments = vec!["open".to_owned()];
     }
     if !arguments.iter().any(|argument| argument == "--after-setup") {
@@ -406,33 +407,28 @@ pub fn failure_text(reason: &str) -> String {
     )
 }
 
-/// How long the failing thread waits for the dialog to come up before it gives up on it.
-const DIALOG_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Shows why the session ended, then ends the process. Called on the thread that failed: the
-/// dialog goes to the main thread, and if that does not take it in time, the process ends
-/// without it.
+/// Has a separate copy of this app show why the session ended. The failing process then
+/// ends at once, as it would from a terminal, so nothing keeps listening or acting behind
+/// the dialog. The reason goes as an argument: no shell is involved.
 fn show_session_failure(reason: String) {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let is_shown = Arc::new(AtomicBool::new(false));
-    let shown = Arc::clone(&is_shown);
-    dispatch2::DispatchQueue::main().exec_async(move || {
-        shown.store(true, Ordering::SeqCst);
-        if let Some(mtm) = MainThreadMarker::new() {
-            let app = NSApplication::sharedApplication(mtm);
-            come_forward(mtm, &app);
-            alert(mtm, "OpenSkyDrive stopped", &failure_text(&reason), &["Quit"]).runModal();
-        }
-        std::process::exit(1);
-    });
-    let started = std::time::Instant::now();
-    while !is_shown.load(Ordering::SeqCst) {
-        if started.elapsed() >= DIALOG_WAIT {
-            std::process::exit(1);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+    let started = std::env::current_exe()
+        .and_then(|app| std::process::Command::new(app).args(["failure-dialog", &reason]).spawn());
+    if let Err(error) = started {
+        tracing::error!(%error, "could not show why the session ended");
     }
+}
+
+/// Shows why a session ended, until the person clicks Quit. Run by the copy that
+/// [`show_session_failure`] starts.
+///
+/// # Errors
+/// Returns an error when not on the main thread.
+pub fn show_failure_dialog(reason: &str) -> anyhow::Result<()> {
+    let mtm = MainThreadMarker::new().context("the dialog must be shown on the main thread")?;
+    let app = NSApplication::sharedApplication(mtm);
+    come_forward(mtm, &app);
+    alert(mtm, "OpenSkyDrive stopped", &failure_text(reason), &["Quit"]).runModal();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -467,6 +463,24 @@ mod tests {
         assert_eq!(reopen_arguments(&strings(&["setup"])), strings(&["open", "--after-setup"]));
         // Finder can pass a process serial number argument on older systems.
         assert_eq!(reopen_arguments(&strings(&["-psn_0_12345"])), strings(&["open", "--after-setup"]));
+    }
+
+    #[test]
+    fn reopen_keeps_the_options_scripts_osd_puts_before_open() {
+        let given = strings(&["--working-dir", "/p", "--launch-id", "abc", "open", "--voice", "cedar"]);
+        assert_eq!(
+            reopen_arguments(&given),
+            strings(&[
+                "--working-dir",
+                "/p",
+                "--launch-id",
+                "abc",
+                "open",
+                "--voice",
+                "cedar",
+                "--after-setup"
+            ])
+        );
     }
 
     #[test]
