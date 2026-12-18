@@ -52,11 +52,13 @@ pub fn run(snapshots: Option<PathBuf>) -> anyhow::Result<()> {
 fn play(overlay: OverlayHandle, centre: Point, snapshots: Option<&std::path::Path>) {
     overlay.set_cursor(centre);
     for (mood, name) in MOODS {
-        label(overlay, centre, name);
         overlay.set_cursor_mood(mood);
+        // Drawn after the mood starts on purpose: a drawing must not stop the cursor's movement.
+        label(overlay, centre, name);
         std::thread::sleep(MOOD_TIME);
         // Two moments of the same mood, so its movement can be told from the pictures.
         snapshot(overlay, snapshots, &format!("{name}-1"));
+        std::thread::sleep(Duration::from_millis(130));
         snapshot(overlay, snapshots, &format!("{name}-2"));
     }
     // A round trip with a click at every stop, then the cursor is switched off and on.
