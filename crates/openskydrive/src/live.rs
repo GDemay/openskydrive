@@ -8,6 +8,8 @@
 //! goes up. Each batch of commands belongs to the turn in which it began, and work from an
 //! earlier turn is never executed.
 
+mod wake_listener;
+
 use crate::StartOptions;
 use crate::batch::{self, CallLog};
 use crate::doctor::{MicrophoneAccess, microphone_access};
@@ -33,7 +35,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::process::Command as Process;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -87,6 +89,8 @@ enum Signal {
     Reconnecting,
     /// The words of a piece of speech heard during a pause did not arrive in time.
     WordsOverdue(String),
+    /// The assistant went to sleep (`--wake-word`): stop talking and acting.
+    Asleep,
 }
 
 /// State shared between the conductor and the worker.
@@ -107,6 +111,9 @@ struct Shared {
     is_person_speaking: AtomicBool,
     /// True while a position is being looked up. Kept for the cursor.
     is_looking: AtomicBool,
+    /// True while the assistant waits for its name (`--wake-word`): nothing from the
+    /// microphone or the screen is sent.
+    is_asleep: AtomicBool,
     inputs: UnboundedSender<EngineInput>,
     turn: AtomicU64,
     /// Set while the executor should stop what it is doing.
@@ -149,6 +156,25 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         );
     }
 
+    let wake_phrase = if options.wake_word {
+        if options.no_audio {
+            anyhow::bail!("--wake-word needs the microphone; it cannot be used with --no-audio");
+        }
+        if options.say.is_some() {
+            anyhow::bail!("--say starts a request at once, so it cannot be used with --wake-word");
+        }
+        let phrase = wake_listener::wake_phrase(&options.wake_phrase).with_context(|| {
+            format!(
+                "the wake phrase \"{}\" is too short or too long: use two to four words with at least five letters",
+                options.wake_phrase
+            )
+        })?;
+        wake_listener::ensure_access()?;
+        Some(phrase)
+    } else {
+        None
+    };
+
     let bounds = CGDisplay::main().bounds();
     let (width, height) =
         osd_capture::picture_size(bounds.size.width, bounds.size.height, options.picture_width);
@@ -161,11 +187,12 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     session_log::record(
         "start",
         &format!(
-            "version {} model {} voice {} picture {width}x{height} audio {}",
+            "version {} model {} voice {} picture {width}x{height} audio {} wake word {}",
             env!("CARGO_PKG_VERSION"),
             options.model,
             options.voice,
-            if options.no_audio { "off" } else { "on" }
+            if options.no_audio { "off" } else { "on" },
+            if wake_phrase.is_some() { "on" } else { "off" }
         ),
     );
     let geometry = main_display_geometry(f64::from(width), f64::from(height));
@@ -200,6 +227,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         is_replying: AtomicBool::new(false),
         is_person_speaking: AtomicBool::new(false),
         is_looking: AtomicBool::new(false),
+        is_asleep: AtomicBool::new(false),
         inputs,
         turn: AtomicU64::new(0),
         cancel,
@@ -209,11 +237,15 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     let key_monitor = start_key_monitor(&shared, signals.clone());
 
     let is_ready = Arc::new(AtomicBool::new(false));
+    // With the wake word, the listener takes the microphone once it exists; until then the
+    // audio goes nowhere.
+    let listener_slot: Arc<OnceLock<Arc<wake_listener::WakeListener>>> = Arc::new(OnceLock::new());
+    let microphone_route = wake_phrase.is_some().then(|| Arc::clone(&listener_slot));
     // The streams stop when dropped, so they are held until the app exits.
     let audio = if options.no_audio {
         None
     } else {
-        Some(start_audio(&shared, Arc::clone(&is_ready), !options.no_echo_cancellation)?)
+        Some(start_audio(&shared, Arc::clone(&is_ready), !options.no_echo_cancellation, microphone_route)?)
     };
     let playback = audio.as_ref().map(osd_audio::AudioIo::playback);
     spawn_cursor_mood(overlay, Arc::clone(&shared), audio.as_ref().map(osd_audio::AudioIo::playback));
@@ -255,6 +287,20 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         locator,
     };
     std::thread::spawn(move || worker.run(work_queue));
+    if let Some(phrase) = wake_phrase {
+        let listener = wake_listener::WakeListener::start(
+            phrase,
+            Arc::clone(&shared),
+            Arc::clone(&is_ready),
+            work.clone(),
+            signals.clone(),
+            // Without echo cancellation the microphone is muted while anything plays, so a
+            // chime on waking would silence the first words of the request.
+            audio.as_ref().filter(|audio| audio.is_echo_cancelled()).map(osd_audio::AudioIo::playback),
+        )?;
+        // Set once, here; nothing else sets it.
+        let _ = listener_slot.set(listener);
+    }
     spawn_screen_watch(options.watch_seconds, Arc::clone(&shared), Arc::clone(&is_ready), work.clone());
     let conductor = Conductor {
         shared,
@@ -359,6 +405,7 @@ fn start_audio(
     shared: &Arc<Shared>,
     is_ready: Arc<AtomicBool>,
     should_cancel_echo: bool,
+    wake_listener: Option<Arc<OnceLock<Arc<wake_listener::WakeListener>>>>,
 ) -> anyhow::Result<osd_audio::AudioIo> {
     // Filled in once the audio has started: the speaker's queue when the microphone must be
     // muted while it plays, nothing when echo cancellation makes that unnecessary.
@@ -366,11 +413,18 @@ fn start_audio(
     let slot = Arc::clone(&mute_slot);
     let inputs = shared.inputs.clone();
     let audio = osd_audio::start(SAMPLE_RATE, should_cancel_echo, move |samples| {
+        let is_speaking = slot.lock().ok().and_then(|slot| slot.as_ref().map(osd_audio::Playback::is_active));
+        let samples = if is_speaking == Some(true) { vec![0; samples.len()] } else { samples };
+        if let Some(route) = &wake_listener {
+            // The listener decides what reaches the model, and checks readiness itself.
+            if let Some(listener) = route.get() {
+                listener.hear(samples);
+            }
+            return;
+        }
         if !is_ready.load(Ordering::SeqCst) {
             return;
         }
-        let is_speaking = slot.lock().ok().and_then(|slot| slot.as_ref().map(osd_audio::Playback::is_active));
-        let samples = if is_speaking == Some(true) { vec![0; samples.len()] } else { samples };
         // A closed channel means the session is over; the audio thread just stops sending.
         let _ = inputs.send(EngineInput::Audio(samples));
     })
@@ -612,6 +666,16 @@ impl Conductor {
                     spoken.clear();
                     had_call = false;
                     self.send_work(Work::Reset);
+                    continue;
+                }
+                Signal::Asleep => {
+                    // Asleep, nothing goes on: what was being said or done stops, as when
+                    // the person interrupts. No picture follows, because pictures are not
+                    // taken while asleep.
+                    self.interrupt();
+                    self.set_reply_active(false);
+                    // The sound in progress was cut off and cleared, so its end never comes.
+                    self.shared.is_person_speaking.store(false, Ordering::SeqCst);
                     continue;
                 }
                 Signal::WordsOverdue(item_id) => {
@@ -901,6 +965,10 @@ impl Worker {
         let mut calls: HashMap<String, CallLog> = HashMap::new();
         for work in queue {
             match work {
+                // Asleep, the screen stays on this Mac like the microphone.
+                Work::Picture | Work::Watch if self.shared.is_asleep.load(Ordering::SeqCst) => {
+                    self.shared.is_watch_queued.store(false, Ordering::SeqCst);
+                }
                 Work::Picture => {
                     if let Some(frame) = self.capture(&mut capturer) {
                         detector.remember(&frame);
@@ -1141,7 +1209,7 @@ impl Worker {
 
     /// Takes an enlarged picture of `region`, under the same rule as [`Worker::capture`].
     fn capture_zoom(&self, capturer: &Option<ScreenCapturer>, region: osd_capture::Region) -> Option<Frame> {
-        if protected_frontmost_app().is_some() {
+        if self.shared.is_asleep.load(Ordering::SeqCst) || protected_frontmost_app().is_some() {
             return None;
         }
         match capturer.as_ref()?.capture_region(region) {
@@ -1184,6 +1252,10 @@ impl Worker {
     }
 
     fn capture(&self, capturer: &mut Option<ScreenCapturer>) -> Option<Frame> {
+        if self.shared.is_asleep.load(Ordering::SeqCst) {
+            tracing::info!("no picture taken while asleep");
+            return None;
+        }
         if let Some(app) = protected_frontmost_app() {
             tracing::info!(app, "no picture taken while a protected app is frontmost");
             return None;
