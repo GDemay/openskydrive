@@ -36,8 +36,10 @@ pub fn loggable(line: &str) -> String {
 pub fn without_key(text: &str) -> String {
     text.split_inclusive(char::is_whitespace)
         .map(|word| {
-            let start =
-                word.find("sk-").filter(|&at| at == 0 || !word[..at].ends_with(char::is_alphanumeric));
+            let start = word
+                .match_indices("sk-")
+                .map(|(at, _)| at)
+                .find(|&at| at == 0 || !word[..at].ends_with(char::is_alphanumeric));
             match start {
                 Some(at) => {
                     let end = word[at..].find(char::is_whitespace).map_or(word.len(), |len| at + len);
@@ -990,6 +992,7 @@ mod tests {
         );
         assert_eq!(without_key("(sk-test-123) refused"), "(sk-… refused");
         assert_eq!(without_key("a risk-free check"), "a risk-free check");
+        assert_eq!(without_key("task-sk-proj-abc123"), "task-sk-…");
         assert_eq!(without_key("the service closed the connection"), "the service closed the connection");
         assert_eq!(without_key(""), "");
     }

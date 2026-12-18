@@ -147,25 +147,19 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
 /// How a session started from Finder shows why it ended: it has no terminal for its log.
 static FAILURE_DIALOG: std::sync::OnceLock<fn(String)> = std::sync::OnceLock::new();
 
-/// Has the session show a failure that ends it with `show`, which is called on the thread
-/// that failed and must end the process itself. Without it, a failure is only logged.
+/// Has a failure that ends the session also be shown with `show`, which must return quickly.
+/// Without it, a failure is only logged.
 pub fn show_failures_with(show: fn(String)) {
     let _ = FAILURE_DIALOG.set(show);
 }
 
-/// Ends the process after a failure that ends the session. Opened from Finder, the reason is
-/// shown first, so the app does not just vanish.
+/// Ends the process at once after a failure that ends the session. Opened from Finder, the
+/// reason is also shown, so the app does not just vanish.
 fn exit_on_failure(reason: &str) -> ! {
-    match FAILURE_DIALOG.get() {
-        Some(show) => {
-            show(batch::without_key(reason));
-            // `show` ends the process; this thread has nothing left to do meanwhile.
-            loop {
-                std::thread::park();
-            }
-        }
-        None => std::process::exit(1),
+    if let Some(show) = FAILURE_DIALOG.get() {
+        show(batch::without_key(reason));
     }
+    std::process::exit(1)
 }
 
 pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()> {
@@ -581,9 +575,10 @@ fn spawn_network(
         let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => runtime,
             Err(error) => {
-                session_log::record("error", &format!("session failed: {error}"));
-                tracing::error!(%error, "session failed");
-                stop(Some(&error.to_string()));
+                let reason = batch::without_key(&error.to_string());
+                session_log::record("error", &format!("session failed: {reason}"));
+                tracing::error!(reason, "session failed");
+                stop(Some(&reason));
             }
         };
         let mut has_worked = false;
@@ -608,7 +603,8 @@ fn spawn_network(
                 }
                 Ok(SessionEnd::TimeLimit) => "the session reached its time limit".to_owned(),
                 Ok(SessionEnd::ServerClosed) => "the service closed the connection".to_owned(),
-                Err(error) => error.to_string(),
+                // A service message can quote part of a refused key.
+                Err(error) => batch::without_key(&error.to_string()),
             };
             if is_planned || started.elapsed() >= HEALTHY_CONNECTION {
                 has_worked = true;
@@ -827,6 +823,7 @@ impl Conductor {
                     had_call = false;
                 }
                 EngineEvent::Error(message) if !self.is_ready.load(Ordering::SeqCst) => {
+                    let message = batch::without_key(&message);
                     session_log::record("error", &format!("the service rejected the session: {message}"));
                     tracing::error!(message, "the service rejected the session");
                     exit_on_failure(&format!("the service rejected the session: {message}"));

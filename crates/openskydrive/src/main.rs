@@ -79,6 +79,12 @@ enum CliCommand {
     Start(StartOptions),
     /// Ask for the API key again and check the permissions, then start a session.
     Setup,
+    /// Shows why a session opened from Finder ended; started by that session as it ends.
+    #[command(hide = true)]
+    FailureDialog {
+        /// Why the session ended.
+        reason: String,
+    },
     /// What opening the app from Finder does, with the options of `start`.
     #[command(hide = true)]
     Open(Box<OpenOptions>),
@@ -227,6 +233,7 @@ fn main() -> anyhow::Result<()> {
     match command {
         CliCommand::Setup => setup::launch(default_open_options(true)),
         CliCommand::Open(options) => setup::launch(*options),
+        CliCommand::FailureDialog { reason } => setup::show_failure_dialog(&reason),
         CliCommand::Doctor { request } => doctor::report(request),
         CliCommand::Inspect => {
             print_stdout(&runner::inspect_text(runner::default_geometry(None))?);
