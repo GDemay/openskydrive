@@ -234,6 +234,7 @@ fn heard_words(result: &SFSpeechRecognitionResult, began: Duration) -> Vec<Heard
         result
             .bestTranscription()
             .segments()
+            .to_vec()
             .iter()
             .map(|segment| HeardWord {
                 text: segment.substring().to_string(),
