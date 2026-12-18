@@ -36,7 +36,7 @@ pub fn hidden(line: &str) -> String {
 }
 
 /// The failure recorded when a line that aims by description comes right after typed text.
-pub const AIMED_AFTER_TEXT: &str = "a line that aims by description cannot come right after a `text` line; if it was meant as a command, send it in a new call";
+pub const AIMED_AFTER_TEXT: &str = "a line that describes something to find cannot come right after a `text` line; if it was meant as a command, send it in a new call";
 
 /// How far, in picture pixels, the pointer may be from where the last command left it before
 /// the person is assumed to have taken the mouse.
