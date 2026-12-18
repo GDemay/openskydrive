@@ -412,7 +412,7 @@ pub fn failure_text(reason: &str) -> String {
 /// the dialog. The reason goes as an argument: no shell is involved.
 fn show_session_failure(reason: String) {
     let started = std::env::current_exe()
-        .and_then(|app| std::process::Command::new(app).args(["failure-dialog", &reason]).spawn());
+        .and_then(|app| std::process::Command::new(app).args(["failure-dialog", "--", &reason]).spawn());
     if let Err(error) = started {
         tracing::error!(%error, "could not show why the session ended");
     }
