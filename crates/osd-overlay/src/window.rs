@@ -133,12 +133,9 @@ impl OverlayWindow {
                     if let Some(previous) = self.layers.insert(key, layer.clone()) {
                         previous.removeFromSuperlayer();
                     }
+                    // The cursor stays on top through its depth, not by being re-added: taking
+                    // a layer out of the tree would end its running animations.
                     self.root.addSublayer(&layer);
-                    // Keep the cursor and its trail above every annotation.
-                    for layer in [self.cursor.trail(), self.cursor.layer()] {
-                        layer.removeFromSuperlayer();
-                        self.root.addSublayer(layer);
-                    }
                 }
                 SceneChange::Remove(key) => {
                     if let Some(layer) = self.layers.remove(&key) {

@@ -23,6 +23,8 @@ const HALO_RADIUS: CGFloat = 27.0;
 const ORBIT_RADIUS: CGFloat = 25.0;
 const WAVE_RADII: [CGFloat; 3] = [21.0, 28.0, 35.0];
 const RIPPLE_RADIUS: CGFloat = 18.0;
+/// Depth of the cursor among the overlay's layers; drawings stay at zero, below it.
+const CURSOR_DEPTH: CGFloat = 1000.0;
 /// Seconds one voice wave takes to swell and fade.
 const WAVE_SECONDS: f64 = 0.34;
 /// The animation key every mood's looping animations are stored under.
@@ -59,6 +61,8 @@ impl CursorLayer {
         container.setBounds(bounds);
         container.setAnchorPoint(CGPoint::new(1.0, 1.0));
         container.setHidden(true);
+        // Above every drawing, whenever it is added.
+        container.setZPosition(CURSOR_DEPTH);
 
         let halo = ring(HALO_RADIUS, centre, 2.0, WHITE);
         let radar = ring(ORBIT_RADIUS, centre, 2.5, WHITE);
@@ -109,6 +113,7 @@ impl CursorLayer {
         // SAFETY: a constant string exported by QuartzCore.
         unsafe { trail.setLineCap(kCALineCapRound) };
         trail.setOpacity(0.0);
+        trail.setZPosition(CURSOR_DEPTH - 1.0);
 
         Self {
             container,
