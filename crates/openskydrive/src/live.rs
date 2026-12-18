@@ -139,6 +139,7 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
 /// As [`run`].
 pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()> {
     let mtm = MainThreadMarker::new().context("the session must be started on the main thread")?;
+    runner::remember_usable_area(mtm);
     if !osd_capture::macos::has_capture_permission() {
         anyhow::bail!("Screen Recording permission is missing; run `openskydrive doctor --request`");
     }
@@ -1270,6 +1271,16 @@ impl Worker {
             return Ok(());
         }
         refuse_protected_app()?;
+        if let Command::Window(action) = command {
+            if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                return Err(batch::INTERRUPTED.to_owned());
+            }
+            if self.shared.has_person_typed.load(Ordering::SeqCst) {
+                return Err(batch::PERSON_TYPED.to_owned());
+            }
+            log.add_note(&runner::arrange_window(*action)?);
+            return Ok(());
+        }
         if matches!(command, Command::Inspect) {
             let text = runner::inspect_text(self.geometry).map_err(|error| error.to_string())?;
             log.add_note(&text);
