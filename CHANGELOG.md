@@ -48,6 +48,9 @@ Nothing has been released yet. This is what the first release, 0.1.0, will conta
   break it (#27, thanks @GDemay).
 - **"Go to sleep" across a pause:** the phrase is now heard after a key wake even when
   said in two parts (#28, thanks @GDemay).
+- **Install and release scripts:** the installer no longer skips the permission reset after an
+  update, release signatures carry the secure timestamp notarisation needs, and the release
+  workflow's checkout is pinned to a commit (#30).
 
 ### Security
 - **No typed text in `run` failure logs:** the text of a failed command is no longer
