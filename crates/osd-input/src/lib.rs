@@ -15,7 +15,7 @@ mod sink;
 pub mod macos;
 
 pub use executor::{Executor, ExecutorConfig, KEY_GAP};
-pub use geometry::{PictureGeometry, ScreenPoint};
+pub use geometry::{PictureGeometry, ScreenPoint, WindowOnScreen, owners_under};
 pub use key_watch::{ESCAPE_KEY_CODE, KeyDown, KeyWatch, PersonKey, STOP_GESTURE_WINDOW};
 pub use motion::CursorSpeed;
 pub use sink::{EventSink, MouseAction, RecordedEvent, RecordingSink};

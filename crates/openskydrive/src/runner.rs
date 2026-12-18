@@ -203,6 +203,49 @@ pub fn refuse_protected_app() -> Result<(), InputError> {
     }
 }
 
+/// Where on screen `command` would touch with the pointer, as things stand in `executor`.
+///
+/// # Errors
+/// Returns an error when the pointer cannot be read or a position is outside the picture.
+pub fn touched_places<S: osd_input::EventSink>(
+    executor: &mut Executor<S>,
+    command: &Command,
+    geometry: PictureGeometry,
+) -> Result<Vec<ScreenPoint>, InputError> {
+    let pointer = executor.pointer_on_screen()?;
+    crate::batch::pointer_places(command, executor.is_button_held(), pointer, geometry)
+}
+
+/// Refuses a pointer command that would touch a window of an app that holds secrets, even
+/// when another app is in front of it. `places` come from [`crate::batch::pointer_places`].
+///
+/// The check is made once, before the command. A window that appears while the pointer is
+/// on its way is not seen, nor is one that a drag only passes over.
+///
+/// # Errors
+/// Returns [`InputError::ProtectedApp`] naming the app, or another error when the windows
+/// on screen cannot be listed: a click whose target is unknown is not made.
+pub fn refuse_protected_window(places: &[ScreenPoint]) -> Result<(), InputError> {
+    if places.is_empty() {
+        return Ok(());
+    }
+    let windows = osd_input::macos::windows_on_screen().ok_or_else(|| {
+        InputError::Other(
+            "macOS did not say which windows are on screen, so the pointer was not used".to_owned(),
+        )
+    })?;
+    let own_process = i32::try_from(std::process::id()).unwrap_or(i32::MAX);
+    for place in places {
+        for owner in osd_input::owners_under(*place, &windows, own_process) {
+            let app = osd_inspect::macos::running_app(owner);
+            if let Some(app) = app.filter(|app| crate::batch::is_protected_app(app.bundle_id.as_deref())) {
+                return Err(InputError::ProtectedApp(app.name));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The frontmost app's interface as a text outline, with frames in picture pixels.
 ///
 /// # Errors
@@ -328,6 +371,7 @@ impl Worker {
         };
         refuse_protected_app()?;
         let mut executor = lock(executor);
+        refuse_protected_window(&touched_places(&mut executor, command, self.geometry)?)?;
         match executor.execute(command) {
             Ok(()) => {
                 self.overlay.set_cursor(executor.pointer_in_picture()?);

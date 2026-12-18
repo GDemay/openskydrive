@@ -102,6 +102,19 @@ impl<S: EventSink> Executor<S> {
         self.held_button.is_some() || !self.held_modifiers.is_empty() || !self.held_keys.is_empty()
     }
 
+    /// True while a mouse button is held, so that a move is a drag.
+    pub fn is_button_held(&self) -> bool {
+        self.held_button.is_some()
+    }
+
+    /// Current pointer position on screen, which may be on another display than the picture.
+    ///
+    /// # Errors
+    /// Returns [`InputError::PointerUnavailable`] if the position cannot be read.
+    pub fn pointer_on_screen(&mut self) -> Result<ScreenPoint, InputError> {
+        self.sink.pointer_position()
+    }
+
     /// Current pointer position in picture pixels.
     ///
     /// # Errors

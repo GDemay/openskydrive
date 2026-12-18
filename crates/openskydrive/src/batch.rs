@@ -1,6 +1,7 @@
 //! Bookkeeping for one batch of commands from the model, and the checks that stop a batch.
 
 use osd_command::Point;
+use osd_input::{InputError, PictureGeometry, ScreenPoint};
 
 /// The failure recorded when the pointer is not where the last command left it.
 pub const MOUSE_MOVED: &str = "the user moved the mouse, so the remaining commands were not run";
@@ -63,6 +64,47 @@ const PROTECTED_APPS: &[&str] = &[
 /// True when the frontmost app must not be controlled.
 pub fn is_protected_app(bundle_id: Option<&str>) -> bool {
     bundle_id.is_some_and(|id| PROTECTED_APPS.iter().any(|prefix| id.starts_with(prefix)))
+}
+
+/// The places on screen that `command` touches with the pointer: where it presses a
+/// button, turns the wheel or, with a button already held, drags to. Empty for commands
+/// that only use the keyboard or move a free pointer.
+///
+/// `pointer` is where the pointer really is, which may be on another display than the
+/// picture; commands that act where the pointer is are checked there.
+///
+/// # Errors
+/// Returns an error when a position of the command is not inside the picture.
+pub fn pointer_places(
+    command: &osd_command::Command,
+    is_button_held: bool,
+    pointer: ScreenPoint,
+    geometry: PictureGeometry,
+) -> Result<Vec<ScreenPoint>, InputError> {
+    use osd_command::{Command, HoldTarget, MoveTarget};
+    let at = |point: &Point| geometry.to_screen(*point).map(|place| inside(place, geometry));
+    match command {
+        Command::Click { at: Some(point), .. } => Ok(vec![at(point)?]),
+        Command::Click { at: None, .. } | Command::Scroll { .. } | Command::Hold(HoldTarget::Button(_)) => {
+            Ok(vec![pointer])
+        }
+        Command::Drag { path, .. } => path.iter().map(at).collect(),
+        Command::Move { target: MoveTarget::Absolute(point), .. } if is_button_held => Ok(vec![at(point)?]),
+        Command::Move { target: MoveTarget::Relative { dx, dy }, .. } if is_button_held => {
+            Ok(vec![inside(geometry.offset(pointer, *dx, *dy), geometry)])
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Pulls a place on the far edge of the picture's display just inside it. The pointer cannot
+/// leave the display, so a click aimed at the edge lands on the last row or column, and it
+/// is the window there that has to be found.
+fn inside(place: ScreenPoint, geometry: PictureGeometry) -> ScreenPoint {
+    const MARGIN: f64 = 0.5;
+    let right = geometry.display_origin.x + geometry.width * geometry.points_per_pixel - MARGIN;
+    let bottom = geometry.display_origin.y + geometry.height * geometry.points_per_pixel - MARGIN;
+    ScreenPoint { x: place.x.min(right), y: place.y.min(bottom) }
 }
 
 /// The bundle identifier of the packaged app.
@@ -387,6 +429,78 @@ impl CallLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A picture half the size of a display that starts at 100,50.
+    fn half_size_picture() -> PictureGeometry {
+        PictureGeometry {
+            display_origin: ScreenPoint { x: 100.0, y: 50.0 },
+            points_per_pixel: 2.0,
+            width: 800.0,
+            height: 500.0,
+        }
+    }
+
+    const ELSEWHERE: ScreenPoint = ScreenPoint { x: -400.0, y: 300.0 };
+
+    fn places(line: &str, is_button_held: bool) -> Vec<ScreenPoint> {
+        let command = osd_command::parse_line(line).expect(line);
+        pointer_places(&command, is_button_held, ELSEWHERE, half_size_picture()).expect(line)
+    }
+
+    #[test]
+    fn a_click_at_a_position_is_checked_at_that_place_on_screen() {
+        for line in ["click 10,20", "click right 10,20", "click double 10,20", "click triple right 10,20"] {
+            assert_eq!(places(line, false), [ScreenPoint { x: 120.0, y: 90.0 }], "{line}");
+        }
+        assert_eq!(
+            places("drag 10,10 50,60 90,20", false),
+            [
+                ScreenPoint { x: 120.0, y: 70.0 },
+                ScreenPoint { x: 200.0, y: 170.0 },
+                ScreenPoint { x: 280.0, y: 90.0 }
+            ]
+        );
+    }
+
+    #[test]
+    fn commands_that_act_where_the_pointer_is_are_checked_there_even_on_another_display() {
+        for line in
+            ["click", "click right", "click double", "scroll 300", "scroll 0,40", "hold left", "hold right"]
+        {
+            assert_eq!(places(line, false), [ELSEWHERE], "{line}");
+        }
+    }
+
+    #[test]
+    fn a_move_is_checked_only_while_a_button_makes_it_a_drag() {
+        assert!(places("move 10,20", false).is_empty());
+        assert!(places("move +40,-10", false).is_empty());
+        assert_eq!(places("move 10,20", true), [ScreenPoint { x: 120.0, y: 90.0 }]);
+        // From outside the picture a relative move is clamped to it, as the executor does.
+        assert_eq!(places("move +40,+10", true), [ScreenPoint { x: 100.0, y: 320.0 }]);
+    }
+
+    #[test]
+    fn keyboard_commands_and_a_release_touch_nothing() {
+        for line in
+            ["press return", "text hello", "hold shift", "hold cmd+shift", "sleep 100", "release", "zoom 5,6"]
+        {
+            assert!(places(line, true).is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_place_on_the_far_edge_is_looked_up_just_inside_the_display() {
+        assert_eq!(places("click 800,500", false), [ScreenPoint { x: 1699.5, y: 1049.5 }]);
+        assert_eq!(places("move +5000,+5000", true), [ScreenPoint { x: 1699.5, y: 1049.5 }]);
+        assert_eq!(places("click 0,0", false), [ScreenPoint { x: 100.0, y: 50.0 }]);
+    }
+
+    #[test]
+    fn a_position_outside_the_picture_is_an_error_not_an_unchecked_click() {
+        let command = osd_command::parse_line("click 801,10").expect("parses");
+        assert!(pointer_places(&command, false, ELSEWHERE, half_size_picture()).is_err());
+    }
 
     #[test]
     fn a_click_that_left_the_screen_as_it_was_is_pointed_out() {

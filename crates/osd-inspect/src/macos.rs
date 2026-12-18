@@ -42,6 +42,16 @@ pub fn frontmost_app() -> Option<FrontmostApp> {
     })
 }
 
+/// The name and bundle identifier of the running app with this process id.
+pub fn running_app(process_id: i32) -> Option<FrontmostApp> {
+    let app = objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(process_id)?;
+    Some(FrontmostApp {
+        name: app.localizedName().map(|name| name.to_string()).unwrap_or_else(|| "Unknown".to_owned()),
+        bundle_id: app.bundleIdentifier().map(|id| id.to_string()),
+        process_id,
+    })
+}
+
 /// The bundle identifier of the app at `path`, read from the bundle itself.
 pub fn bundle_id_at(path: &std::path::Path) -> Option<String> {
     let path = objc2_foundation::NSString::from_str(path.to_str()?);
