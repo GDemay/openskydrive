@@ -118,7 +118,7 @@ While a session runs:
 
 Useful `start` options: `--voice NAME`, `--model NAME`, `--picture-width PIXELS`,
 `--watch-seconds N` (how often to check for a changed screen; 0 turns it off),
-`--no-echo-cancellation`, `--no-log`, `--keychain-service NAME`, `--locator-model NAME` (the vision model behind `find`; empty turns it off), and `--record` (lets screen
+`--no-echo-cancellation`, `--no-log`, `--keychain-service NAME`, `--locator-model NAME` (the vision model that finds what `click on`, `move on`, `drag on` and `find` describe, from one more picture of the screen each time; empty turns it off), and `--record` (lets screen
 recordings see the drawings, which are hidden from them by default). `scripts/osd start --help`
 lists them all.
 
@@ -186,7 +186,8 @@ Coordinates are pixels in the picture the model sees, origin at the top left.
 | `open APP NAME` | Bring an app to the front, starting it if needed |
 | `sleep [MS]` | Wait |
 | `zoom X,Y` | Get an enlarged picture of the area around a point |
-| `find DESCRIPTION` | Ask a vision model exactly where something is (boards, canvases, icons) |
+| `click [right\|middle] [double\|triple] on DESCRIPTION`, `move on DESCRIPTION`, `drag on FIRST; SECOND` | Aim at something described in words; a vision model finds it and the command runs there, in the same call |
+| `find DESCRIPTION` | Ask a vision model for the position of something, as numbers |
 | `inspect` | Get the frontmost app's interface as text |
 | `rect`, `circle`, `line`, `polyline`, `arc`, `label` | Draw; options `[COLOR] [fill C] [width N] [id NAME]` |
 | `clear [ID]` | Remove drawings |

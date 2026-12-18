@@ -12,7 +12,8 @@ While a session runs, the app sends to the model provider (OpenAI today):
   whenever the screen changes by itself (checked every 3 seconds; `--watch-seconds 0` turns
   that off),
 - the text outline of the frontmost app when the model asks for it,
-- one more picture of your display each time the model uses `find`, sent to a second model
+- one more picture of your display each time the model aims at something it describes
+  (`click on`, `move on`, `drag on`) or uses `find`, which is most clicks, sent to a second model
   at the same provider (`--locator-model`; an empty name turns this off).
 
 Nothing is sent anywhere else. The app keeps a log of each session on your Mac, in
