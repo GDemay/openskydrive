@@ -236,6 +236,8 @@ pub struct CallLog {
     zoom: Option<Point>,
     zoom_note: Option<String>,
     follows_text: bool,
+    clicked: Option<Point>,
+    is_screen_unchanged: bool,
 }
 
 impl CallLog {
@@ -304,6 +306,32 @@ impl CallLog {
         self.zoom
     }
 
+    /// Remembers that a click was made at `point`. The last click of a batch is the one kept.
+    pub fn record_click(&mut self, point: Point) {
+        self.clicked = Some(point);
+    }
+
+    /// True when the batch clicked and nothing failed: the case in which a screen that
+    /// looks the same afterwards is worth pointing out.
+    pub fn has_clicked_cleanly(&self) -> bool {
+        self.clicked.is_some() && self.failure.is_none()
+    }
+
+    /// Records that the picture taken after the batch shows the same screen as the one the
+    /// model had before it.
+    pub fn set_screen_unchanged(&mut self) {
+        self.is_screen_unchanged = true;
+    }
+
+    /// What to tell the model when its click left the screen as it was.
+    fn click_miss_note(&self) -> Option<String> {
+        let point = self.clicked.filter(|_| self.is_screen_unchanged && self.failure.is_none())?;
+        Some(format!(
+            "The screen looks the same as before the click at {:.0},{:.0}. A small effect, such as a caret or a tick, may not show. If a visible change was expected, the click may have missed: look at the picture and aim again before going on.",
+            point.x, point.y
+        ))
+    }
+
     /// One line for the session log: how the batch ended, without any screen content.
     pub fn summary(&self) -> String {
         match &self.failure {
@@ -344,6 +372,10 @@ impl CallLog {
             report.push(' ');
             report.push_str(note);
         }
+        if let Some(note) = has_picture.then(|| self.click_miss_note()).flatten() {
+            report.push(' ');
+            report.push_str(&note);
+        }
         if !self.notes.is_empty() {
             report.push_str("\n\n");
             report.push_str(&self.notes);
@@ -355,6 +387,94 @@ impl CallLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_click_that_left_the_screen_as_it_was_is_pointed_out() {
+        let mut log = CallLog::default();
+        log.record_success();
+        log.record_click(Point { x: 640.4, y: 400.0 });
+        assert!(log.has_clicked_cleanly());
+        assert!(!log.report(None, true, Some("Safari")).contains("looks the same"), "not compared yet");
+        log.set_screen_unchanged();
+        let report = log.report(None, true, Some("Safari"));
+        assert!(report.contains("looks the same as before the click at 640,400"), "{report}");
+        assert!(report.contains("may have missed"), "a guess, never stated as a fact");
+    }
+
+    #[test]
+    fn an_unchanged_screen_is_not_mentioned_without_a_clean_click_and_a_picture() {
+        let mut no_click = CallLog::default();
+        no_click.record_success();
+        no_click.set_screen_unchanged();
+        assert!(!no_click.has_clicked_cleanly());
+        assert!(!no_click.report(None, true, None).contains("looks the same"));
+
+        let mut failed = CallLog::default();
+        failed.record_click(Point { x: 1.0, y: 2.0 });
+        failed.set_screen_unchanged();
+        failed.fail("`text hi`: stopped");
+        assert!(!failed.has_clicked_cleanly());
+        assert!(!failed.report(None, true, None).contains("looks the same"));
+
+        let mut no_picture = CallLog::default();
+        no_picture.record_click(Point { x: 1.0, y: 2.0 });
+        no_picture.set_screen_unchanged();
+        assert!(!no_picture.report(None, false, None).contains("looks the same"));
+    }
+
+    fn unchanged_after_click(point: Point) -> CallLog {
+        let mut log = CallLog::default();
+        log.record_success();
+        log.record_click(point);
+        log.set_screen_unchanged();
+        log
+    }
+
+    #[test]
+    fn the_last_of_several_clicks_is_the_one_named() {
+        let mut log = unchanged_after_click(Point { x: 10.0, y: 20.0 });
+        log.record_click(Point { x: 300.0, y: 400.0 });
+        let report = log.report(None, true, Some("Safari"));
+        assert!(report.contains("before the click at 300,400"), "{report}");
+        assert!(!report.contains("10,20"), "{report}");
+    }
+
+    #[test]
+    fn a_failure_after_the_screen_was_marked_unchanged_removes_the_note() {
+        let mut log = unchanged_after_click(Point { x: 5.0, y: 6.0 });
+        assert!(log.report(None, true, None).contains("looks the same"));
+        log.fail("`key x`: stopped");
+        assert!(!log.has_clicked_cleanly());
+        assert!(!log.report(None, true, None).contains("looks the same"));
+    }
+
+    #[test]
+    fn the_click_note_follows_the_zoom_note_and_precedes_the_notes_block() {
+        let mut log = unchanged_after_click(Point { x: 7.0, y: 8.0 });
+        log.set_zoom_note("ZOOMNOTE".to_string());
+        log.add_note("INSPECTRESULT");
+        let report = log.report(None, true, Some("Safari"));
+        let zoom = report.find("ZOOMNOTE").expect("zoom note");
+        let miss = report.find("looks the same").expect("click note");
+        let notes = report.find("INSPECTRESULT").expect("notes");
+        assert!(zoom < miss && miss < notes, "{report}");
+        assert!(report.ends_with("\n\nINSPECTRESULT"), "notes stay last: {report}");
+        assert!(report.contains("aim again before going on.\n\nINSPECTRESULT"), "{report}");
+    }
+
+    #[test]
+    fn click_coordinates_in_the_note_are_rounded_to_whole_numbers() {
+        let cases: [(f64, f64, &str); 4] = [
+            (0.4, 0.0, "click at 0,0."),
+            (-3.6, 12.4, "click at -4,12."),
+            (1919.6, 1079.4, "click at 1920,1079."),
+            (123456.7, 98765.2, "click at 123457,98765."),
+        ];
+        for (x, y, expected) in cases {
+            let report = unchanged_after_click(Point { x, y }).report(None, true, None);
+            assert!(report.contains(expected), "{x},{y}: {report}");
+        }
+    }
 
     #[test]
     fn the_summary_holds_no_screen_content() {
