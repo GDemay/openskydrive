@@ -27,7 +27,8 @@ use osd_engine::realtime::{ApiKey, RealtimeConfig, SessionEnd};
 use osd_engine::{EngineEvent, EngineInput, SAMPLE_RATE, instructions};
 use osd_input::macos::{CgSink, main_display_geometry, monitor_keys};
 use osd_input::{Executor, ExecutorConfig, PersonKey, PictureGeometry};
-use osd_overlay::OverlayHandle;
+use osd_overlay::cursor::Signals as MoodSignals;
+use osd_overlay::{Mood, OverlayHandle};
 use std::collections::HashMap;
 use std::io::Write;
 use std::process::Command as Process;
@@ -98,6 +99,12 @@ struct Shared {
     is_held: AtomicBool,
     /// True from the moment a reply is known to be coming until it starts.
     is_reply_expected: AtomicBool,
+    /// True while the model is producing a reply. Kept for the cursor.
+    is_replying: AtomicBool,
+    /// True from the start of a sound in the microphone until it ends. Kept for the cursor.
+    is_person_speaking: AtomicBool,
+    /// True while a position is being looked up. Kept for the cursor.
+    is_looking: AtomicBool,
     inputs: UnboundedSender<EngineInput>,
     turn: AtomicU64,
     /// Set while the executor should stop what it is doing.
@@ -165,6 +172,12 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
         // Safe for the model's pictures: the capturer leaves this app's windows out.
         overlay.set_visible_in_recordings(true);
     }
+    overlay.set_cursor_enabled(!options.no_cursor);
+    // The cursor starts where the pointer is; from then on it goes where the assistant acts.
+    match lock(&executor).pointer_in_picture() {
+        Ok(pointer) => overlay.set_cursor(pointer),
+        Err(error) => tracing::warn!(%error, "the cursor could not be placed yet"),
+    }
 
     let (inputs, engine_inputs) = unbounded_channel();
     let shared = Arc::new(Shared {
@@ -173,6 +186,9 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
         is_watch_queued: AtomicBool::new(false),
         is_held: AtomicBool::new(false),
         is_reply_expected: AtomicBool::new(false),
+        is_replying: AtomicBool::new(false),
+        is_person_speaking: AtomicBool::new(false),
+        is_looking: AtomicBool::new(false),
         inputs,
         turn: AtomicU64::new(0),
         cancel,
@@ -189,6 +205,7 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
         Some(start_audio(&shared, Arc::clone(&is_ready), !options.no_echo_cancellation)?)
     };
     let playback = audio.as_ref().map(osd_audio::AudioIo::playback);
+    spawn_cursor_mood(overlay, Arc::clone(&shared), audio.as_ref().map(osd_audio::AudioIo::playback));
 
     let locator = (!options.locator_model.trim().is_empty()).then(|| Locator {
         api_key: api_key.clone(),
@@ -243,6 +260,7 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
         is_reply_active: false,
         is_reply_interrupted: false,
     };
+    let is_cursor_shown = !conductor.options.no_cursor;
     let menu_executor = Arc::clone(&conductor.executor);
     let menu_cancel = Arc::clone(&conductor.shared.cancel);
     std::thread::spawn(move || conductor.run(signal_queue));
@@ -251,6 +269,11 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
     let status_item = crate::status_item::install(
         mtm,
         crate::status_item::Actions {
+            is_cursor_shown: std::cell::Cell::new(is_cursor_shown),
+            on_cursor_shown: Box::new(move |is_shown| {
+                session_log::record("cursor", if is_shown { "turned on" } else { "turned off" });
+                overlay.set_cursor_enabled(is_shown);
+            }),
             on_stop: Box::new(move || {
                 // The conductor only stops when the process exits.
                 let _ = signals.send(Signal::StopKey);
@@ -357,6 +380,33 @@ fn start_key_monitor(
             None
         }
     }
+}
+
+/// How often the cursor's mood is brought up to date.
+const MOOD_INTERVAL: Duration = Duration::from_millis(60);
+
+/// Keeps the cursor showing what the assistant is doing: listening as soon as the person is
+/// heard, otherwise looking, acting, speaking, thinking or idle.
+fn spawn_cursor_mood(overlay: OverlayHandle, shared: Arc<Shared>, playback: Option<osd_audio::Playback>) {
+    std::thread::spawn(move || {
+        let mut shown = Mood::default();
+        loop {
+            std::thread::sleep(MOOD_INTERVAL);
+            let mood = Mood::from_signals(MoodSignals {
+                is_person_heard: shared.is_person_speaking.load(Ordering::SeqCst)
+                    || shared.is_held.load(Ordering::SeqCst),
+                is_looking: shared.is_looking.load(Ordering::SeqCst),
+                is_acting: shared.is_executing.load(Ordering::SeqCst),
+                is_speaking: playback.as_ref().is_some_and(osd_audio::Playback::is_active),
+                is_thinking: shared.is_replying.load(Ordering::SeqCst)
+                    || shared.is_reply_expected.load(Ordering::SeqCst),
+            });
+            if mood != shown {
+                shown = mood;
+                overlay.set_cursor_mood(mood);
+            }
+        }
+    });
 }
 
 /// Asks the worker at regular intervals to check whether the screen changed. One check at
@@ -514,7 +564,8 @@ impl Conductor {
                     // Nothing may be sent or carried out until the new session is ready.
                     self.is_ready.store(false, Ordering::SeqCst);
                     self.interrupt();
-                    self.is_reply_active = false;
+                    self.set_reply_active(false);
+                    self.shared.is_person_speaking.store(false, Ordering::SeqCst);
                     self.is_reply_interrupted = false;
                     self.call_turns.clear();
                     spoken.clear();
@@ -556,10 +607,12 @@ impl Conductor {
                     }
                 }
                 EngineEvent::SpeechStarted => {
+                    self.shared.is_person_speaking.store(true, Ordering::SeqCst);
                     let step = self.gate.on_speech_started(self.is_busy());
                     self.follow(step);
                 }
                 EngineEvent::SpeechStopped { item_id } => {
+                    self.shared.is_person_speaking.store(false, Ordering::SeqCst);
                     let step = self.gate.on_speech_stopped(&item_id);
                     self.follow(step);
                 }
@@ -597,7 +650,7 @@ impl Conductor {
                     self.send_work(Work::Finish { call_id, turn, is_complete });
                 }
                 EngineEvent::ResponseStarted { is_cancelled } => {
-                    self.is_reply_active = true;
+                    self.set_reply_active(true);
                     // A reply cancelled as it starts is not the one being waited for.
                     if !is_cancelled {
                         self.shared.is_reply_expected.store(false, Ordering::SeqCst);
@@ -611,7 +664,7 @@ impl Conductor {
                     self.send_work(Work::Abort { call_id });
                 }
                 EngineEvent::ResponseDone { status, is_followup_requested } => {
-                    self.is_reply_active = false;
+                    self.set_reply_active(false);
                     self.is_reply_interrupted = false;
                     if !spoken.trim().is_empty() {
                         session_log::record("assistant", spoken.trim());
@@ -647,6 +700,12 @@ impl Conductor {
                 }
             }
         }
+    }
+
+    /// Records whether the model is producing a reply, here and for the cursor.
+    fn set_reply_active(&mut self, is_active: bool) {
+        self.is_reply_active = is_active;
+        self.shared.is_replying.store(is_active, Ordering::SeqCst);
     }
 
     /// The turn a batch belongs to: the turn in which its first line arrived. A batch that
@@ -934,6 +993,7 @@ impl Worker {
             return Err(format!("name 1 to {} things, separated by `;`", osd_engine::locate::MAX_TARGETS));
         }
         let frame = self.capture(capturer).ok_or("could not take a picture")?;
+        let _looking = ExecutingGuard::new(&self.shared.is_looking);
         // The request runs on its own thread so that an interruption is noticed at once
         // instead of after the service answers.
         let (sender, receiver) = mpsc::channel();
@@ -1004,19 +1064,20 @@ impl Worker {
         let started = Instant::now();
         let pointer_before = lock(&self.executor).pointer_in_picture().map_err(|error| error.to_string())?;
         let positions = self.locate(targets, turn, capturer)?;
-        // The lookup took a moment. The positions belong to the picture it was given, so they
-        // are dropped when the person has since moved the mouse or a protected app came up.
+        // A sound during the lookup pauses the assistant like it does between lines.
+        self.wait_while_held(turn);
+        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return Err(batch::INTERRUPTED.to_owned());
+        }
+        // The lookup, and a pause, took a moment. The positions belong to the picture the
+        // lookup was given, so they are dropped when the person has since moved the mouse or
+        // a protected app came up.
         let pointer_after = lock(&self.executor).pointer_in_picture().map_err(|error| error.to_string())?;
         if batch::has_pointer_drifted(Some(pointer_before), pointer_after) {
             return Err(batch::MOUSE_MOVED.to_owned());
         }
         if let Some(app) = protected_frontmost_app() {
             return Err(format!("{app} is protected; OpenSkyDrive does not control or read it"));
-        }
-        // A sound during the lookup pauses the assistant like it does between lines.
-        self.wait_while_held(turn);
-        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
-            return Err(batch::INTERRUPTED.to_owned());
         }
         let found = batch::aimed_points(targets, &positions)?;
         let note = osd_engine::locate::describe(targets, &positions);
@@ -1092,10 +1153,11 @@ impl Worker {
             return;
         }
         let parsed = parse_line(line);
-        // A line that aims by description right after typed text is most likely the rest of
-        // that text, broken over two lines: it is private, and must not be sent to the lookup
-        // model or acted on.
-        let is_stray_text = log.follows_text() && matches!(parsed, Ok(Command::Aimed { .. }));
+        // A line that describes something right after typed text is most likely the rest of
+        // that text, broken over two lines: it is private, and must not be logged, sent to
+        // the lookup model or acted on.
+        let is_stray_text =
+            log.follows_text() && matches!(parsed, Ok(Command::Aimed { .. } | Command::Find(_)));
         log.set_follows_text(matches!(parsed, Ok(Command::Text(_))));
         let shown = if is_stray_text { batch::hidden(line) } else { batch::loggable(line) };
         tracing::info!(command = %shown, "command");
@@ -1214,12 +1276,15 @@ impl Worker {
         })?;
         let after = executor.pointer_in_picture().map_err(|error| error.to_string())?;
         self.overlay.set_cursor(after);
+        if matches!(command, Command::Click { .. } | Command::Drag { .. }) {
+            self.overlay.click_cursor();
+        }
         log.set_expected_pointer(after);
         Ok(())
     }
 }
 
-/// Marks a command as being carried out for as long as it lives.
+/// Marks something as going on (a command, a lookup) for as long as it lives.
 struct ExecutingGuard<'a>(&'a AtomicBool);
 
 impl<'a> ExecutingGuard<'a> {
