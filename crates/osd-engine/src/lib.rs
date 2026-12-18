@@ -5,6 +5,7 @@
 //! [`realtime::run`] connects it to the OpenAI Realtime API over a WebSocket.
 
 pub mod instructions;
+pub mod key_check;
 pub mod line_stream;
 pub mod locate;
 pub mod protocol;
