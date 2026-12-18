@@ -189,7 +189,8 @@ impl TranscriptCache {
         } else {
             (1..=first)
                 .rev()
-                .find(|&index| heard[index].at.saturating_sub(heard[index - 1].at) > self.pause)
+                // Time going backwards means the recogniser started again: also a boundary.
+                .find(|&index| heard[index].at.abs_diff(heard[index - 1].at) > self.pause)
                 .unwrap_or(0)
         };
         let wake = Wake {
@@ -531,14 +532,29 @@ mod tests {
     }
 
     #[test]
-    fn timestamps_going_backwards_do_not_panic_or_count_as_a_pause() {
+    fn times_slipping_back_a_little_do_not_panic_or_count_as_a_pause() {
         let mut cache = cache();
-        cache.set_pending(timed(&[("open", 3000), ("the", 2900), ("hey", 1000), ("sky", 500), ("now", 0)]));
+        cache.set_pending(timed(&[
+            ("open", 3000),
+            ("the", 2900),
+            ("hey", 2500),
+            ("sky", 2400),
+            ("now", 2000),
+        ]));
         let wake = cache.take_wake(&standard()).expect("the name was said");
         assert_eq!(wake.before, "open the");
         assert_eq!(wake.after, "now");
-        assert_eq!(wake.at, ms(1000));
+        assert_eq!(wake.at, ms(2500));
         let _ = cache.since_wake(&standard());
+    }
+
+    #[test]
+    fn a_jump_far_back_in_time_is_a_boundary_like_a_pause() {
+        // A recogniser that started again counts from its new beginning.
+        let mut cache = cache();
+        cache.set_pending(timed(&[("my", 50_000), ("password", 50_300), ("hey", 100), ("sky", 400)]));
+        let wake = cache.take_wake(&standard()).expect("the name was said");
+        assert_eq!(wake.before, "");
     }
 
     #[test]
