@@ -22,7 +22,7 @@ mod parse;
 pub use color::Color;
 pub use draw::{Shape, ShapeKind, Style};
 pub use key::{Key, KeyChord, Modifiers, NamedKey};
-pub use parse::{ParseError, parse_batch, parse_line};
+pub use parse::{MAX_TARGETS, ParseError, parse_batch, parse_line};
 
 /// A point in picture pixels, origin top-left.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -72,6 +72,42 @@ pub enum HoldTarget {
     Button(MouseButton),
     /// A key or a modifier chord.
     Key(KeyChord),
+}
+
+/// What a pointer command aimed by description does once its positions are known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AimedAction {
+    /// Move the pointer to the one target.
+    Move,
+    /// Click the one target.
+    Click {
+        /// Which button to click.
+        button: MouseButton,
+        /// Number of clicks: 1 single, 2 double, 3 triple.
+        count: u8,
+    },
+    /// Drag from the first target through the rest.
+    Drag {
+        /// Which button is held during the drag.
+        button: MouseButton,
+    },
+}
+
+impl AimedAction {
+    /// The command with coordinates that carries this action out at `points`, one per
+    /// target and in the same order. `None` when the number of points does not fit.
+    pub fn at(self, points: &[Point]) -> Option<Command> {
+        match (self, points) {
+            (Self::Move, [point]) => {
+                Some(Command::Move { target: MoveTarget::Absolute(*point), speed: None })
+            }
+            (Self::Click { button, count }, [point]) => {
+                Some(Command::Click { button, count, at: Some(*point) })
+            }
+            (Self::Drag { button }, [_, _, ..]) => Some(Command::Drag { button, path: points.to_vec() }),
+            _ => None,
+        }
+    }
 }
 
 /// One parsed command.
@@ -126,6 +162,14 @@ pub enum Command {
     Open(String),
     /// Ask where things are in the picture: descriptions separated by `;`.
     Find(String),
+    /// A pointer command aimed at things described in words instead of at coordinates. The
+    /// positions are looked up when it runs.
+    Aimed {
+        /// What to do at the positions.
+        action: AimedAction,
+        /// One description for a move or a click; two or more for a drag.
+        targets: Vec<String>,
+    },
     /// Ask for an enlarged picture of the area around a point.
     Zoom(Point),
     /// Ask for a text snapshot of the accessibility tree.

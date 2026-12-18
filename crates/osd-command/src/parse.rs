@@ -1,6 +1,9 @@
 //! Text → [`Command`] parsing.
 
-use crate::{Color, Command, HoldTarget, KeyChord, MouseButton, MoveTarget, Point, Shape, ShapeKind, Style};
+use crate::{
+    AimedAction, Color, Command, HoldTarget, KeyChord, MouseButton, MoveTarget, Point, Shape, ShapeKind,
+    Style,
+};
 
 /// Longest pause a single `sleep` may request, so a bad command cannot stall a session.
 const MAX_SLEEP_MILLISECONDS: u64 = 60_000;
@@ -143,8 +146,14 @@ fn parse_button(token: &str) -> Option<MouseButton> {
 }
 
 fn parse_move(rest: &str) -> Result<Command, ParseError> {
-    const USAGE: &str = "move X,Y [SPEED], or a signed offset such as move +40,-10 or move 0,-50; SPEED is at least 1 screen point per second";
+    const USAGE: &str = "move X,Y [SPEED], or a signed offset such as move +40,-10 or move 0,-50, or move on DESCRIPTION; SPEED is at least 1 screen point per second";
     let error = || usage("move", USAGE);
+    if let Some((options, description)) = split_description(rest) {
+        if !options.is_empty() {
+            return Err(error());
+        }
+        return aimed(AimedAction::Move, description).ok_or_else(error);
+    }
     let mut tokens = rest.split_whitespace();
     let target_token = tokens.next().ok_or_else(error)?;
     // A sign on either number marks an offset; picture positions are never negative.
@@ -174,8 +183,12 @@ fn parse_move(rest: &str) -> Result<Command, ParseError> {
 }
 
 fn parse_click(rest: &str) -> Result<Command, ParseError> {
-    const USAGE: &str = "click [left|right|middle] [double|triple] [X,Y]";
+    const USAGE: &str = "click [left|right|middle] [double|triple] [X,Y], or click [left|right|middle] [double|triple] on DESCRIPTION";
     let error = || usage("click", USAGE);
+    let (rest, description) = match split_description(rest) {
+        Some((options, description)) => (options, Some(description)),
+        None => (rest, None),
+    };
     let mut button = None;
     let mut count = None;
     let mut at = None;
@@ -194,12 +207,26 @@ fn parse_click(rest: &str) -> Result<Command, ParseError> {
             return Err(error());
         }
     }
-    Ok(Command::Click { button: button.unwrap_or(MouseButton::Left), count: count.unwrap_or(1), at })
+    let (button, count) = (button.unwrap_or(MouseButton::Left), count.unwrap_or(1));
+    match description {
+        None => Ok(Command::Click { button, count, at }),
+        // A position and a description together would leave it unclear which one counts.
+        Some(_) if at.is_some() => Err(error()),
+        Some(description) => aimed(AimedAction::Click { button, count }, description).ok_or_else(error),
+    }
 }
 
 fn parse_drag(rest: &str) -> Result<Command, ParseError> {
-    const USAGE: &str = "drag [left|right|middle] X1,Y1 X2,Y2 [X3,Y3 ...]";
+    const USAGE: &str =
+        "drag [left|right|middle] X1,Y1 X2,Y2 [X3,Y3 ...], or drag [left|right|middle] on FIRST; SECOND";
     let error = || usage("drag", USAGE);
+    if let Some((options, description)) = split_description(rest) {
+        let button = match options {
+            "" => MouseButton::Left,
+            option => parse_button(&option.to_ascii_lowercase()).ok_or_else(error)?,
+        };
+        return aimed(AimedAction::Drag { button }, description).ok_or_else(error);
+    }
     let mut tokens = rest.split_whitespace().peekable();
     let button = match tokens.peek().and_then(|token| parse_button(token)) {
         Some(button) => {
@@ -264,9 +291,49 @@ fn parse_hotkey(rest: &str) -> Result<Command, ParseError> {
     Ok(Command::Hotkey(rest.to_ascii_lowercase()))
 }
 
+/// The most things one command may describe.
+pub const MAX_TARGETS: usize = 8;
+
+/// Splits the arguments of a pointer command at the word `on`: the options before it and the
+/// description after it. `None` when the word is not there, so the arguments are coordinates.
+/// No option or coordinate is spelled `on`, so its first use always starts the description.
+fn split_description(rest: &str) -> Option<(&str, &str)> {
+    let mut offset = 0;
+    for word in rest.split_inclusive(char::is_whitespace) {
+        if word.trim_end().eq_ignore_ascii_case("on") {
+            return Some((rest[..offset].trim(), rest[offset + word.len()..].trim()));
+        }
+        offset += word.len();
+    }
+    None
+}
+
+/// True for text that may be sent as a description of what to look for: anything printable,
+/// up to a length limit.
+fn is_description(text: &str) -> bool {
+    !text.is_empty()
+        && text.chars().count() <= MAX_FIND_CHARS
+        && text.chars().all(|character| !character.is_control())
+}
+
+/// Builds a pointer command aimed at the things `description` names, separated by `;`. A move
+/// or a click takes exactly one; a drag takes two or more.
+fn aimed(action: AimedAction, description: &str) -> Option<Command> {
+    if !is_description(description) {
+        return None;
+    }
+    let targets: Vec<String> =
+        description.split(';').map(str::trim).filter(|part| !part.is_empty()).map(str::to_owned).collect();
+    let is_count_right = match action {
+        AimedAction::Drag { .. } => (2..=MAX_TARGETS).contains(&targets.len()),
+        AimedAction::Move | AimedAction::Click { .. } => targets.len() == 1,
+    };
+    is_count_right.then_some(Command::Aimed { action, targets })
+}
+
 /// Most characters accepted in an app name.
 const MAX_APP_NAME_CHARS: usize = 80;
-/// The longest text `find` accepts.
+/// The longest description `find` and the pointer commands accept.
 const MAX_FIND_CHARS: usize = 400;
 
 /// Parses `open APP NAME`. Only a plain name is accepted: nothing that could be read as an
@@ -285,10 +352,7 @@ fn parse_open(rest: &str) -> Result<Command, ParseError> {
 /// Parses `find DESCRIPTION; DESCRIPTION`. The text is only ever sent as a description of
 /// what to look for, so anything printable is accepted, up to a length limit.
 fn parse_find(rest: &str) -> Result<Command, ParseError> {
-    let is_description = !rest.is_empty()
-        && rest.chars().count() <= MAX_FIND_CHARS
-        && rest.chars().all(|character| !character.is_control());
-    if !is_description {
+    if !is_description(rest) {
         return Err(usage("find", "find DESCRIPTION, for example find the e4 square; the Send button"));
     }
     Ok(Command::Find(rest.to_owned()))
@@ -491,6 +555,189 @@ mod tests {
             parse("CLICK double 5,6"),
             Command::Click { button: MouseButton::Left, count: 2, at: Some(Point::new(5.0, 6.0)) }
         );
+    }
+
+    #[test]
+    fn parses_pointer_commands_aimed_by_description() {
+        let aimed = |action, targets: &[&str]| Command::Aimed {
+            action,
+            targets: targets.iter().map(|&target| target.to_owned()).collect(),
+        };
+        let left = MouseButton::Left;
+        assert_eq!(
+            parse("click on the search field of the page"),
+            aimed(AimedAction::Click { button: left, count: 1 }, &["the search field of the page"])
+        );
+        assert_eq!(
+            parse("click right double ON  the Trash icon "),
+            aimed(AimedAction::Click { button: MouseButton::Right, count: 2 }, &["the Trash icon"])
+        );
+        // Only the first `on` starts the description.
+        assert_eq!(
+            parse("click on the knight on g1"),
+            aimed(AimedAction::Click { button: left, count: 1 }, &["the knight on g1"])
+        );
+        assert_eq!(parse("move on the list of results"), aimed(AimedAction::Move, &["the list of results"]));
+        assert_eq!(
+            parse("drag on the pawn on e2; the e4 square"),
+            aimed(AimedAction::Drag { button: left }, &["the pawn on e2", "the e4 square"])
+        );
+        assert_eq!(
+            parse("drag right on a; b; c"),
+            aimed(AimedAction::Drag { button: MouseButton::Right }, &["a", "b", "c"])
+        );
+    }
+
+    #[test]
+    fn rejects_bad_descriptions() {
+        for bad in [
+            "click on",
+            "click on ;",
+            "click on a; b",
+            "click 10,20 on the button",
+            "click sideways on the button",
+            "click on a\u{7}b",
+            "move on",
+            "move 10,20 on the button",
+            "move on a; b",
+            "drag on only one thing",
+            "drag double on a; b",
+            "drag on a; b; c; d; e; f; g; h; i",
+        ] {
+            assert!(parse_line(bad).is_err(), "accepted: {bad}");
+        }
+        assert!(parse_line(&format!("click on {}", "a".repeat(401))).is_err());
+        assert!(parse_line(&format!("click on {}", "a".repeat(400))).is_ok());
+    }
+
+    #[test]
+    fn coordinates_still_work_beside_descriptions() {
+        assert_eq!(
+            parse("click 10,20"),
+            Command::Click { button: MouseButton::Left, count: 1, at: Some(Point::new(10.0, 20.0)) }
+        );
+        // Typed text that mentions a command is never read as one.
+        assert_eq!(parse("text click on the button"), Command::Text("click on the button".to_owned()));
+    }
+
+    #[test]
+    fn an_aimed_action_becomes_a_command_with_coordinates() {
+        let (first, second) = (Point::new(1.0, 2.0), Point::new(3.0, 4.0));
+        let left = MouseButton::Left;
+        assert_eq!(
+            AimedAction::Move.at(&[first]),
+            Some(Command::Move { target: MoveTarget::Absolute(first), speed: None })
+        );
+        assert_eq!(
+            AimedAction::Click { button: left, count: 2 }.at(&[first]),
+            Some(Command::Click { button: left, count: 2, at: Some(first) })
+        );
+        assert_eq!(
+            AimedAction::Drag { button: left }.at(&[first, second]),
+            Some(Command::Drag { button: left, path: vec![first, second] })
+        );
+        assert_eq!(AimedAction::Click { button: left, count: 1 }.at(&[]), None);
+        assert_eq!(AimedAction::Click { button: left, count: 1 }.at(&[first, second]), None);
+        assert_eq!(AimedAction::Drag { button: left }.at(&[first]), None);
+    }
+
+    #[test]
+    fn the_word_on_is_found_only_as_a_whole_word() {
+        let left = MouseButton::Left;
+        // Words that merely contain `on` never start a description.
+        for line in ["click online", "click button 1,2", "move onward", "drag on"] {
+            assert!(!matches!(parse_line(line), Ok(Command::Aimed { .. })), "{line}");
+        }
+        assert!(is_usage_error("click online", "click"));
+        assert!(is_usage_error("move on", "move"));
+        assert_eq!(
+            parse("click on online button"),
+            Command::Aimed {
+                action: AimedAction::Click { button: left, count: 1 },
+                targets: vec!["online button".to_owned()]
+            }
+        );
+        // `ON` and `On` count; a trailing `on` with nothing after it does not.
+        assert!(matches!(parse("move ON the thing"), Command::Aimed { .. }));
+        assert!(matches!(parse("move On the thing"), Command::Aimed { .. }));
+        assert!(parse_line("click ON").is_err());
+    }
+
+    #[test]
+    fn descriptions_survive_odd_and_multibyte_whitespace() {
+        let one = |line: &str| match parse(line) {
+            Command::Aimed { targets, .. } => targets,
+            other => panic!("`{line}` parsed as {other:?}"),
+        };
+        assert_eq!(one("click\ton\tthe button"), vec!["the button"]);
+        // No-break space, ideographic space and a line separator are whitespace too.
+        assert_eq!(one("click\u{a0}on\u{a0}the button"), vec!["the button"]);
+        assert_eq!(one("click \u{3000}on\u{3000} the button"), vec!["the button"]);
+        assert_eq!(one("move on\u{2028}the button"), vec!["the button"]);
+        assert_eq!(one("drag on 保存 ボタン; é😀"), vec!["保存 ボタン", "é😀"]);
+        assert!(is_usage_error("click 😀 on é😀", "click"));
+    }
+
+    #[test]
+    fn the_description_limit_counts_characters_not_bytes() {
+        // 400 two-byte characters are 800 bytes but still within the limit.
+        assert!(parse_line(&format!("click on {}", "é".repeat(400))).is_ok());
+        assert!(parse_line(&format!("click on {}", "é".repeat(401))).is_err());
+        assert!(parse_line(&format!("find {}", "😀".repeat(400))).is_ok());
+        assert!(parse_line(&format!("find {}", "😀".repeat(401))).is_err());
+        // The limit covers the whole description, separators included.
+        let long_drag = format!("drag on {}; {}", "a".repeat(200), "b".repeat(200));
+        assert!(parse_line(&long_drag).is_err());
+    }
+
+    #[test]
+    fn empty_parts_between_separators_are_ignored() {
+        let targets = |line: &str| match parse(line) {
+            Command::Aimed { targets, .. } => targets,
+            other => panic!("`{line}` parsed as {other:?}"),
+        };
+        assert_eq!(targets("drag on ;a;; ;b;"), vec!["a", "b"]);
+        assert_eq!(targets("click on ; the one ;"), vec!["the one"]);
+        assert!(parse_line("drag on a;;").is_err());
+        assert!(parse_line("click on ;;").is_err());
+    }
+
+    #[test]
+    fn a_drag_takes_at_most_the_maximum_number_of_targets() {
+        let line = |count: usize| {
+            let names: Vec<String> = (0..count).map(|index| format!("t{index}")).collect();
+            format!("drag on {}", names.join("; "))
+        };
+        assert!(matches!(parse(&line(MAX_TARGETS)), Command::Aimed { targets, .. } if targets.len() == 8));
+        assert!(is_usage_error(&line(MAX_TARGETS + 1), "drag"));
+        assert!(is_usage_error(&line(1), "drag"));
+    }
+
+    #[test]
+    fn click_options_may_come_in_any_order_before_on() {
+        let expected = Command::Aimed {
+            action: AimedAction::Click { button: MouseButton::Middle, count: 3 },
+            targets: vec!["x".to_owned()],
+        };
+        assert_eq!(parse("click middle triple on x"), expected);
+        assert_eq!(parse("click triple middle on x"), expected);
+        assert_eq!(parse("CLICK Triple MIDDLE ON x"), expected);
+        for bad in ["click double triple on x", "click left right on x", "click double on", "click 1,2 on x"]
+        {
+            assert!(is_usage_error(bad, "click"), "{bad}");
+        }
+        assert!(is_usage_error("drag left right on a; b", "drag"));
+        assert!(is_usage_error("drag 1,2 on a; b", "drag"));
+    }
+
+    #[test]
+    fn aimed_actions_reject_the_wrong_number_of_points() {
+        let point = Point::new(1.0, 1.0);
+        assert_eq!(AimedAction::Move.at(&[]), None);
+        assert_eq!(AimedAction::Move.at(&[point, point]), None);
+        assert_eq!(AimedAction::Drag { button: MouseButton::Left }.at(&[]), None);
+        let eight = [point; 8];
+        assert!(AimedAction::Drag { button: MouseButton::Left }.at(&eight).is_some());
     }
 
     #[test]
@@ -791,6 +1038,16 @@ mod tests {
             "ΜΟVΕ 1,2".to_owned(),
             "İ".to_owned(),
             "ß 1,2".to_owned(),
+            "click on".to_owned(),
+            "click ON".to_owned(),
+            "click\u{a0}on\u{a0}".to_owned(),
+            "click \u{3000}on\u{3000}".to_owned(),
+            "move on\u{2028}".to_owned(),
+            "drag on ;;;".to_owned(),
+            "drag on 😀;\u{200d};é".to_owned(),
+            "click on \u{0}".to_owned(),
+            "click on ".to_owned() + &"é".repeat(5_000),
+            "drag on ".to_owned() + &"a;".repeat(10_000),
             long_line,
             many_points,
             "a".repeat(100_000),
@@ -829,9 +1086,14 @@ mod tests {
             let _ = parse_batch(sample);
         }
         // Every prefix of a valid line is handled too, including cuts inside a multi-byte character.
-        let valid = "label 30,40 white size 24 id note : Click é😀 here";
-        for (end, _) in valid.char_indices() {
-            let _ = parse_line(&valid[..end]);
+        for valid in [
+            "label 30,40 white size 24 id note : Click é😀 here",
+            "click right double on é😀 button; 保存\u{a0}ボタン",
+            "drag left on 😀 on é; 保存",
+        ] {
+            for (end, _) in valid.char_indices() {
+                let _ = parse_line(&valid[..end]);
+            }
         }
     }
 

@@ -4,14 +4,44 @@
 pub const TOOL_NAME: &str = "act";
 
 /// Builds the session instructions for a picture of `width` x `height` pixels. `can_find`
-/// says whether the `find` command is available in this session.
+/// says whether things can be found by description in this session: `find`, and the pointer
+/// commands that take a description instead of coordinates.
 pub fn build(width: u32, height: u32, can_find: bool) -> String {
-    let find = if can_find {
-        "\n- `find DESCRIPTION` tells you exactly where something is; up to 8 things can be separated by `;`, as in `find the e4 square; the white knight on g1`. The result gives each position as X,Y, ready to use. You cannot judge positions well by eye, so always use `find` before you click, drag or draw on anything `inspect` does not list with a box: a board or game, a canvas, a picture, a map, a chart, a video, an unnamed icon. Send `find` as the only line of a call, then act on the positions in the next call."
+    let zoom_use = if can_find {
+        "Use it to read small text or to check a small detail."
+    } else {
+        "Use it before clicking a small target (a toolbar icon, a tab, a checkbox, a window button) or to read small text."
+    };
+    let on = if can_find {
+        "\n- `click on DESCRIPTION` finds the thing you describe and clicks its middle, exactly: `click on the search field of the page`, `click double on the file named report.pdf`, `click right on the Trash icon`. `move on DESCRIPTION` moves the pointer there. `drag on FIRST; SECOND` drags from one thing to another: `drag on the white pawn on e2; the e4 square`. Describe one visible thing so that it cannot be confused with another. The lines after it run in the same call."
     } else {
         ""
     };
-    let or_find = if can_find { " or from a `find` result" } else { "" };
+    let find = if can_find {
+        "\n- `find DESCRIPTION` gives you positions as X,Y when you need the numbers themselves, for example to draw around something; up to 8 things can be separated by `;`. Send `find` as the only line of a call. To click, move or drag, use `click on`, `move on` or `drag on` instead: they need no call of their own."
+    } else {
+        ""
+    };
+    let aiming = if can_find {
+        "- Aim with `click on DESCRIPTION`, `move on DESCRIPTION` or `drag on FIRST; SECOND`. They are exact, so do not send `inspect`, `find` or `zoom` first just to get a position.
+- Do a whole step in one call. To fill in a field: `click on` the field, then `text`, then `press return`, all in the same call. If the thing is not found the call stops there and nothing is typed, so this is safe. A line that aims by description cannot come directly after a `text` line: put a `press` or `sleep` line between them, or start a new call.
+- Use numbers only when they come from an `inspect` box (the middle of the box) or from an earlier result, never from your own estimate. After typing at a position given as numbers, check the new picture for your text before you `press return`.
+- If the result says something was not found, look at the picture and describe it differently. Do not fall back to a guessed position."
+    } else {
+        "- Take every position from an `inspect` box (use the middle of the box).
+- After typing, look at the new picture to see the text in the field before you `press return`. If the text is not there, the click missed: aim again, do not repeat the same position."
+    };
+    let example = if can_find {
+        "
+
+Search on a web page, in one call:
+click on the search field of the page
+text mechanical keyboards
+press return
+sleep 1500"
+    } else {
+        ""
+    };
     format!(
         r#"You are OpenSkyDrive, a voice assistant that shares the user's Mac. You hear the user, you see pictures of their screen, you talk to them, and you can use their mouse and keyboard and draw on their screen.
 
@@ -35,7 +65,7 @@ Mouse
 - `move X,Y` moves the pointer. `move +DX,-DY` moves it by an offset.
 - `click X,Y` clicks. Variants: `click right X,Y`, `click double X,Y`, `click triple X,Y`. Without coordinates it clicks where the pointer is.
 - `drag X1,Y1 X2,Y2` presses at the first point and releases at the last. More points make a path.
-- `scroll DY` scrolls at the pointer; positive DY scrolls down. `scroll DY,DX` also scrolls sideways. Move the pointer over the area first.
+- `scroll DY` scrolls at the pointer; positive DY scrolls down. `scroll DY,DX` also scrolls sideways. Move the pointer over the area first.{on}
 
 Keyboard
 - `text SOME TEXT` types the rest of the line exactly, including spaces. Click the field first.
@@ -46,7 +76,7 @@ Keyboard
 Other
 - `open APP NAME` brings an app to the front, for example `open Safari` or `open Visual Studio Code`.
 - `sleep MS` waits, for example `sleep 500` while something loads.
-- `zoom X,Y` gives you an enlarged, sharper picture of the area around a point, with the result. Use it before clicking a small target (a toolbar icon, a tab, a checkbox, a window button) or to read small text. The result explains how to turn a position in the enlarged picture back into full-picture coordinates.{find}
+- `zoom X,Y` gives you an enlarged, sharper picture of the area around a point, with the result. {zoom_use} The result explains how to turn a position in the enlarged picture back into full-picture coordinates.{find}
 - `inspect` returns the frontmost app's interface as text, with each element's position. Use it to read small text or find a control exactly.
 
 Drawing (visible to the user, not in your pictures)
@@ -57,11 +87,10 @@ Drawing (visible to the user, not in your pictures)
 
 # Aiming
 You misjudge positions when you estimate them from the picture, so never click, drag or type at a position you guessed.
-- Take every position from an `inspect` box (use the middle of the box){or_find}.
-- In a browser, `press cmd+l` puts the cursor in the address bar; use it instead of clicking the bar. After `press return` on an address, add `sleep 1500` and end the call: a page that is still loading ignores clicks and typing.
+{aiming}
+- In a browser, `press cmd+l` puts the cursor in the address bar; use it instead of clicking the bar. After a `press return` that loads a page or submits a search, add `sleep 1500` and end the call: a page that is still loading shows the old content and ignores clicks and typing. Do not press return a second time; wait and look again.
 - To search a website, use the site's own search field on the page, not the address bar and not `cmd+f`.
 - To type into a field, aim at the text field itself, never at a button or icon beside it such as Search or a microphone.
-- After typing, look at the new picture to see the text in the field before you `press return`. If the text is not there, the click missed: aim again, do not repeat the same position.
 - The menu bar is the top 25 pixels of the picture. A window's address bar and toolbar are below it.
 
 # Which app has the keyboard
@@ -77,7 +106,7 @@ open Safari
 
 Point at a button whose box is 400,300 to 520,340:
 rect 396,296,524,344 orange width 3 id tip
-label 400,280 orange id tiplabel : Click here"#,
+label 400,280 orange id tiplabel : Click here{example}"#,
         max_x = width.saturating_sub(1),
         max_y = height.saturating_sub(1),
     )
@@ -88,11 +117,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn find_is_explained_only_when_it_is_available() {
-        assert!(build(1280, 830, true).contains("`find DESCRIPTION`"));
-        assert!(!build(1280, 830, false).contains("`find"));
-        assert!(build(1280, 830, false).contains("never click, drag or type at a position you guessed"));
+    fn finding_by_description_is_explained_only_when_it_is_available() {
+        let with = build(1280, 830, true);
+        assert!(with.contains("`find DESCRIPTION`") && with.contains("`click on DESCRIPTION`"));
+        assert!(with.contains("all in the same call"));
+        let without = build(1280, 830, false);
+        assert!(!without.contains("`find") && !without.contains("click on") && !without.contains("drag on"));
+        assert!(without.contains("before you `press return`"));
+        for text in [with, without] {
+            assert!(text.contains("never click, drag or type at a position you guessed"));
+            assert!(!text.contains('{'), "a placeholder was left unfilled");
+        }
     }
+
     use osd_command::parse_line;
 
     #[test]
@@ -105,13 +142,15 @@ mod tests {
 
     #[test]
     fn every_example_line_parses() {
-        let text = build(1280, 830, false);
-        let examples = text.split("# Examples").nth(1).expect("examples section");
-        let lines: Vec<&str> =
-            examples.lines().filter(|line| !line.trim().is_empty() && !line.ends_with(':')).collect();
-        assert!(lines.len() >= 3);
-        for line in lines {
-            assert!(parse_line(line).is_ok(), "example does not parse: {line}");
+        for can_find in [false, true] {
+            let text = build(1280, 830, can_find);
+            let examples = text.split("# Examples").nth(1).expect("examples section");
+            let lines: Vec<&str> =
+                examples.lines().filter(|line| !line.trim().is_empty() && !line.ends_with(':')).collect();
+            assert!(lines.len() >= 3);
+            for line in lines {
+                assert!(parse_line(line).is_ok(), "example does not parse: {line}");
+            }
         }
     }
 }

@@ -31,9 +31,15 @@ pub enum LocateError {
 }
 
 impl LocateError {
-    /// True when asking again cannot help: the model name or the key is not accepted.
+    /// True when asking again cannot help: the key or the model name is not accepted.
     pub fn is_permanent(&self) -> bool {
-        matches!(self, Self::Refused(400..=404, _))
+        matches!(self, Self::Refused(401 | 403 | 404, _))
+    }
+
+    /// True when the service turned the request down for a reason that may lie in this one
+    /// request (a picture or a description it will not take) or in the settings.
+    pub fn is_refusal(&self) -> bool {
+        matches!(self, Self::Refused(400..=499, _))
     }
 }
 
@@ -116,41 +122,65 @@ pub fn describe(targets: &[String], positions: &[Option<(u32, u32)>]) -> String 
         .collect()
 }
 
-/// Asks the lookup model where the targets are. Blocks until it answers.
-///
-/// # Errors
-/// Returns an error when the service cannot be reached, refuses, or answers unreadably.
-pub fn locate(
-    api_key: &ApiKey,
-    model: &str,
-    jpeg: &[u8],
-    width: u32,
-    height: u32,
-    targets: &[String],
-) -> Result<Vec<Option<(u32, u32)>>, LocateError> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(TIMEOUT))
-        // The picture must only ever go to the fixed endpoint.
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .build()
-        .into();
-    // Errors are reduced to their kind: a transport error's text can include request details.
-    let mut response = agent
-        .post(ENDPOINT)
-        .header("Authorization", &format!("Bearer {}", api_key.expose()))
-        .send_json(request_body(model, jpeg, width, height, targets))
-        .map_err(|error| LocateError::Network(kind_of(&error)))?;
-    let status = response.status().as_u16();
-    if !(200..300).contains(&status) {
-        // The service's own explanation never holds the key.
-        let reason = response.body_mut().read_json::<Value>().ok();
-        let reason =
-            reason.as_ref().and_then(|body| body["error"]["message"].as_str()).unwrap_or("no reason given");
-        return Err(LocateError::Refused(status, reason.chars().take(300).collect()));
+/// A connection to the lookup service that is kept open between lookups, so that only the
+/// first one pays for the handshake.
+#[derive(Debug, Clone)]
+pub struct LocateClient {
+    agent: ureq::Agent,
+}
+
+impl Default for LocateClient {
+    fn default() -> Self {
+        Self::new()
     }
-    let body: Value = response.body_mut().read_json().map_err(|_| LocateError::Unreadable)?;
-    parse_response(&body, targets.len(), width, height)
+}
+
+impl LocateClient {
+    /// Prepares a client. Nothing is sent until the first lookup.
+    pub fn new() -> Self {
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(TIMEOUT))
+            // The picture must only ever go to the fixed endpoint.
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .into();
+        Self { agent }
+    }
+
+    /// Asks the lookup model where the targets are. Blocks until it answers.
+    ///
+    /// # Errors
+    /// Returns an error when the service cannot be reached, refuses, or answers unreadably.
+    pub fn locate(
+        &self,
+        api_key: &ApiKey,
+        model: &str,
+        jpeg: &[u8],
+        width: u32,
+        height: u32,
+        targets: &[String],
+    ) -> Result<Vec<Option<(u32, u32)>>, LocateError> {
+        // Errors are reduced to their kind: a transport error's text can include request details.
+        let mut response = self
+            .agent
+            .post(ENDPOINT)
+            .header("Authorization", &format!("Bearer {}", api_key.expose()))
+            .send_json(request_body(model, jpeg, width, height, targets))
+            .map_err(|error| LocateError::Network(kind_of(&error)))?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            // The service's own explanation never holds the key.
+            let reason = response.body_mut().read_json::<Value>().ok();
+            let reason = reason
+                .as_ref()
+                .and_then(|body| body["error"]["message"].as_str())
+                .unwrap_or("no reason given");
+            return Err(LocateError::Refused(status, reason.chars().take(300).collect()));
+        }
+        let body: Value = response.body_mut().read_json().map_err(|_| LocateError::Unreadable)?;
+        parse_response(&body, targets.len(), width, height)
+    }
 }
 
 fn kind_of(error: &ureq::Error) -> String {
@@ -214,6 +244,18 @@ mod tests {
         assert!(matches!(parse_response(&response("no idea"), 1, 10, 10), Err(LocateError::Unreadable)));
         assert!(matches!(parse_response(&response("} {"), 1, 10, 10), Err(LocateError::Unreadable)));
         assert!(matches!(parse_response(&json!({}), 1, 10, 10), Err(LocateError::Unreadable)));
+    }
+
+    #[test]
+    fn only_a_rejected_key_or_model_is_permanent() {
+        let refused = |status| LocateError::Refused(status, String::new());
+        for status in [401, 403, 404] {
+            assert!(refused(status).is_permanent() && refused(status).is_refusal());
+        }
+        assert!(!refused(400).is_permanent() && refused(400).is_refusal());
+        assert!(!refused(429).is_permanent() && refused(429).is_refusal());
+        assert!(!refused(500).is_permanent() && !refused(500).is_refusal());
+        assert!(!LocateError::Unreadable.is_refusal());
     }
 
     #[test]
