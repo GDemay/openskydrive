@@ -331,6 +331,10 @@ impl CallLog {
             Some(app) => report.push_str(&format!(" The frontmost app is {app}; keys and text go there.")),
             None => report.push_str(" The frontmost app is unknown."),
         }
+        if self.failure.is_none() {
+            // Without this the model tends to announce every step of a long task.
+            report.push_str(" If the task is not finished, call the tool again now without saying anything.");
+        }
         report.push_str(if has_picture {
             " A new picture follows; check it before continuing."
         } else {
@@ -527,8 +531,26 @@ mod tests {
         log.record_success();
         assert_eq!(
             log.report(Some(Point::new(10.4, 20.6)), true, Some("Notes")),
-            "All 2 commands ran. Pointer at 10,21. The frontmost app is Notes; keys and text go there. A new picture follows; check it before continuing."
+            "All 2 commands ran. Pointer at 10,21. The frontmost app is Notes; keys and text go there. If the task is not finished, call the tool again now without saying anything. A new picture follows; check it before continuing."
         );
+    }
+
+    #[test]
+    fn the_keep_going_sentence_is_only_in_a_clean_report() {
+        const SENTENCE: &str = "call the tool again now without saying anything";
+        let mut clean = CallLog::default();
+        clean.record_success();
+        assert!(clean.report(None, true, Some("Notes")).contains(SENTENCE));
+        let mut failed = CallLog::default();
+        failed.record_success();
+        failed.fail("`press down x2`: it broke");
+        assert!(!failed.report(None, true, Some("Notes")).contains(SENTENCE));
+    }
+
+    #[test]
+    fn a_row_of_keys_is_logged_unchanged() {
+        assert_eq!(loggable("press down left x10"), "press down left x10");
+        assert_eq!(loggable("press cmd+z cmd+shift+z"), "press cmd+z cmd+shift+z");
     }
 
     #[test]
