@@ -22,6 +22,21 @@ mod parse;
 pub use color::Color;
 pub use draw::{Shape, ShapeKind, Style};
 pub use key::{Key, KeyChord, Modifiers, NamedKey};
+/// What `window` does to the frontmost window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowAction {
+    /// Fill the left half of the screen.
+    Left,
+    /// Fill the right half of the screen.
+    Right,
+    /// Fill the screen, below the menu bar and beside the Dock.
+    Maximize,
+    /// Send the window to the Dock.
+    Minimize,
+    /// Close the window.
+    Close,
+}
+
 pub use parse::{MAX_KEY_PRESSES, MAX_TARGETS, ParseError, parse_batch, parse_line};
 
 /// A point in picture pixels, origin top-left.
@@ -167,6 +182,8 @@ pub enum Command {
     },
     /// Bring an app to the front by name, starting it if it is not running.
     Open(String),
+    /// Arrange the frontmost window.
+    Window(WindowAction),
     /// Ask where things are in the picture: descriptions separated by `;`.
     Find(String),
     /// A pointer command aimed at things described in words instead of at coordinates. The

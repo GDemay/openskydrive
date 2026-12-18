@@ -2,7 +2,7 @@
 
 use crate::{
     AimedAction, Color, Command, HoldTarget, KeyChord, MouseButton, MoveTarget, Point, Shape, ShapeKind,
-    Style,
+    Style, WindowAction,
 };
 
 /// Longest pause a single `sleep` may request, so a bad command cannot stall a session.
@@ -82,6 +82,7 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
         "hotkey" => parse_hotkey(rest),
         "sleep" => parse_sleep(rest),
         "open" => parse_open(rest),
+        "window" => parse_window(rest),
         "find" => parse_find(rest),
         "zoom" => parse_point(rest)
             .map(Command::Zoom)
@@ -378,6 +379,24 @@ fn parse_open(rest: &str) -> Result<Command, ParseError> {
         return Err(usage("open", "open APP NAME, for example open Safari"));
     }
     Ok(Command::Open(rest.to_owned()))
+}
+
+/// Parses `window left|right|maximize|minimize|close`.
+fn parse_window(rest: &str) -> Result<Command, ParseError> {
+    let action = match rest.to_ascii_lowercase().as_str() {
+        "left" => WindowAction::Left,
+        "right" => WindowAction::Right,
+        "maximize" | "maximise" => WindowAction::Maximize,
+        "minimize" | "minimise" => WindowAction::Minimize,
+        "close" => WindowAction::Close,
+        _ => {
+            return Err(usage(
+                "window",
+                "window left, window right, window maximize, window minimize or window close; it acts on the frontmost window",
+            ));
+        }
+    };
+    Ok(Command::Window(action))
 }
 
 /// Parses `find DESCRIPTION; DESCRIPTION`. The text is only ever sent as a description of
@@ -815,6 +834,52 @@ mod tests {
     }
 
     #[test]
+    fn parses_window_commands() {
+        use crate::WindowAction;
+        let cases = [
+            ("window left", WindowAction::Left),
+            ("window right", WindowAction::Right),
+            ("window maximize", WindowAction::Maximize),
+            ("WINDOW Maximise", WindowAction::Maximize),
+            ("window minimize", WindowAction::Minimize),
+            ("window  minimise ", WindowAction::Minimize),
+            ("window close", WindowAction::Close),
+        ];
+        for (line, action) in cases {
+            assert_eq!(parse(line), Command::Window(action), "{line}");
+        }
+    }
+
+    #[test]
+    fn rejects_window_commands_that_name_no_known_action() {
+        for line in ["window", "window up", "window left right", "window close Safari", "window 100,100"] {
+            assert!(parse_line(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn window_commands_accept_tabs_and_reject_look_alikes_and_trailing_text() {
+        use crate::WindowAction;
+        assert_eq!(parse("window\tleft"), Command::Window(WindowAction::Left));
+        assert_eq!(parse("window\u{a0}left"), Command::Window(WindowAction::Left));
+        assert_eq!(parse("window \t close\t"), Command::Window(WindowAction::Close));
+        let rejected = [
+            "window l\u{435}ft",
+            "window left\u{200b}",
+            "window left.",
+            "window left, close",
+            "window max imize",
+            "windowleft",
+            "window \u{ff4c}\u{ff45}\u{ff46}\u{ff54}",
+        ];
+        for line in rejected {
+            assert!(parse_line(line).is_err(), "{line:?}");
+        }
+        let long = format!("window {}", "left ".repeat(20_000));
+        assert!(parse_line(&long).is_err());
+    }
+
+    #[test]
     fn parses_rows_of_keys_with_a_repeat_count() {
         let chord = |text: &str| KeyChord::parse(text).expect("a chord");
         assert_eq!(parse("press down"), Command::Press(chord("down")));
@@ -1176,6 +1241,12 @@ mod tests {
             "click on \u{0}".to_owned(),
             "click on ".to_owned() + &"é".repeat(5_000),
             "drag on ".to_owned() + &"a;".repeat(10_000),
+            "window".to_owned(),
+            "window \u{0}".to_owned(),
+            "window l\u{435}ft".to_owned(),
+            "window İ".to_owned(),
+            "window ".to_owned() + &"left ".repeat(20_000),
+            "window ".to_owned() + &"é".repeat(100_000),
             long_line,
             many_points,
             "a".repeat(100_000),
