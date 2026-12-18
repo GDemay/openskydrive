@@ -1,6 +1,9 @@
 //! The real macOS event sink, built on `CGEvent`.
 
-use crate::{EventSink, InputError, KeyDown, KeyWatch, MouseAction, PersonKey, PictureGeometry, ScreenPoint};
+use crate::{
+    EventSink, InputError, KeyDown, KeyWatch, MouseAction, PersonKey, PictureGeometry, ScreenPoint,
+    WindowOnScreen,
+};
 use core_foundation::runloop::{CFRunLoop, kCFRunLoopCommonModes};
 use core_graphics::display::CGDisplay;
 use core_graphics::event::{
@@ -47,6 +50,53 @@ pub fn has_input_permission() -> bool {
 pub fn request_input_permission() -> bool {
     // SAFETY: takes no arguments and has no preconditions; it may show a system dialog.
     unsafe { CGRequestPostEventAccess() }
+}
+
+/// Every window on screen, from front to back. `None` when the system gives no list.
+pub fn windows_on_screen() -> Option<Vec<WindowOnScreen>> {
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+    use core_foundation::number::CFNumber;
+    use core_foundation::string::{CFString, CFStringRef};
+    use core_graphics::geometry::CGRect;
+    use core_graphics::window::{
+        copy_window_info, kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer,
+        kCGWindowListOptionOnScreenOnly, kCGWindowOwnerPID,
+    };
+
+    let list = copy_window_info(kCGWindowListOptionOnScreenOnly, kCGNullWindowID)?;
+    // SAFETY: these are constant strings owned by the system for the life of the process.
+    let key = |name: CFStringRef| unsafe { CFString::wrap_under_get_rule(name) };
+    // SAFETY: reading the statics only copies a pointer the system set up at load time.
+    let (owner_key, layer_key, bounds_key, alpha_key) =
+        unsafe { (key(kCGWindowOwnerPID), key(kCGWindowLayer), key(kCGWindowBounds), key(kCGWindowAlpha)) };
+    let windows = list
+        .iter()
+        .filter_map(|item| {
+            // SAFETY: the window list is documented to hold dictionaries with string keys;
+            // the array keeps each one alive while it is read here.
+            let window: CFDictionary<CFString, CFType> =
+                unsafe { CFDictionary::wrap_under_get_rule((*item).cast::<_>() as CFDictionaryRef) };
+            let number = |key: &CFString| window.find(key)?.downcast::<CFNumber>()?.to_i32();
+            let bounds = window.find(&bounds_key)?.downcast::<CFDictionary>()?;
+            let bounds = CGRect::from_dict_representation(&bounds)?;
+            Some(WindowOnScreen {
+                process_id: number(&owner_key)?,
+                layer: number(&layer_key)?,
+                x: bounds.origin.x,
+                y: bounds.origin.y,
+                width: bounds.size.width,
+                height: bounds.size.height,
+                // A window whose alpha cannot be read is taken as visible.
+                is_visible: window
+                    .find(&alpha_key)
+                    .and_then(|alpha| alpha.downcast::<CFNumber>())
+                    .and_then(|alpha| alpha.to_f64())
+                    .is_none_or(|alpha| alpha > 0.0),
+            })
+        })
+        .collect();
+    Some(windows)
 }
 
 /// Geometry for a picture of the given pixel size that covers the whole main display.
@@ -258,5 +308,21 @@ impl EventSink for CgSink {
 
     fn pause(&mut self, duration: Duration) {
         std::thread::sleep(duration);
+    }
+}
+
+#[cfg(test)]
+mod window_list_tests {
+    use super::windows_on_screen;
+
+    /// Reads the real window list. It may be empty where there is no screen, so only what
+    /// must hold for any answer is checked.
+    #[test]
+    fn listed_windows_have_an_owner_and_a_size() {
+        let windows = windows_on_screen().unwrap_or_default();
+        for window in &windows {
+            assert!(window.process_id > 0, "{window:?}");
+            assert!(window.width >= 0.0 && window.height >= 0.0, "{window:?}");
+        }
     }
 }
