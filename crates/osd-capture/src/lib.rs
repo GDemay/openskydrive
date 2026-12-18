@@ -87,6 +87,15 @@ pub fn has_changed(before: &[u8], after: &[u8]) -> bool {
     changed as f64 >= before.len() as f64 * CHANGED_SHARE
 }
 
+/// True when two thumbnails show the same screen: no cell differs by more than a blinking
+/// caret or a ticking clock would cause. Stricter than "not [`has_changed`]", which lets a
+/// small change through. Thumbnails of different sizes, or empty ones, are never the same.
+pub fn is_same_screen(before: &[u8], after: &[u8]) -> bool {
+    !before.is_empty()
+        && before.len() == after.len()
+        && before.iter().zip(after).all(|(old, new)| old.abs_diff(*new) <= CELL_THRESHOLD)
+}
+
 /// Why a capture failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CaptureError {
@@ -171,6 +180,11 @@ impl ChangeDetector {
         has_changed(&self.last, &frame.thumbnail)
     }
 
+    /// True if `frame` shows the same screen as the last remembered picture, cell for cell.
+    pub fn shows_the_same(&self, frame: &Frame) -> bool {
+        is_same_screen(&self.last, &frame.thumbnail)
+    }
+
     /// Remembers `frame` as the picture the model now has.
     pub fn remember(&mut self, frame: &Frame) {
         self.last.clone_from(&frame.thumbnail);
@@ -187,6 +201,86 @@ mod tests {
 
     fn layout(width: usize, height: usize) -> PixelLayout {
         PixelLayout { width, height, bytes_per_row: width * 4, bytes_per_pixel: 4 }
+    }
+
+    #[test]
+    fn the_same_screen_allows_no_changed_cell_at_all() {
+        let before = vec![100_u8; 2560];
+        let mut after = before.clone();
+        assert!(is_same_screen(&before, &after));
+        after[7] = 116;
+        assert!(is_same_screen(&before, &after), "a caret's worth of difference");
+        after[7] = 117;
+        assert!(!is_same_screen(&before, &after), "one changed cell is a change");
+        assert!(!has_changed(&before, &after), "though far too little to send a new picture for");
+    }
+
+    #[test]
+    fn screens_that_cannot_be_compared_are_never_the_same() {
+        assert!(!is_same_screen(&[], &[]));
+        assert!(!is_same_screen(&[1, 2], &[1, 2, 3]));
+        let detector = ChangeDetector::default();
+        assert!(!detector.shows_the_same(&frame(vec![5; 16])), "nothing remembered yet");
+    }
+
+    #[test]
+    fn the_detector_recognises_the_picture_it_remembers() {
+        let mut detector = ChangeDetector::default();
+        detector.remember(&frame(vec![5; 16]));
+        assert!(detector.shows_the_same(&frame(vec![5; 16])));
+        assert!(!detector.shows_the_same(&frame(vec![90; 16])));
+    }
+
+    #[test]
+    fn the_threshold_is_exact_for_brighter_and_darker_cells_and_u8_extremes() {
+        let cases: [(u8, u8, bool); 8] = [
+            (100, 116, true),
+            (100, 117, false),
+            (116, 100, true),
+            (117, 100, false),
+            (0, 16, true),
+            (0, 17, false),
+            (255, 239, true),
+            (255, 238, false),
+        ];
+        for (before_cell, after_cell, expected) in cases {
+            let before = vec![before_cell; 8];
+            let after = vec![after_cell; 8];
+            assert_eq!(is_same_screen(&before, &after), expected, "{before_cell} vs {after_cell}");
+        }
+        assert!(!is_same_screen(&[0; 4], &[255; 4]), "black against white");
+    }
+
+    #[test]
+    fn comparing_screens_gives_the_same_answer_in_either_order() {
+        let pairs: [(Vec<u8>, Vec<u8>); 4] = [
+            (vec![10, 20, 30], vec![26, 4, 46]),
+            (vec![10, 20, 30], vec![27, 20, 30]),
+            (vec![0, 255], vec![255, 0]),
+            (vec![], vec![]),
+        ];
+        for (first, second) in pairs {
+            assert_eq!(
+                is_same_screen(&first, &second),
+                is_same_screen(&second, &first),
+                "{first:?} vs {second:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_same_screen_is_never_reported_as_changed() {
+        let base = vec![100_u8; 2560];
+        let mut caret = base.clone();
+        caret[0] = 116;
+        let mut clock = base.clone();
+        for cell in clock.iter_mut().take(30) {
+            *cell = 90;
+        }
+        for after in [base.clone(), caret, clock, vec![116; 2560], vec![84; 2560]] {
+            assert!(is_same_screen(&base, &after));
+            assert!(!has_changed(&base, &after), "same screen must not count as changed");
+        }
     }
 
     #[test]
