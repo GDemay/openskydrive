@@ -1,13 +1,22 @@
-//! The menu-bar item: shows that a session is running and offers Stop and Quit.
+//! The menu-bar item: shows that a session is running and offers Stop, Quit and a switch for
+//! the assistant's cursor.
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength};
+use objc2_app_kit::{
+    NSControlStateValue, NSControlStateValueOff, NSControlStateValueOn, NSMenu, NSMenuItem, NSStatusBar,
+    NSStatusItem, NSVariableStatusItemLength,
+};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, ns_string};
+use std::cell::Cell;
 
 /// What the menu's commands do.
 pub struct Actions {
+    /// Whether the assistant's cursor is shown; the menu item's tick follows it.
+    pub is_cursor_shown: Cell<bool>,
+    /// Shows or hides the assistant's cursor.
+    pub on_cursor_shown: Box<dyn Fn(bool)>,
     /// Stop what the assistant is saying and doing; the session goes on.
     pub on_stop: Box<dyn Fn()>,
     /// End the session and the app.
@@ -27,6 +36,17 @@ define_class!(
         #[unsafe(method(stop:))]
         fn stop(&self, _sender: Option<&AnyObject>) {
             (self.ivars().on_stop)();
+        }
+
+        #[unsafe(method(toggleCursor:))]
+        fn toggle_cursor(&self, sender: Option<&AnyObject>) {
+            let actions = self.ivars();
+            let is_shown = !actions.is_cursor_shown.get();
+            actions.is_cursor_shown.set(is_shown);
+            if let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) {
+                item.setState(tick(is_shown));
+            }
+            (actions.on_cursor_shown)(is_shown);
         }
 
         #[unsafe(method(quit:))]
@@ -74,9 +94,18 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     menu.addItem(&header);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&menu_item(mtm, ns_string!("Stop (Esc Esc)"), Some(sel!(stop:)), &target));
+    let cursor = menu_item(mtm, ns_string!("Show Cursor"), Some(sel!(toggleCursor:)), &target);
+    cursor.setState(tick(target.ivars().is_cursor_shown.get()));
+    menu.addItem(&cursor);
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&menu_item(mtm, ns_string!("Quit OpenSkyDrive"), Some(sel!(quit:)), &target));
     item.setMenu(Some(&menu));
     StatusItem { item, _target: target }
+}
+
+/// The tick beside a menu item that is switched on.
+fn tick(is_on: bool) -> NSControlStateValue {
+    if is_on { NSControlStateValueOn } else { NSControlStateValueOff }
 }
 
 fn menu_item(

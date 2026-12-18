@@ -3,6 +3,8 @@
 //! Each annotation is one Core Animation layer, so drawing is composited by the system and
 //! strokes can animate on without any per-frame work here.
 
+use crate::cursor::Mood;
+use crate::cursor_layer::CursorLayer;
 use crate::scene::{Scene, SceneChange, ShapeKey};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -18,8 +20,7 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSString, ns_string};
 use objc2_quartz_core::{
-    CABasicAnimation, CALayer, CAMediaTiming, CAShapeLayer, CATextLayer, CATransaction, kCALineCapRound,
-    kCALineJoinRound,
+    CABasicAnimation, CALayer, CAMediaTiming, CAShapeLayer, CATextLayer, kCALineCapRound, kCALineJoinRound,
 };
 use osd_command::{Color, Command, Point, Shape, ShapeKind};
 use std::collections::HashMap;
@@ -27,10 +28,6 @@ use std::path::Path;
 
 /// How long a stroke takes to draw itself on.
 const STROKE_ANIMATION_SECONDS: f64 = 0.22;
-/// How long the agent cursor takes to glide to a new position.
-const CURSOR_ANIMATION_SECONDS: f64 = 0.06;
-/// Radius of the agent cursor dot, in points.
-const CURSOR_RADIUS: CGFloat = 9.0;
 /// Padding around label text, in points.
 const LABEL_PADDING: CGFloat = 5.0;
 
@@ -38,7 +35,7 @@ const LABEL_PADDING: CGFloat = 5.0;
 pub struct OverlayWindow {
     window: Retained<NSWindow>,
     root: Retained<CALayer>,
-    cursor: Retained<CAShapeLayer>,
+    cursor: CursorLayer,
     layers: HashMap<ShapeKey, Retained<CALayer>>,
     scene: Scene,
     /// Screen points covered by one picture pixel.
@@ -93,9 +90,9 @@ impl OverlayWindow {
         root.setFrame(bounds);
         view.layer()?.addSublayer(&root);
 
-        let cursor = make_cursor_layer();
-        cursor.setHidden(true);
-        root.addSublayer(&cursor);
+        let cursor = CursorLayer::new();
+        root.addSublayer(cursor.trail());
+        root.addSublayer(cursor.layer());
 
         window.orderFrontRegardless();
         Some(Self {
@@ -137,9 +134,11 @@ impl OverlayWindow {
                         previous.removeFromSuperlayer();
                     }
                     self.root.addSublayer(&layer);
-                    // Keep the cursor above every annotation.
-                    self.cursor.removeFromSuperlayer();
-                    self.root.addSublayer(&self.cursor);
+                    // Keep the cursor and its trail above every annotation.
+                    for layer in [self.cursor.trail(), self.cursor.layer()] {
+                        layer.removeFromSuperlayer();
+                        self.root.addSublayer(layer);
+                    }
                 }
                 SceneChange::Remove(key) => {
                     if let Some(layer) = self.layers.remove(&key) {
@@ -155,29 +154,40 @@ impl OverlayWindow {
         }
     }
 
-    /// Moves the agent cursor to a picture position and makes it visible.
+    /// Glides the agent cursor to a picture position, showing it if it was not yet placed.
     pub fn set_cursor(&mut self, point: Point) {
-        let position = self.to_overlay(point);
-        CATransaction::begin();
-        CATransaction::setAnimationDuration(CURSOR_ANIMATION_SECONDS);
-        self.cursor.setHidden(false);
-        self.cursor.setPosition(position);
-        CATransaction::commit();
+        self.cursor.move_to(self.to_overlay(point));
     }
 
-    /// Hides the agent cursor.
+    /// Takes the agent cursor off the screen until it is next given a position.
     pub fn hide_cursor(&mut self) {
-        self.cursor.setHidden(true);
+        self.cursor.hide();
+    }
+
+    /// Shows a click where the agent cursor is.
+    pub fn click_cursor(&mut self) {
+        self.cursor.click();
+    }
+
+    /// Shows on the agent cursor what the assistant is doing.
+    pub fn set_cursor_mood(&mut self, mood: Mood) {
+        self.cursor.set_mood(mood);
+    }
+
+    /// Turns the agent cursor on or off. Drawings are not affected.
+    pub fn set_cursor_enabled(&mut self, is_enabled: bool) {
+        self.cursor.set_enabled(is_enabled);
     }
 
     /// Renders the overlay's current contents to a PNG file, on a dark background.
     ///
     /// This draws the layers directly, so it works without Screen Recording permission. It is
-    /// meant for checking what the overlay shows.
+    /// meant for checking what the overlay shows. With `is_in_motion` the picture is of this
+    /// very instant, animations part-way through; without it, of everything as it ends up.
     ///
     /// # Errors
     /// Returns a description of the step that failed.
-    pub fn snapshot_png(&self, path: &Path) -> Result<(), String> {
+    pub fn snapshot_png(&self, path: &Path, is_in_motion: bool) -> Result<(), String> {
         let bounds = self.root.bounds();
         let scale = self.backing_scale;
         let width = (bounds.size.width * scale).round() as usize;
@@ -200,7 +210,15 @@ impl OverlayWindow {
         CGContext::scale_ctm(Some(&context), scale, scale);
         CGContext::set_rgb_fill_color(Some(&context), 0.16, 0.17, 0.2, 1.0);
         CGContext::fill_rect(Some(&context), bounds);
-        self.root.renderInContext(&context);
+        // The presentation copy holds what is on screen at this instant, with every running
+        // animation part-way through; the layers themselves hold where things end up.
+        // SAFETY: called on the main thread, where the layer tree is used; the copy is only
+        // read, and dropped before this function returns.
+        let shown = if is_in_motion { unsafe { self.root.presentationLayer() } } else { None };
+        match shown {
+            Some(shown) => shown.renderInContext(&context),
+            None => self.root.renderInContext(&context),
+        }
         let image = CGBitmapContextCreateImage(Some(&context)).ok_or("could not read the bitmap")?;
         let bitmap = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &image);
         // SAFETY: PNG takes no properties, so an empty dictionary is valid.
@@ -338,21 +356,6 @@ impl OverlayWindow {
 fn cg_color(color: Color) -> CFRetained<CGColor> {
     let channel = |value: u8| CGFloat::from(value) / 255.0;
     CGColor::new_srgb(channel(color.r), channel(color.g), channel(color.b), channel(color.a))
-}
-
-fn make_cursor_layer() -> Retained<CAShapeLayer> {
-    let diameter = CURSOR_RADIUS * 2.0;
-    let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(diameter, diameter));
-    let path = CGMutablePath::new();
-    // SAFETY: `path` is valid, a null transform is allowed, and the rectangle is finite.
-    unsafe { CGMutablePath::add_ellipse_in_rect(Some(&path), std::ptr::null(), bounds) };
-    let layer = CAShapeLayer::new();
-    layer.setBounds(bounds);
-    layer.setPath(Some(&path));
-    layer.setFillColor(Some(&cg_color(Color { r: 0, g: 122, b: 255, a: 200 })));
-    layer.setStrokeColor(Some(&cg_color(Color::rgb(255, 255, 255))));
-    layer.setLineWidth(2.0);
-    layer
 }
 
 /// Makes a stroke draw itself from start to end.

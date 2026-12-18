@@ -289,6 +289,9 @@ impl Worker {
         match executor.execute(command) {
             Ok(()) => {
                 self.overlay.set_cursor(executor.pointer_in_picture()?);
+                if matches!(command, Command::Click { .. } | Command::Drag { .. }) {
+                    self.overlay.click_cursor();
+                }
                 Ok(())
             }
             Err(InputError::NotInput) => {
