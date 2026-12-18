@@ -135,6 +135,7 @@ impl<S: EventSink> Executor<S> {
                 Ok(())
             }
             Command::Open(_)
+            | Command::Window(_)
             | Command::Find(_)
             | Command::Aimed { .. }
             | Command::Zoom(_)
@@ -662,6 +663,23 @@ mod tests {
         for line in ["inspect", "stop", "clear", "circle 5,5,5"] {
             assert_eq!(run(&mut executor, line), Err(InputError::NotInput), "{line}");
         }
+    }
+
+    #[test]
+    fn window_commands_are_refused_without_sending_input() {
+        let mut executor = executor();
+        for line in [
+            "window left",
+            "window right",
+            "window maximize",
+            "window maximise",
+            "window minimize",
+            "window minimise",
+            "window close",
+        ] {
+            assert_eq!(run(&mut executor, line), Err(InputError::NotInput), "{line}");
+        }
+        assert!(executor.sink().events.is_empty());
     }
 
     #[test]
