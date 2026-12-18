@@ -6,6 +6,8 @@
 #[cfg(target_os = "macos")]
 pub mod macos;
 
+use std::time::Duration;
+
 /// One picture of the screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -158,6 +160,60 @@ pub fn zoom_region(x: f64, y: f64, width: f64, height: f64) -> Region {
     Region { left, top, right: left + region_width, bottom: top + region_height }
 }
 
+/// How long to wait for the screen to stop changing after the assistant has acted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettleRule {
+    /// Never done sooner than this: an app needs a moment before it starts to react.
+    pub at_least: Duration,
+    /// The screen counts as still once it has not changed for this long.
+    pub still_for: Duration,
+    /// Done at this point whatever the screen does, for a video or an animation that never stops.
+    pub at_most: Duration,
+}
+
+impl Default for SettleRule {
+    fn default() -> Self {
+        Self {
+            at_least: Duration::from_millis(250),
+            still_for: Duration::from_millis(200),
+            at_most: Duration::from_millis(1200),
+        }
+    }
+}
+
+/// Decides, from pictures taken one after another, when the screen has come to rest.
+///
+/// It uses the same measure as [`has_changed`], so a blinking caret or a small animation
+/// counts as still; a page being drawn or a window sliding in does not.
+#[derive(Debug)]
+pub struct Settler {
+    rule: SettleRule,
+    previous: Vec<u8>,
+    still_since: Duration,
+}
+
+impl Settler {
+    /// Starts watching with `rule`.
+    pub fn new(rule: SettleRule) -> Self {
+        Self { rule, previous: Vec::new(), still_since: Duration::ZERO }
+    }
+
+    /// Takes the thumbnail of a picture made `elapsed` after the assistant stopped acting.
+    /// True when that picture shows a screen at rest, or when the wait has run out.
+    pub fn observe(&mut self, elapsed: Duration, thumbnail: &[u8]) -> bool {
+        if has_changed(&self.previous, thumbnail) {
+            // Also the first picture: there is nothing yet to compare it with.
+            self.still_since = elapsed;
+            self.previous.clear();
+            self.previous.extend_from_slice(thumbnail);
+        }
+        if elapsed >= self.rule.at_most {
+            return true;
+        }
+        elapsed >= self.rule.at_least && elapsed.saturating_sub(self.still_since) >= self.rule.still_for
+    }
+}
+
 /// Remembers the last picture the model was given, so pictures of an unchanged screen can
 /// be skipped.
 #[derive(Debug, Default)]
@@ -187,6 +243,123 @@ mod tests {
 
     fn layout(width: usize, height: usize) -> PixelLayout {
         PixelLayout { width, height, bytes_per_row: width * 4, bytes_per_pixel: 4 }
+    }
+
+    const fn ms(milliseconds: u64) -> Duration {
+        Duration::from_millis(milliseconds)
+    }
+
+    #[test]
+    fn a_still_screen_settles_after_the_minimum_wait() {
+        let mut settler = Settler::new(SettleRule::default());
+        let still = vec![10_u8; 64];
+        assert!(!settler.observe(ms(0), &still));
+        assert!(!settler.observe(ms(100), &still));
+        assert!(!settler.observe(ms(200), &still), "still for long enough, but too soon after acting");
+        assert!(settler.observe(ms(250), &still));
+    }
+
+    #[test]
+    fn a_changing_screen_is_waited_for_until_it_rests() {
+        let mut settler = Settler::new(SettleRule::default());
+        assert!(!settler.observe(ms(0), &[10; 64]));
+        assert!(!settler.observe(ms(100), &[200; 64]));
+        assert!(!settler.observe(ms(250), &[90; 64]), "it changed again");
+        assert!(!settler.observe(ms(400), &[90; 64]), "still for 150 ms only");
+        assert!(settler.observe(ms(450), &[90; 64]));
+    }
+
+    #[test]
+    fn a_screen_that_never_rests_ends_the_wait_at_the_limit() {
+        let mut settler = Settler::new(SettleRule::default());
+        for step in 0..12_u64 {
+            let shade = if step % 2 == 0 { 10 } else { 200 };
+            assert!(!settler.observe(ms(step * 100), &[shade; 64]), "step {step}");
+        }
+        assert!(settler.observe(ms(1200), &[10; 64]));
+    }
+
+    #[test]
+    fn small_differences_do_not_restart_the_wait() {
+        let mut settler = Settler::new(SettleRule::default());
+        let mut blink = vec![10_u8; 400];
+        assert!(!settler.observe(ms(0), &blink));
+        blink[0] = 250;
+        assert!(settler.observe(ms(250), &blink), "one cell of 400 is a caret, not a change");
+    }
+
+    #[test]
+    fn a_missing_thumbnail_never_counts_as_still_before_the_limit() {
+        let mut settler = Settler::new(SettleRule::default());
+        assert!(!settler.observe(ms(0), &[]));
+        assert!(!settler.observe(ms(600), &[]));
+        assert!(settler.observe(ms(1200), &[]));
+    }
+
+    #[test]
+    fn a_screen_still_for_exactly_the_still_time_settles() {
+        let mut settler = Settler::new(SettleRule::default());
+        assert!(!settler.observe(ms(50), &[10; 64]));
+        assert!(!settler.observe(ms(249), &[10; 64]), "one millisecond short of both limits");
+        assert!(settler.observe(ms(250), &[10; 64]), "still for exactly 200 ms, at exactly the minimum");
+    }
+
+    #[test]
+    fn a_change_at_the_limit_still_ends_the_wait() {
+        let mut settler = Settler::new(SettleRule::default());
+        assert!(!settler.observe(ms(1100), &[10; 64]));
+        assert!(settler.observe(ms(1200), &[200; 64]), "changed this very moment, but time is up");
+    }
+
+    #[test]
+    fn a_picture_that_changes_size_restarts_the_wait() {
+        let mut settler = Settler::new(SettleRule::default());
+        assert!(!settler.observe(ms(0), &[10; 64]));
+        assert!(!settler.observe(ms(300), &[10; 32]), "a different size counts as a change");
+        assert!(!settler.observe(ms(450), &[10; 32]), "still for 150 ms only");
+        assert!(settler.observe(ms(500), &[10; 32]));
+    }
+
+    #[test]
+    fn zero_durations_settle_on_the_first_picture() {
+        let rule = SettleRule { at_least: ms(0), still_for: ms(0), at_most: ms(1000) };
+        let mut settler = Settler::new(rule);
+        assert!(settler.observe(ms(0), &[10; 64]));
+    }
+
+    #[test]
+    fn a_minimum_longer_than_the_limit_is_cut_short_by_the_limit() {
+        let rule = SettleRule { at_least: ms(500), still_for: ms(100), at_most: ms(300) };
+        let mut settler = Settler::new(rule);
+        assert!(!settler.observe(ms(0), &[10; 64]));
+        assert!(!settler.observe(ms(299), &[10; 64]), "past still_for but before at_least");
+        assert!(settler.observe(ms(300), &[10; 64]), "at_most wins over at_least");
+    }
+
+    #[test]
+    fn repeated_or_backwards_times_do_not_panic() {
+        let mut settler = Settler::new(SettleRule::default());
+        assert!(!settler.observe(ms(300), &[10; 64]));
+        assert!(!settler.observe(ms(300), &[10; 64]), "same time again");
+        assert!(!settler.observe(ms(100), &[10; 64]), "time went backwards");
+        assert!(!settler.observe(ms(50), &[200; 64]), "a change at an earlier time");
+        assert!(!settler.observe(ms(0), &[200; 64]));
+    }
+
+    #[test]
+    fn a_first_picture_taken_late_still_has_to_be_seen_still() {
+        let mut settler = Settler::new(SettleRule::default());
+        assert!(!settler.observe(ms(500), &[10; 64]), "past the minimum, but nothing to compare with yet");
+        assert!(!settler.observe(ms(699), &[10; 64]));
+        assert!(settler.observe(ms(700), &[10; 64]));
+    }
+
+    #[test]
+    fn the_default_rule_is_ordered_sensibly() {
+        let rule = SettleRule::default();
+        assert!(rule.still_for > Duration::ZERO);
+        assert!(rule.at_least < rule.at_most);
+        assert!(rule.still_for < rule.at_most);
     }
 
     #[test]
