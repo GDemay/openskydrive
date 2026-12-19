@@ -250,6 +250,7 @@ impl<S: EventSink> Executor<S> {
             if click > 1 {
                 self.pause(MULTI_CLICK_GAP);
             }
+            self.check_cancelled()?;
             self.sink.mouse(MouseAction::Down, button, position, click, self.held_modifiers)?;
             self.pause(CLICK_HOLD);
             let lifted = self.sink.mouse(MouseAction::Up, button, position, click, self.held_modifiers);
@@ -273,6 +274,7 @@ impl<S: EventSink> Executor<S> {
             self.geometry.to_screen(*point)?;
         }
         let start = self.glide_to(*first)?;
+        self.check_cancelled()?;
         self.sink.mouse(MouseAction::Down, button, start, 1, self.held_modifiers)?;
         self.held_button = Some(button);
         let dragged = self.drag_through(start, rest);
@@ -1295,5 +1297,134 @@ mod tests {
             key_events(&executor.sink().inner.events[before_retry..]),
             vec![(0x0B, false), (0x00, false)]
         );
+    }
+
+    /// A sink that sets the executor's cancel flag on a chosen zero-based `pause` call.
+    struct CancellingSink {
+        inner: RecordingSink,
+        cancel: Option<Arc<AtomicBool>>,
+        cancel_on_pause: usize,
+        pauses: usize,
+    }
+
+    impl CancellingSink {
+        fn on_pause(cancel_on_pause: usize) -> Self {
+            Self {
+                inner: RecordingSink::starting_at(ScreenPoint { x: 10.0, y: 10.0 }),
+                cancel: None,
+                cancel_on_pause,
+                pauses: 0,
+            }
+        }
+    }
+
+    impl EventSink for CancellingSink {
+        fn pointer_position(&mut self) -> Result<ScreenPoint, InputError> {
+            self.inner.pointer_position()
+        }
+
+        fn mouse(
+            &mut self,
+            action: MouseAction,
+            button: MouseButton,
+            at: ScreenPoint,
+            click_count: u8,
+            modifiers: Modifiers,
+        ) -> Result<(), InputError> {
+            self.inner.mouse(action, button, at, click_count, modifiers)
+        }
+
+        fn key(&mut self, keycode: u16, is_down: bool, modifiers: Modifiers) -> Result<(), InputError> {
+            self.inner.key(keycode, is_down, modifiers)
+        }
+
+        fn type_character(&mut self, character: char) -> Result<(), InputError> {
+            self.inner.type_character(character)
+        }
+
+        fn scroll(&mut self, dy: i32, dx: i32, modifiers: Modifiers) -> Result<(), InputError> {
+            self.inner.scroll(dy, dx, modifiers)
+        }
+
+        fn pause(&mut self, duration: Duration) {
+            if self.pauses == self.cancel_on_pause
+                && let Some(cancel) = &self.cancel
+            {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            self.pauses += 1;
+            self.inner.pause(duration);
+        }
+    }
+
+    fn cancelling_executor(cancel_on_pause: usize) -> Executor<CancellingSink> {
+        let geometry = PictureGeometry {
+            display_origin: ScreenPoint { x: 0.0, y: 0.0 },
+            points_per_pixel: 0.5,
+            width: 2000.0,
+            height: 1200.0,
+        };
+        let mut executor =
+            Executor::new(CancellingSink::on_pause(cancel_on_pause), geometry, ExecutorConfig::default());
+        let flag = executor.cancel_flag();
+        executor.sink.cancel = Some(flag);
+        executor
+    }
+
+    fn mouse_actions(events: &[RecordedEvent]) -> Vec<(MouseAction, u8)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                RecordedEvent::Mouse { action, click_count, .. } => Some((*action, *click_count)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cancelling_during_click_hold_lifts_the_button_and_skips_later_clicks() {
+        // Pause 0 is CLICK_HOLD inside the first click.
+        let mut executor = cancelling_executor(0);
+        let result = executor.execute(&parse_line("click triple").expect("valid"));
+        assert_eq!(result, Err(InputError::Cancelled));
+        assert!(!executor.is_holding(), "the pressed button must still be lifted");
+        assert_eq!(
+            mouse_actions(&executor.sink().inner.events),
+            vec![(MouseAction::Down, 1), (MouseAction::Up, 1)]
+        );
+    }
+
+    #[test]
+    fn cancelling_between_clicks_stops_before_the_next_press() {
+        // Pause 0 is CLICK_HOLD; pause 1 is the first slice of MULTI_CLICK_GAP.
+        let mut executor = cancelling_executor(1);
+        let result = executor.execute(&parse_line("click double").expect("valid"));
+        assert_eq!(result, Err(InputError::Cancelled));
+        assert!(!executor.is_holding());
+        assert_eq!(
+            mouse_actions(&executor.sink().inner.events),
+            vec![(MouseAction::Down, 1), (MouseAction::Up, 1)]
+        );
+    }
+
+    #[test]
+    fn cancelling_during_the_final_glide_pause_never_presses_the_button() {
+        for command in ["click 1000,600", "drag 1000,600 1200,600"] {
+            let mut probe = executor();
+            run(&mut probe, "move 1000,600").expect("move");
+            let glide_pauses = mouse_events(&probe).len();
+            assert!(glide_pauses > 1, "expected a multi-step glide");
+
+            let mut executor = cancelling_executor(glide_pauses - 1);
+            let result = executor.execute(&parse_line(command).expect("valid"));
+            assert_eq!(result, Err(InputError::Cancelled), "{command}");
+            assert!(!executor.is_holding(), "{command}");
+            assert!(
+                mouse_actions(&executor.sink().inner.events)
+                    .iter()
+                    .all(|(action, _)| *action == MouseAction::Move),
+                "{command}: unexpected button press after cancel"
+            );
+        }
     }
 }

@@ -59,18 +59,16 @@ pub fn bundle_id_at(path: &std::path::Path) -> Option<String> {
     bundle.bundleIdentifier().map(|id| id.to_string())
 }
 
-/// Reads the focused window of the frontmost app.
-///
-/// # Errors
-/// Returns an error when Accessibility permission is missing or no app is frontmost.
-pub fn snapshot_frontmost() -> Result<Snapshot, InspectError> {
+/// The frontmost app and its accessibility element, with the messaging timeout applied both
+/// system-wide (for child elements) and on the application itself.
+fn frontmost_application() -> Result<(FrontmostApp, CFRetained<AXUIElement>), InspectError> {
     // SAFETY: takes no arguments, has no preconditions and only reads system state.
     if !unsafe { AXIsProcessTrusted() } {
         return Err(InspectError::PermissionDenied);
     }
     let app = frontmost_app().ok_or(InspectError::NoFrontmostApp)?;
     // SAFETY: creating an element for a process id has no preconditions; a stale id yields an
-    // element whose queries fail, which is handled below.
+    // element whose queries fail, which callers handle.
     let application = unsafe { AXUIElement::new_application(app.process_id) };
     // SAFETY: valid elements and a finite timeout. Set on the system-wide element, the
     // timeout applies to every query this process makes, including those on child elements.
@@ -78,6 +76,15 @@ pub fn snapshot_frontmost() -> Result<Snapshot, InspectError> {
         AXUIElement::new_system_wide().set_messaging_timeout(MESSAGING_TIMEOUT_SECONDS);
         application.set_messaging_timeout(MESSAGING_TIMEOUT_SECONDS);
     }
+    Ok((app, application))
+}
+
+/// Reads the focused window of the frontmost app.
+///
+/// # Errors
+/// Returns an error when Accessibility permission is missing or no app is frontmost.
+pub fn snapshot_frontmost() -> Result<Snapshot, InspectError> {
+    let (app, application) = frontmost_application()?;
     let window =
         attribute(&application, "AXFocusedWindow").and_then(|value| value.downcast::<AXUIElement>().ok());
     let mut budget = Budget { elements: MAX_ELEMENTS, deadline: Instant::now() + TIME_BUDGET };
@@ -142,17 +149,7 @@ pub fn usable_area(mtm: MainThreadMarker) -> Option<Frame> {
 /// Returns an error when Accessibility is not granted, when there is no app or window in
 /// front, or when the app does not carry out the change.
 pub fn change_frontmost_window(change: WindowChange) -> Result<(), InspectError> {
-    // SAFETY: takes no arguments and only reads system state.
-    if !unsafe { AXIsProcessTrusted() } {
-        return Err(InspectError::PermissionDenied);
-    }
-    let app = frontmost_app().ok_or(InspectError::NoFrontmostApp)?;
-    // SAFETY: any process id is accepted; a stale one only makes later calls fail.
-    let application = unsafe { AXUIElement::new_application(app.process_id) };
-    // SAFETY: a valid element and a positive, finite timeout.
-    unsafe {
-        application.set_messaging_timeout(MESSAGING_TIMEOUT_SECONDS);
-    }
+    let (_, application) = frontmost_application()?;
     let window = attribute(&application, "AXFocusedWindow")
         .and_then(|value| value.downcast::<AXUIElement>().ok())
         .ok_or(InspectError::NoWindow)?;
