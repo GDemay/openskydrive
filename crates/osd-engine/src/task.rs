@@ -46,7 +46,8 @@ impl StepState {
         }
     }
 
-    fn name(self) -> &'static str {
+    /// The state's name, as the model writes it.
+    pub fn name(self) -> &'static str {
         match self {
             Self::Todo => "todo",
             Self::Doing => "doing",
@@ -401,6 +402,11 @@ impl Task {
         } else {
             None
         }
+    }
+
+    /// True for a task that goes round until a condition is met.
+    pub fn repeats(&self) -> bool {
+        self.repeat.is_some()
     }
 
     /// True when every step is done or skipped.
