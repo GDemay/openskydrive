@@ -3,6 +3,7 @@
 use crate::realtime::ApiKey;
 use serde_json::Value;
 use std::time::Duration;
+use ureq::http::HeaderValue;
 
 /// A cheap request that needs nothing but a valid key.
 const ENDPOINT: &str = "https://api.openai.com/v1/models";
@@ -52,6 +53,10 @@ pub fn verdict(status: u16, body: Option<&Value>) -> KeyCheck {
 
 /// Asks the service about `api_key`. Blocks for at most a few seconds.
 pub fn check(api_key: &ApiKey) -> KeyCheck {
+    let auth = format!("Bearer {}", api_key.expose());
+    if api_key.is_empty() || HeaderValue::from_str(&auth).is_err() {
+        return KeyCheck::Refused;
+    }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
         // The key is never sent anywhere but the address above.
@@ -59,7 +64,7 @@ pub fn check(api_key: &ApiKey) -> KeyCheck {
         .http_status_as_error(false)
         .build()
         .into();
-    match agent.get(ENDPOINT).header("Authorization", &format!("Bearer {}", api_key.expose())).call() {
+    match agent.get(ENDPOINT).header("Authorization", &auth).call() {
         Ok(mut response) => {
             let status = response.status().as_u16();
             let body = response.body_mut().read_json::<Value>().ok();
@@ -121,5 +126,12 @@ mod tests {
         let body = error(Some("something_new"), "Incorrect API key provided: sk-test-*****6789.");
         let KeyCheck::Unknown(reason) = verdict(401, Some(&body)) else { panic!("unknown expected") };
         assert!(!reason.contains("sk-"), "{reason}");
+    }
+
+    #[test]
+    fn empty_or_header_invalid_keys_are_refused_without_network() {
+        for raw in ["", "   ", "sk-a\nb", "sk-é"] {
+            assert_eq!(check(&ApiKey::new(raw)), KeyCheck::Refused, "{raw:?}");
+        }
     }
 }
