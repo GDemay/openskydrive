@@ -87,6 +87,12 @@ pub fn wing_facets() -> ([WingPoint; 3], [WingPoint; 3]) {
     ([unit(TIP), unit(LONG_END), unit(NOTCH)], [unit(TIP), unit(NOTCH), unit(SHORT_END)])
 }
 
+/// The wing's outer edge, round both facets: the tip, the end of the long facet, the notch
+/// and the end of the short facet.
+pub fn wing_outline() -> [WingPoint; 4] {
+    [unit(TIP), unit(LONG_END), unit(NOTCH), unit(SHORT_END)]
+}
+
 /// The middle of the wing's body, where the signs of a mood are centred.
 pub fn wing_centre() -> WingPoint {
     let (tip, long_end, short_end) = (unit(TIP), unit(LONG_END), unit(SHORT_END));
@@ -240,6 +246,67 @@ pub fn progress_fraction(done: u32, total: u32) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_outline_runs_round_both_facets() {
+        let (long, short) = wing_facets();
+        let outline = wing_outline();
+        assert_eq!(outline[0], long[0]);
+        assert_eq!(outline[1], long[1]);
+        assert_eq!(outline[2], long[2]);
+        assert_eq!(outline[3], short[2]);
+    }
+
+    fn shoelace_area(polygon: &[WingPoint]) -> f64 {
+        let doubled: f64 =
+            polygon.iter().zip(polygon.iter().cycle().skip(1)).map(|(a, b)| a.0 * b.1 - b.0 * a.1).sum();
+        doubled.abs() / 2.0
+    }
+
+    fn cross(origin: WingPoint, a: WingPoint, b: WingPoint) -> f64 {
+        (a.0 - origin.0) * (b.1 - origin.1) - (b.0 - origin.0) * (a.1 - origin.1)
+    }
+
+    fn segments_cross(a: (WingPoint, WingPoint), b: (WingPoint, WingPoint)) -> bool {
+        let (d1, d2) = (cross(b.0, b.1, a.0), cross(b.0, b.1, a.1));
+        let (d3, d4) = (cross(a.0, a.1, b.0), cross(a.0, a.1, b.1));
+        d1 * d2 < 0.0 && d3 * d4 < 0.0
+    }
+
+    #[test]
+    fn every_outline_corner_lies_inside_the_unit_box() {
+        for (x, y) in wing_outline() {
+            assert!((0.0..=1.0).contains(&x), "x {x} outside the box");
+            assert!((0.0..=WING_ASPECT).contains(&y), "y {y} outside the box");
+        }
+    }
+
+    #[test]
+    fn the_outline_has_four_distinct_corners_and_the_tip_is_the_top_right() {
+        let outline = wing_outline();
+        assert_eq!(outline[0], (1.0, WING_ASPECT));
+        for (index, corner) in outline.iter().enumerate() {
+            for other in &outline[index + 1..] {
+                assert_ne!(corner, other);
+            }
+        }
+    }
+
+    #[test]
+    fn the_outline_is_a_simple_polygon_with_area() {
+        let outline = wing_outline();
+        assert!(shoelace_area(&outline) > 1e-3);
+        // Opposite edges must not cross, or the polygon would be a bow tie.
+        assert!(!segments_cross((outline[0], outline[1]), (outline[2], outline[3])));
+        assert!(!segments_cross((outline[1], outline[2]), (outline[3], outline[0])));
+    }
+
+    #[test]
+    fn the_outline_area_is_the_sum_of_the_two_facet_areas() {
+        let (long, short) = wing_facets();
+        let facets = shoelace_area(&long) + shoelace_area(&short);
+        assert!((shoelace_area(&wing_outline()) - facets).abs() < 1e-12);
+    }
 
     #[test]
     fn the_level_rises_fast_falls_slowly_and_comes_to_rest() {
