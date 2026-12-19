@@ -1472,9 +1472,10 @@ impl Worker {
             if executor.is_button_held()
                 || matches!(command, Command::Hold(osd_command::HoldTarget::Button(_)))
             {
-                // In an app without accessibility nothing can be read: that is no risk found,
-                // or step-by-step drags there could never be done.
-                if found.0 == crate::risk::Risk::Unread {
+                // A move with the button held is part of a drag; where nothing could be read it
+                // passes, or step-by-step drags in a busy app could never be done. The press
+                // and the release, which click, do not.
+                if found.0 == crate::risk::Risk::Unread && matches!(command, Command::Move { .. }) {
                     return Ok(None);
                 }
                 return Err(format!(

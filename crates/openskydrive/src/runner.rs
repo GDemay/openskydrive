@@ -251,12 +251,13 @@ pub fn risk_of<S: osd_input::EventSink>(
         if let Some(risk) = risk_in_keys(chord, held) {
             return Some((risk, None));
         }
-        // A plain Delete in a list moves the selected items to the Trash.
+        // A plain Delete with something selected (a list, a grid, an event) removes it.
         if crate::risk::is_plain_delete(chord, held) {
             return match osd_inspect::macos::focused_role() {
-                Ok(role) => {
-                    role.as_deref().is_some_and(crate::risk::is_list_role).then_some((Risk::Delete, None))
-                }
+                Ok(role) => role
+                    .as_deref()
+                    .is_some_and(crate::risk::is_deleting_focus)
+                    .then_some((Risk::Delete, None)),
                 Err(error) => risk_in(Err(error)),
             };
         }
@@ -287,6 +288,12 @@ pub fn risk_of<S: osd_input::EventSink>(
             const RETURNS: [char; 3] = ['\n', '\r', '\u{3}'];
             if text.contains('\t') && (text.contains(' ') || text.contains(RETURNS)) {
                 return Ok(Some((Risk::Unread, None)));
+            }
+            // A delete or backspace character is typed as Delete.
+            if text.contains(['\u{7f}', '\u{8}'])
+                && let Some(found) = named("delete")
+            {
+                return Ok(Some(found));
             }
             let on_return = if text.contains(RETURNS) { named("return") } else { None };
             Ok(on_return.or_else(|| if text.contains(' ') { named("space") } else { None }))

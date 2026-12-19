@@ -173,6 +173,10 @@ pub fn label_at(x: f64, y: f64) -> Result<Option<String>, InspectError> {
         for _ in 0..MAX_LABEL_CLIMB {
             let Some(parent) = current else { break };
             let parent_role = text_attribute(&parent, "AXRole").unwrap_or_default();
+            // Text inside a text box is what the person typed: never read, never a label.
+            if TEXT_ENTRY_ROLES.contains(&parent_role.as_str()) {
+                return Ok(None);
+            }
             if CLICKABLE_ROLES.contains(&parent_role.as_str()) {
                 control = Some(parent);
                 break;
