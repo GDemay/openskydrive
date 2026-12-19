@@ -9,6 +9,13 @@ the version and date.
 
 ## [Unreleased]
 
+### Changed
+- **A livelier cursor:** at rest the wing hovers, breathes and drifts a little. A long
+  flight pulls back before it takes off, stretches along its path, flies a touch past
+  the target and settles on it, leaving a glowing trail. A click presses the wing flat
+  and lets it spring back, with a second ring following the first. With "Reduce motion"
+  turned on in macOS, all of this is left out (#83).
+
 ### Fixed
 - **Audio:** a speaker that reports a rate of 0 no longer loses queued speech, the
   playback queue can no longer grow past its limit, and the audio clocks use exact integer
