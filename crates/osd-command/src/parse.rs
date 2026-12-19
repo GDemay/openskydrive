@@ -421,7 +421,11 @@ fn parse_window(rest: &str) -> Result<Command, ParseError> {
 /// Parses `find DESCRIPTION; DESCRIPTION`. The text is only ever sent as a description of
 /// what to look for, so anything printable is accepted, up to a length limit.
 fn parse_find(rest: &str) -> Result<Command, ParseError> {
-    if !is_description(rest) {
+    let parts: Vec<&str> = rest.split(';').map(str::trim).filter(|part| !part.is_empty()).collect();
+    if !is_description(rest)
+        || !(1..=MAX_TARGETS).contains(&parts.len())
+        || parts.iter().any(|part| parse_point(part).is_some())
+    {
         return Err(usage("find", "find DESCRIPTION, for example find the e4 square; the Send button"));
     }
     Ok(Command::Find(rest.to_owned()))
@@ -1429,5 +1433,15 @@ mod tests {
     #[test]
     fn zoom_treats_a_negative_zero_as_zero() {
         assert_eq!(parse("zoom -0,0"), Command::Zoom(Point::new(0.0, 0.0)));
+    }
+
+    #[test]
+    fn find_rejects_empty_excess_or_coordinate_targets() {
+        let nine: Vec<_> = (0..=MAX_TARGETS).map(|index| format!("t{index}")).collect();
+        for bad in ["find ;;;", "find 640,400", "find ok; 640, 400", &format!("find {}", nine.join("; "))] {
+            assert!(is_usage_error(bad, "find"), "{bad}");
+        }
+        let eight: Vec<_> = (0..MAX_TARGETS).map(|index| format!("t{index}")).collect();
+        assert!(parse_line(&format!("find {}", eight.join("; "))).is_ok());
     }
 }
