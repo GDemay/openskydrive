@@ -1,5 +1,6 @@
-# Labels for pull requests, by the parts of the code they change and by branch prefix.
-# Used by .github/workflows/labeler.yml. Labels missing from the repository are created
+# Labels for pull requests, by the parts of the code they change. Used by
+# .github/workflows/labeler.yml, which also adds a label for the kind of change from the
+# Conventional Commit type of the title. Labels missing from the repository are created
 # when first used.
 
 # Areas
@@ -55,17 +56,3 @@ documentation:
       - any-glob-to-any-file:
           - "**/*.md"
           - assets/**
-
-# Kinds of change, from the branch name
-enhancement:
-  - head-branch: ["^feature/"]
-bug:
-  - head-branch: ["^fix/", "^hotfix/"]
-performance:
-  - head-branch: ["^perf/"]
-refactor:
-  - head-branch: ["^refactor/"]
-tests:
-  - head-branch: ["^test/"]
-chore:
-  - head-branch: ["^chore/", "^ci/"]
