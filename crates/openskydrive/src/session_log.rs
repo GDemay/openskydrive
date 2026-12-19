@@ -38,12 +38,10 @@ pub fn start() -> std::io::Result<PathBuf> {
     let directory = directory().ok_or_else(|| std::io::Error::other("the home folder is unknown"))?;
     std::fs::create_dir_all(&directory)?;
     let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
-    let path = directory.join(format!("{PREFIX}{}{SUFFIX}", utc_stamp(seconds)));
+    let name = format!("{PREFIX}{}{SUFFIX}", utc_stamp(seconds));
+    let path = directory.join(&name);
     let file = open_private(&path)?;
-    for name in files_to_prune(&session_files(&directory), FILES_KEPT) {
-        // An old file that cannot be removed only costs disk space.
-        let _ = std::fs::remove_file(directory.join(name));
-    }
+    prune(&directory, &name, FILES_KEPT);
     // Set once per process; a second call keeps writing to the first file.
     let _ = CURRENT.set(SessionLog { file: Mutex::new(file), started: Instant::now() });
     Ok(path)
@@ -84,6 +82,16 @@ fn open_private(path: &Path) -> std::io::Result<File> {
 /// Of `names` sorted newest first, the ones beyond the newest `keep`.
 fn files_to_prune(names: &[String], keep: usize) -> &[String] {
     names.get(keep..).unwrap_or_default()
+}
+
+/// Removes the oldest session files beyond `keep`, never removing `current`.
+fn prune(directory: &Path, current: &str, keep: usize) {
+    let mut others = session_files(directory);
+    others.retain(|name| name != current);
+    for name in files_to_prune(&others, keep.saturating_sub(1)) {
+        // An old file that cannot be removed only costs disk space.
+        let _ = std::fs::remove_file(directory.join(name));
+    }
 }
 
 /// One line of the file: seconds since the session started, the kind of entry, the detail.
@@ -229,5 +237,55 @@ mod tests {
         assert_eq!(files_to_prune(&names, 0), names.as_slice());
         assert_eq!(files_to_prune(&names, 1), ["a".to_owned()]);
         assert!(files_to_prune(&names, usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn pruning_never_deletes_the_current_session_file_when_the_clock_jumps_back() {
+        let dir = std::env::temp_dir().join(format!("osd-session-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut future = Vec::new();
+        for second in 1..=FILES_KEPT {
+            let name = format!("{PREFIX}20990101-0000{second:02}Z{SUFFIX}");
+            open_private(&dir.join(&name)).expect("create future log");
+            future.push(name);
+        }
+        let current = format!("{PREFIX}{}{SUFFIX}", utc_stamp(0));
+        open_private(&dir.join(&current)).expect("create current log");
+
+        prune(&dir, &current, FILES_KEPT);
+        let remaining = session_files(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(remaining.len(), FILES_KEPT);
+        assert!(remaining.contains(&current), "the newly opened log must survive: {remaining:?}");
+        assert!(!remaining.contains(&future[0]), "the oldest other log should be pruned");
+    }
+
+    #[test]
+    fn pruning_keeps_the_newest_files_in_normal_order() {
+        let dir = std::env::temp_dir().join(format!("osd-session-log-normal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        for second in 1..=3_u64 {
+            open_private(&dir.join(format!("{PREFIX}{}{SUFFIX}", utc_stamp(second)))).expect("create log");
+        }
+        let current = format!("{PREFIX}{}{SUFFIX}", utc_stamp(4));
+        open_private(&dir.join(&current)).expect("create current");
+
+        prune(&dir, &current, 3);
+        let remaining = session_files(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            remaining,
+            vec![
+                format!("{PREFIX}{}{SUFFIX}", utc_stamp(4)),
+                format!("{PREFIX}{}{SUFFIX}", utc_stamp(3)),
+                format!("{PREFIX}{}{SUFFIX}", utc_stamp(2)),
+            ]
+        );
     }
 }
