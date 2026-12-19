@@ -221,6 +221,77 @@ pub fn touched_places<S: osd_input::EventSink>(
     crate::batch::pointer_places(command, executor.is_button_held(), pointer, geometry)
 }
 
+/// The risky step `command` would take, if any, with the words on what it would click:
+/// a click on a control whose label names paying, buying, sending and the like, or a key
+/// combination that sends or deletes.
+///
+/// # Errors
+/// Returns an error when the pointer's place cannot be read.
+pub fn risk_of<S: osd_input::EventSink>(
+    executor: &mut Executor<S>,
+    command: &Command,
+    geometry: PictureGeometry,
+) -> Result<Option<(crate::risk::Risk, Option<String>)>, InputError> {
+    use crate::risk::Risk;
+    use crate::risk::{is_activating_key, risk_in_keys, risk_in_label};
+    use osd_command::HoldTarget;
+    // A control with no words is not a risk found (most risky ones have words), but one
+    // that could not be read at all may be anything: that is asked about too.
+    let risk_in = |label: Result<Option<String>, osd_inspect::InspectError>| match label {
+        Ok(label) => label.as_deref().and_then(risk_in_label).map(|risk| (risk, label.clone())),
+        Err(error) => {
+            crate::session_log::record("confirm", &format!("could not read the target: {error}"));
+            Some((Risk::Unread, None))
+        }
+    };
+    let at = |place: &ScreenPoint| risk_in(osd_inspect::macos::label_at(place.x, place.y));
+    // Modifiers held by `hold` go with every press.
+    let held = executor.held_modifiers();
+    let for_keys = |chord: &osd_command::KeyChord| {
+        if let Some(risk) = risk_in_keys(chord, held) {
+            return Some((risk, None));
+        }
+        // Return or Space works the focused button as a click would.
+        if !is_activating_key(chord, held) {
+            return None;
+        }
+        let is_return = matches!(chord.key, Some(osd_command::Key::Named(osd_command::NamedKey::Return)));
+        risk_in(osd_inspect::macos::focused_control_label(is_return))
+    };
+    let named = |name: &str| osd_command::KeyChord::parse(name).and_then(|chord| for_keys(&chord));
+    match command {
+        // A key held down acts as it goes down, as a press does.
+        Command::Press(chord) | Command::Hold(HoldTarget::Key(chord)) => Ok(for_keys(chord)),
+        Command::Keys { chords, .. } => Ok(chords.iter().find_map(for_keys)),
+        // A typed space or newline works a focused button as Space or Return would.
+        Command::Text(text) => {
+            // A tab moves the focus partway, so the focus read now says nothing about what a
+            // later space or newline works.
+            if text.contains('\t') && text.contains([' ', '\n']) {
+                return Ok(Some((Risk::Unread, None)));
+            }
+            let on_return = if text.contains('\n') { named("return") } else { None };
+            Ok(on_return.or_else(|| if text.contains(' ') { named("space") } else { None }))
+        }
+        // A drag sent one step at a time: the move with the button held, and the release.
+        Command::Move { .. } if executor.is_button_held() => {
+            Ok(touched_places(executor, command, geometry)?.first().and_then(at))
+        }
+        Command::Release if executor.is_button_held() => Ok(at(&executor.pointer_on_screen()?)),
+        // A press and release on the same control is a click, however it is sent: a hold
+        // asks before the button goes down, so its release never lands unapproved.
+        Command::Click { .. } | Command::Hold(HoldTarget::Button(_)) => {
+            Ok(touched_places(executor, command, geometry)?.first().and_then(at))
+        }
+        // A drag works a control when it starts and ends on it.
+        Command::Drag { .. } => {
+            let places = touched_places(executor, command, geometry)?;
+            Ok(places.first().and_then(at).or_else(|| places.last().and_then(at)))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Refuses a pointer command that would touch a window of an app that holds secrets, even
 /// when another app is in front of it. `places` come from [`crate::batch::pointer_places`].
 ///
@@ -368,6 +439,13 @@ impl Worker {
         };
         refuse_protected_app()?;
         let mut executor = lock(executor);
+        // `run` has no one to ask: a risky step is refused, never taken unasked.
+        if let Some((risk, _)) = risk_of(&mut executor, command, self.geometry)? {
+            return Err(InputError::Other(format!(
+                "this step would {}, which needs the person's approval; only a live session can ask for it",
+                risk.describe()
+            )));
+        }
         if let Command::Keys { chords, times } = command {
             // One press at a time, as in a live session: a protected app that comes to the
             // front partway through a row gets none of the remaining keys.
@@ -375,6 +453,13 @@ impl Worker {
                 if index > 0 {
                     std::thread::sleep(osd_input::KEY_GAP);
                     refuse_protected_app()?;
+                    // Each press is checked where the focus is by then, as in a live session.
+                    if let Some((risk, _)) = risk_of(&mut executor, press, self.geometry)? {
+                        return Err(InputError::Other(format!(
+                            "this step would {}, which needs the person's approval; only a live session can ask for it",
+                            risk.describe()
+                        )));
+                    }
                 }
                 executor.execute(press)?;
             }

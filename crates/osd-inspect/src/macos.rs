@@ -92,6 +92,200 @@ pub fn snapshot_frontmost() -> Result<Snapshot, InspectError> {
     Ok(Snapshot { app_name: app.name, bundle_id: app.bundle_id, process_id: app.process_id, root })
 }
 
+/// How many parents up from the element under a point are read for its label: the words of
+/// a web button are often in a text element inside it.
+const MAX_LABEL_CLIMB: usize = 3;
+/// Roles that a click works, whose words are what the click does.
+const CLICKABLE_ROLES: [&str; 8] = [
+    "AXButton",
+    "AXLink",
+    "AXMenuItem",
+    "AXMenuButton",
+    "AXPopUpButton",
+    "AXCheckBox",
+    "AXRadioButton",
+    "AXDisclosureTriangle",
+];
+/// Most characters of a label kept.
+const MAX_LABEL_CHARS: usize = 300;
+
+/// The words on what lies under the screen point `x`, `y` (top-left origin, in points): the
+/// titles and descriptions of the element there and of the few elements holding it, and the
+/// text of a plain text element. A text field's value is never read, so nothing typed, a
+/// password included, comes back.
+///
+/// # Errors
+/// Returns an error when Accessibility permission is missing.
+pub fn label_at(x: f64, y: f64) -> Result<Option<String>, InspectError> {
+    // SAFETY: takes no arguments, has no preconditions and only reads system state.
+    if !unsafe { AXIsProcessTrusted() } {
+        return Err(InspectError::PermissionDenied);
+    }
+    expose_accessibility_of_front_app();
+    // SAFETY: creating the system-wide element has no preconditions.
+    let system = unsafe { AXUIElement::new_system_wide() };
+    // SAFETY: a valid element and a finite timeout.
+    unsafe { system.set_messaging_timeout(MESSAGING_TIMEOUT_SECONDS) };
+    let mut found: *const AXUIElement = std::ptr::null();
+    // Screen points fit a float, which is what the hit-test takes.
+    #[allow(clippy::cast_possible_truncation)]
+    let (x, y) = (x as f32, y as f32);
+    // SAFETY: `found` is a valid place for one pointer; on success the function stores an
+    // element this code then owns.
+    let status = unsafe { system.copy_element_at_position(x, y, NonNull::from(&mut found)) };
+    match status {
+        AXError::Success => {}
+        // The app says there is nothing to read there: a canvas or a game, not a control.
+        AXError::NoValue | AXError::NotImplemented | AXError::AttributeUnsupported => return Ok(None),
+        // A busy app that does not answer in time says nothing about what a click would do.
+        _ => return Err(InspectError::NotRead),
+    }
+    // SAFETY: on success the pointer is either null or an owned (+1) element.
+    let Some(element) = NonNull::new(found.cast_mut()).map(|found| unsafe { CFRetained::from_raw(found) })
+    else {
+        return Ok(None);
+    };
+    // The words of the first control a click works, at or above the element (never of the
+    // groups and areas around it, whose captions such as "Order summary" would make every
+    // click inside them look like the step they name), then those of the element itself.
+    // The control's come first, so that a long text inside it cannot push them past the cut.
+    let mut words: Vec<String> = Vec::new();
+    let mut owner: i32 = 0;
+    // SAFETY: a valid element and a valid place for one process id.
+    let has_owner = unsafe { element.pid(NonNull::from(&mut owner)) } == AXError::Success;
+    // Our own overlay or chip says nothing about the app under it.
+    if has_owner && u32::try_from(owner).is_ok_and(|owner| owner == std::process::id()) {
+        return Err(InspectError::NotRead);
+    }
+    // Every element has a role: one that cannot be read is an app too busy to answer.
+    let role = text_attribute(&element, "AXRole").ok_or(InspectError::NotRead)?;
+    // A bare window under the point means the app showed nothing finer, as an app without
+    // accessibility does: what a click there would do is unknown.
+    if role == "AXWindow" {
+        return Err(InspectError::NotRead);
+    }
+    let mut control = None;
+    if CLICKABLE_ROLES.contains(&role.as_str()) {
+        control = Some(element.clone());
+    } else {
+        let mut current =
+            attribute(&element, "AXParent").and_then(|value| value.downcast::<AXUIElement>().ok());
+        for _ in 0..MAX_LABEL_CLIMB {
+            let Some(parent) = current else { break };
+            let parent_role = text_attribute(&parent, "AXRole").unwrap_or_default();
+            if CLICKABLE_ROLES.contains(&parent_role.as_str()) {
+                control = Some(parent);
+                break;
+            }
+            current = attribute(&parent, "AXParent").and_then(|value| value.downcast::<AXUIElement>().ok());
+        }
+    }
+    if let Some(control) = &control {
+        add_control_words(control, &mut words);
+    }
+    add_element_words(&element, &role, &mut words);
+    // A web button built from a plain group, hit on its padding, names itself only by the
+    // text inside it.
+    if words.is_empty() {
+        add_child_words(&element, &mut words);
+    }
+    let label: String = words.join(" · ").chars().take(MAX_LABEL_CHARS).collect();
+    Ok(Some(label).filter(|label| !label.is_empty()))
+}
+
+/// Adds the words naming `element` that `words` does not have yet: its title and
+/// description, and the value of a static text.
+fn add_element_words(element: &AXUIElement, role: &str, words: &mut Vec<String>) {
+    let mut names = vec![text_attribute(element, "AXTitle"), text_attribute(element, "AXDescription")];
+    if role == "AXStaticText" {
+        names.push(text_attribute(element, "AXValue"));
+    }
+    for name in names.into_iter().flatten() {
+        let name = name.trim().to_owned();
+        if !name.is_empty() && !words.contains(&name) {
+            words.push(name);
+        }
+    }
+}
+
+/// Adds the words of a control a click works, from the text inside it when it has none of
+/// its own.
+fn add_control_words(control: &AXUIElement, words: &mut Vec<String>) {
+    let count = words.len();
+    let role = text_attribute(control, "AXRole").unwrap_or_default();
+    add_element_words(control, &role, words);
+    if words.len() == count {
+        add_child_words(control, words);
+    }
+}
+
+/// Asks the frontmost app to show its accessibility tree. Electron apps (Slack, Discord ...)
+/// show it only to an assistive app that asks; other apps ignore the request.
+fn expose_accessibility_of_front_app() {
+    let Some(app) = frontmost_app() else { return };
+    // SAFETY: creating an element for a process id has no preconditions.
+    let application = unsafe { AXUIElement::new_application(app.process_id) };
+    let name = CFString::from_str("AXManualAccessibility");
+    // SAFETY: a valid element, attribute name and CoreFoundation boolean. An app that does not
+    // know the attribute refuses it, which changes nothing.
+    let _refused_by_most_apps = unsafe { application.set_attribute_value(&name, CFBoolean::new(true)) };
+}
+
+/// How many children of an unnamed control are read for its words.
+const MAX_LABEL_CHILDREN: usize = 8;
+
+/// The words of a control that has none of its own, from the text inside it: a web link or
+/// button often carries its name only in the text it holds (`<button><span>Pay</span>`).
+fn add_child_words(control: &AXUIElement, words: &mut Vec<String>) {
+    for child in child_elements(control).iter().take(MAX_LABEL_CHILDREN) {
+        let role = text_attribute(child, "AXRole").unwrap_or_default();
+        add_element_words(child, &role, words);
+    }
+}
+
+/// The words on the control with the keyboard focus in the frontmost app, when it is one a
+/// click works (a button, a link ...): Return or Space then works it as a click would. For
+/// Return (`is_return`), elsewhere the window's default button, which Return presses.
+/// `None` for anything else.
+///
+/// # Errors
+/// Returns an error when Accessibility permission is missing or no app is frontmost.
+pub fn focused_control_label(is_return: bool) -> Result<Option<String>, InspectError> {
+    let (_, application) = frontmost_application()?;
+    let focused =
+        attribute(&application, "AXFocusedUIElement").and_then(|value| value.downcast::<AXUIElement>().ok());
+    let role = focused.as_ref().and_then(|focused| text_attribute(focused, "AXRole")).unwrap_or_default();
+    let control = match focused {
+        Some(focused) if CLICKABLE_ROLES.contains(&role.as_str()) => focused,
+        // Return anywhere else presses the window's default button, as in a "Delete?" dialog.
+        _ if is_return => {
+            let Some(window) = attribute(&application, "AXFocusedWindow")
+                .and_then(|value| value.downcast::<AXUIElement>().ok())
+            else {
+                return Ok(None);
+            };
+            // A sheet over the window holds its own default button, and takes Return first.
+            let sheets = child_elements(&window)
+                .into_iter()
+                .filter(|child| text_attribute(child, "AXRole").as_deref() == Some("AXSheet"));
+            let default_button = |element: &AXUIElement| {
+                attribute(element, "AXDefaultButton").and_then(|value| value.downcast::<AXUIElement>().ok())
+            };
+            let Some(button) =
+                sheets.filter_map(|sheet| default_button(&sheet)).next().or_else(|| default_button(&window))
+            else {
+                return Ok(None);
+            };
+            button
+        }
+        _ => return Ok(None),
+    };
+    let mut words: Vec<String> = Vec::new();
+    add_control_words(&control, &mut words);
+    let label: String = words.join(" · ").chars().take(MAX_LABEL_CHARS).collect();
+    Ok(Some(label).filter(|label| !label.is_empty()))
+}
+
 /// What is left of a snapshot's limits.
 struct Budget {
     elements: usize,
