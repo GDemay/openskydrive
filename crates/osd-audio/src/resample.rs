@@ -31,6 +31,11 @@ impl Resampler {
         let Some(&first) = input.first() else {
             return Vec::new();
         };
+        if self.step == 1.0 {
+            self.position = 1.0;
+            self.previous = input.last().copied();
+            return input.to_vec();
+        }
         // Index 0 is the sample carried over from the previous chunk; on the very first chunk
         // there is none, so the stream starts at its first sample.
         let carried = self.previous.unwrap_or(first);
@@ -38,7 +43,7 @@ impl Resampler {
         if self.previous.is_none() {
             self.position = 1.0;
         }
-        let mut output = Vec::with_capacity((input.len() as f64 / self.step) as usize + 2);
+        let mut output = Vec::with_capacity(((input.len() as f64 / self.step) as usize).saturating_add(2));
         while self.position <= input.len() as f64 {
             let index = self.position.floor() as usize;
             let fraction = (self.position - index as f64) as f32;
@@ -66,6 +71,16 @@ mod tests {
         let mut resampler = Resampler::new(24_000, 24_000);
         assert_eq!(resampler.process(&[0.1, 0.2, 0.3]), vec![0.1, 0.2, 0.3]);
         assert_eq!(resampler.process(&[0.4]), vec![0.4]);
+    }
+
+    #[test]
+    fn same_rate_passes_through_without_nan_from_neighbors() {
+        let mut resampler = Resampler::new(24_000, 24_000);
+        let output = resampler.process(&[0.5, f32::INFINITY, f32::NAN, 0.25]);
+        assert_eq!((output[0], output[3]), (0.5, 0.25));
+        assert!(output[1].is_infinite() && output[2].is_nan());
+        assert!(resampler.process(&[]).is_empty());
+        assert_eq!(resampler.process(&[0.75]), vec![0.75]);
     }
 
     #[test]
