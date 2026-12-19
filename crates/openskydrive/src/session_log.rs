@@ -26,7 +26,11 @@ struct SessionLog {
 
 /// The folder session files live in, or `None` when the home folder is unknown.
 pub fn directory() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| Path::new(&home).join("Library/Logs/OpenSkyDrive"))
+    directory_in(std::env::var_os("HOME").as_deref())
+}
+
+fn directory_in(home: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    home.map(Path::new).filter(|home| home.is_absolute()).map(|home| home.join("Library/Logs/OpenSkyDrive"))
 }
 
 /// Starts this session's file and removes the oldest files beyond the limit. Returns the
@@ -286,6 +290,19 @@ mod tests {
                 format!("{PREFIX}{}{SUFFIX}", utc_stamp(3)),
                 format!("{PREFIX}{}{SUFFIX}", utc_stamp(2)),
             ]
+        );
+    }
+
+    #[test]
+    fn empty_or_relative_home_never_returns_a_log_directory() {
+        use std::ffi::OsStr;
+        assert_eq!(directory_in(None), None);
+        for home in ["", ".", "relative/home"] {
+            assert_eq!(directory_in(Some(OsStr::new(home))), None, "{home:?}");
+        }
+        assert_eq!(
+            directory_in(Some(OsStr::new("/Users/example"))),
+            Some(PathBuf::from("/Users/example/Library/Logs/OpenSkyDrive"))
         );
     }
 }
