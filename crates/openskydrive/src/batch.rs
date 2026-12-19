@@ -1,6 +1,6 @@
 //! Bookkeeping for one batch of commands from the model, and the checks that stop a batch.
 
-use osd_command::Point;
+use osd_command::{Command, ParseError, Point};
 use osd_input::{InputError, PictureGeometry, ScreenPoint};
 
 /// The failure recorded when the pointer is not where the last command left it.
@@ -24,10 +24,38 @@ pub fn loggable(line: &str) -> String {
         Some((verb, rest)) if verb.eq_ignore_ascii_case("text") => {
             format!("text <{} characters>", rest.chars().count())
         }
-        // A line that is not a command is most likely the rest of some text the model broke
-        // over two lines, so it is as private as typed text.
-        _ if !trimmed.is_empty() && osd_command::parse_line(trimmed).is_err() => hidden(trimmed),
-        _ => trimmed.to_owned(),
+        _ if trimmed.is_empty() => String::new(),
+        _ => match osd_command::parse_line(trimmed) {
+            // A line that is not a command is most likely the rest of some text the model
+            // broke over two lines, so it is as private as typed text.
+            Err(_) => hidden(trimmed),
+            // A description names what is on the screen, which can be private too.
+            Ok(Command::Find(text)) => format!("find <{} characters>", text.chars().count()),
+            Ok(Command::Aimed { .. }) => without_description(trimmed),
+            Ok(_) => trimmed.to_owned(),
+        },
+    }
+}
+
+/// An aimed line with its description replaced by its length: `click right on <12 characters>`.
+fn without_description(line: &str) -> String {
+    let mut offset = 0;
+    for word in line.split_inclusive(char::is_whitespace) {
+        if word.trim_end().eq_ignore_ascii_case("on") {
+            let described = line[offset + word.len()..].trim();
+            return format!("{}on <{} characters>", &line[..offset], described.chars().count());
+        }
+        offset += word.len();
+    }
+    hidden(line)
+}
+
+/// A parse error as it may appear in logs. An unknown command quotes the line's first word,
+/// which can be a stray line of private text.
+pub fn loggable_error(error: &ParseError) -> String {
+    match error {
+        ParseError::UnknownCommand(_) => "Unsupported command.".to_owned(),
+        other => other.to_string(),
     }
 }
 
@@ -55,6 +83,38 @@ pub fn without_key(text: &str) -> String {
 pub fn hidden(line: &str) -> String {
     format!("<not a command, {} characters>", line.trim_start().chars().count())
 }
+
+/// The failure recorded when a line that aims by description comes right after typed text.
+/// The failure recorded for a line that came after a `find` in the same call.
+pub const AFTER_FIND: &str =
+    "find must be the only line of a call, so the lines after it were not run; send them in a new call";
+
+/// The longest pause for a sound after a lookup whose positions are still used.
+pub const MAX_AIM_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// `text` with every part in double quotes replaced by its length, for a log: failure
+/// reasons quote descriptions, which name what is on the screen.
+pub fn without_quotes(text: &str) -> String {
+    let mut parts = text.split('"');
+    let mut shown = parts.next().unwrap_or_default().to_owned();
+    let rest: Vec<&str> = parts.collect();
+    for (index, part) in rest.iter().enumerate() {
+        // Parts alternate: inside the quotes, then outside them. An unclosed quote hides the rest.
+        if index % 2 == 0 {
+            let is_closed = index + 1 < rest.len();
+            shown.push_str(&format!("<{} characters>", part.chars().count()));
+            if !is_closed {
+                break;
+            }
+        } else {
+            shown.push_str(part);
+        }
+    }
+    shown
+}
+
+/// The failure recorded when the assistant paused for a sound during a lookup.
+pub const PAUSED_WHILE_AIMING: &str = "a sound paused the assistant after the lookup, so the positions it found may be out of date and nothing was done; aim again if it is still wanted";
 
 /// The failure recorded when a line that aims by description comes right after typed text.
 pub const AIMED_AFTER_TEXT: &str = "a line that describes something to find cannot come right after a `text` line; if it was meant as a command, send it in a new call";
@@ -300,6 +360,7 @@ pub struct CallLog {
     follows_text: bool,
     clicked: Option<Point>,
     is_screen_unchanged: bool,
+    has_found: bool,
 }
 
 impl CallLog {
@@ -323,6 +384,16 @@ impl CallLog {
     /// Remembers whether the line just read types text.
     pub fn set_follows_text(&mut self, follows_text: bool) {
         self.follows_text = follows_text;
+    }
+
+    /// Remembers that a `find` ran: it must be alone in its call, so no later line runs.
+    pub fn mark_found(&mut self) {
+        self.has_found = true;
+    }
+
+    /// True once a `find` has run in this batch.
+    pub fn has_found(&self) -> bool {
+        self.has_found
     }
 
     /// True when no command of this batch has run yet.
@@ -804,6 +875,13 @@ mod tests {
     #[test]
     fn a_row_of_keys_is_logged_unchanged() {
         assert_eq!(loggable("press down left x10"), "press down left x10");
+        assert_eq!(loggable("find the red save button"), "find <19 characters>");
+        assert_eq!(loggable("click on the account 4111 row"), "click on <20 characters>");
+        assert_eq!(loggable("click right double on Inbox"), "click right double on <5 characters>");
+        assert_eq!(loggable("drag on the file; the bin"), "drag on <17 characters>");
+        assert_eq!(loggable("move ON the dock"), "move on <8 characters>");
+        assert_eq!(loggable("click 10,20"), "click 10,20");
+        assert_eq!(loggable(""), "");
         assert_eq!(loggable("press cmd+z cmd+shift+z"), "press cmd+z cmd+shift+z");
     }
 
@@ -995,5 +1073,34 @@ mod tests {
         assert_eq!(without_key("task-sk-proj-abc123"), "task-sk-…");
         assert_eq!(without_key("the service closed the connection"), "the service closed the connection");
         assert_eq!(without_key(""), "");
+    }
+
+    #[test]
+    fn an_unknown_command_is_logged_without_its_first_word() {
+        let error = osd_command::parse_line("hunter2 is the pin").expect_err("not a command");
+        assert_eq!(loggable_error(&error), "Unsupported command.");
+        let usage = osd_command::parse_line("click sideways").expect_err("bad click");
+        assert_eq!(loggable_error(&usage), usage.to_string());
+    }
+
+    #[test]
+    fn a_find_closes_its_batch() {
+        let mut log = CallLog::default();
+        assert!(!log.has_found());
+        log.mark_found();
+        assert!(log.has_found());
+        assert!(!log.has_failed(), "a find that ran is not a failure by itself");
+    }
+
+    #[test]
+    fn quoted_descriptions_are_kept_out_of_a_logged_reason() {
+        assert_eq!(
+            without_quotes("could not find \"the account 4111 row\" on the screen, so nothing was done"),
+            "could not find <20 characters> on the screen, so nothing was done"
+        );
+        assert_eq!(without_quotes("\"a\" and \"bc\""), "<1 characters> and <2 characters>");
+        assert_eq!(without_quotes("no quotes here"), "no quotes here");
+        assert_eq!(without_quotes("cut \"off here"), "cut <8 characters>");
+        assert_eq!(without_quotes(""), "");
     }
 }
