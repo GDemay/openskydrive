@@ -114,13 +114,18 @@ impl PictureGeometry {
     /// Moves a screen position by an offset given in picture pixels, clamped to the picture.
     pub fn offset(&self, from: ScreenPoint, dx: f64, dy: f64) -> ScreenPoint {
         let current = self.to_picture(from);
-        let x = (current.x + dx).clamp(0.0, self.width);
-        let y = (current.y + dy).clamp(0.0, self.height);
+        let x = clamp_axis(current.x + dx, self.width);
+        let y = clamp_axis(current.y + dy, self.height);
         ScreenPoint {
             x: self.display_origin.x + x * self.points_per_pixel,
             y: self.display_origin.y + y * self.points_per_pixel,
         }
     }
+}
+
+fn clamp_axis(sum: f64, limit: f64) -> f64 {
+    let limit = if limit.is_nan() { 0.0 } else { limit.max(0.0) };
+    if sum.is_nan() { 0.0 } else { sum.clamp(0.0, limit) }
 }
 
 #[cfg(test)]
@@ -263,6 +268,15 @@ mod tests {
     fn offsets_are_clamped_to_the_picture() {
         let start = ScreenPoint { x: 110.0, y: 60.0 };
         assert_eq!(geometry().offset(start, -500.0, 40.0), ScreenPoint { x: 100.0, y: 80.0 });
+    }
+
+    #[test]
+    fn offset_survives_nan_and_negative_bounds() {
+        let bad = PictureGeometry { width: -10.0, height: f64::NAN, ..geometry() };
+        let start = ScreenPoint { x: 110.0, y: 60.0 };
+        assert_eq!(bad.offset(start, 10.0, 10.0), ScreenPoint { x: 100.0, y: 50.0 });
+        assert_eq!(geometry().offset(start, f64::NAN, 40.0), ScreenPoint { x: 100.0, y: 80.0 });
+        assert_eq!(bad.offset(start, f64::NAN, f64::NAN), ScreenPoint { x: 100.0, y: 50.0 });
     }
 }
 
