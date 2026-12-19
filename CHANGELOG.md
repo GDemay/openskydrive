@@ -84,6 +84,8 @@ Nothing has been released yet. This is what the first release, 0.1.0, will conta
 - **Opened from Finder, the app no longer vanishes when the session fails:** a dialog says
   why (no connection, a key without Realtime access, the display changed), and Reopen in
   the permissions dialog keeps the start options (#35).
+- **The session log survives a clock change:** cleaning up old logs never removes the one
+  just opened, even when the clock went back (#46, thanks @GDemay).
 
 ### Security
 - **No typed text in `run` failure logs:** the text of a failed command is no longer
