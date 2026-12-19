@@ -211,9 +211,183 @@ pub const HOVER: (f64, f64) = (2.5, 1.6);
 /// period differs from the hover's, so the path never quite repeats.
 pub const DRIFT: (f64, f64) = (1.2, 2.3);
 
+/// How long one mood's signs take to fade into the next one's, in seconds.
+pub const MOOD_FADE_SECONDS: f64 = 0.2;
+
+/// Brings the sound level shown on the cursor towards the one heard, both from 0 to 1. It
+/// rises quickly, so a syllable shows at once, and falls slowly, so the cursor does not
+/// flicker between words. Called about 30 times a second.
+pub fn follow_level(shown: f64, heard: f64) -> f64 {
+    const RISE: f64 = 0.55;
+    const FALL: f64 = 0.18;
+    let shown = if shown.is_finite() { shown.clamp(0.0, 1.0) } else { 0.0 };
+    if !heard.is_finite() {
+        return shown;
+    }
+    let heard = heard.clamp(0.0, 1.0);
+    let pace = if heard > shown { RISE } else { FALL };
+    let next = shown + (heard - shown) * pace;
+    // Close enough to silence is silence, so the cursor comes fully to rest.
+    if next < 0.01 { 0.0 } else { next }
+}
+
+/// How much of a task is done, from 0 to 1, after `done` of `total` steps; `None` when there
+/// are no steps to count.
+pub fn progress_fraction(done: u32, total: u32) -> Option<f64> {
+    (total > 0).then(|| f64::from(done.min(total)) / f64::from(total))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_level_rises_fast_falls_slowly_and_comes_to_rest() {
+        let up = follow_level(0.0, 1.0);
+        let down = 1.0 - follow_level(1.0, 0.0);
+        assert!(up > down, "{up} {down}");
+        let mut shown = 1.0;
+        for _ in 0..60 {
+            shown = follow_level(shown, 0.0);
+        }
+        assert_eq!(shown, 0.0);
+        assert_eq!(follow_level(0.4, f64::NAN), 0.4);
+        assert_eq!(follow_level(f64::NAN, 0.0), 0.0);
+        assert!((0.0..=1.0).contains(&follow_level(0.5, 7.0)));
+        assert!((0.0..=1.0).contains(&follow_level(-3.0, -2.0)));
+    }
+
+    #[test]
+    fn progress_counts_steps_and_never_passes_the_end() {
+        assert_eq!(progress_fraction(0, 0), None);
+        assert_eq!(progress_fraction(0, 4), Some(0.0));
+        assert_eq!(progress_fraction(1, 4), Some(0.25));
+        assert_eq!(progress_fraction(9, 4), Some(1.0));
+    }
+
+    const SWEEP: [f64; 15] = [
+        f64::NEG_INFINITY,
+        -1e300,
+        -3.0,
+        -0.5,
+        0.0,
+        0.005,
+        0.01,
+        0.3,
+        0.5,
+        0.99,
+        1.0,
+        7.0,
+        1e300,
+        f64::INFINITY,
+        f64::NAN,
+    ];
+
+    #[test]
+    fn the_level_stays_within_zero_and_one_for_any_input() {
+        for shown in SWEEP {
+            for heard in SWEEP {
+                let next = follow_level(shown, heard);
+                assert!((0.0..=1.0).contains(&next), "{shown} {heard} -> {next}");
+            }
+        }
+    }
+
+    #[test]
+    fn steady_input_converges_from_either_side() {
+        for target in [0.0, 0.2, 0.5, 1.0] {
+            for start in [0.0, 1.0] {
+                let mut shown = start;
+                for _ in 0..200 {
+                    shown = follow_level(shown, target);
+                }
+                assert!((shown - target).abs() < 0.011, "{start} -> {target}: {shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_level_never_overshoots_the_heard_value() {
+        for shown in [0.0, 0.05, 0.3, 0.7, 1.0] {
+            for heard in [0.0, 0.05, 0.3, 0.7, 1.0] {
+                let next = follow_level(shown, heard);
+                let (low, high) = if shown < heard { (shown, heard) } else { (heard, shown) };
+                // Snapping to zero is the only move allowed past the heard value.
+                assert!(next == 0.0 || (low..=high).contains(&next), "{shown} {heard} -> {next}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_shown_level_moves_by_the_documented_share_of_the_gap() {
+        assert!((follow_level(0.0, 1.0) - 0.55).abs() < 1e-12);
+        assert!((follow_level(1.0, 0.0) - 0.82).abs() < 1e-12);
+        assert_eq!(follow_level(0.5, 0.5), 0.5);
+        assert_eq!(follow_level(0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn small_values_snap_to_exactly_zero() {
+        assert_eq!(follow_level(0.0, 0.01), 0.0, "0.0055 is under the threshold");
+        assert_eq!(follow_level(0.012, 0.0), 0.0, "0.00984 is under the threshold");
+        assert!(follow_level(0.0, 0.5) > 0.0);
+    }
+
+    #[test]
+    fn infinite_heard_values_are_ignored_and_infinite_shown_values_reset() {
+        assert_eq!(follow_level(0.6, f64::INFINITY), 0.6);
+        assert_eq!(follow_level(0.6, f64::NEG_INFINITY), 0.6);
+        assert_eq!(follow_level(f64::INFINITY, f64::NAN), 0.0);
+        assert_eq!(follow_level(f64::NEG_INFINITY, 0.0), 0.0);
+    }
+
+    #[test]
+    fn a_full_fall_reaches_rest_within_one_second_of_frames() {
+        let mut shown = 1.0;
+        let mut steps = 0;
+        while shown > 0.0 {
+            shown = follow_level(shown, 0.0);
+            steps += 1;
+            assert!(steps <= 30, "still at {shown} after {steps} steps");
+        }
+        assert!(steps > 1, "the fall is gradual");
+    }
+
+    #[test]
+    fn a_full_rise_is_quick() {
+        let mut shown = 0.0;
+        for _ in 0..5 {
+            shown = follow_level(shown, 1.0);
+        }
+        assert!(shown > 0.98, "{shown}");
+    }
+
+    #[test]
+    fn progress_grows_with_done_and_stays_within_zero_and_one() {
+        let mut previous = 0.0;
+        for done in 0..=20 {
+            let fraction = progress_fraction(done, 7).expect("seven steps are countable");
+            assert!((0.0..=1.0).contains(&fraction));
+            assert!(fraction >= previous, "{done}");
+            previous = fraction;
+        }
+        assert_eq!(previous, 1.0);
+        assert_eq!(progress_fraction(7, 7), Some(1.0));
+        assert_eq!(progress_fraction(5, 0), None);
+    }
+
+    #[test]
+    fn progress_handles_the_largest_counts() {
+        assert_eq!(progress_fraction(u32::MAX, u32::MAX), Some(1.0));
+        assert_eq!(progress_fraction(0, u32::MAX), Some(0.0));
+        assert_eq!(progress_fraction(u32::MAX, 1), Some(1.0));
+        assert_eq!(progress_fraction(1, u32::MAX).map(|value| value > 0.0 && value < 1e-9), Some(true));
+    }
+
+    #[test]
+    fn the_mood_fade_is_a_short_positive_time() {
+        const { assert!(MOOD_FADE_SECONDS > 0.0 && MOOD_FADE_SECONDS < 1.0) };
+    }
 
     #[test]
     fn a_long_flight_pulls_back_then_overshoots_and_settles_on_the_target() {
