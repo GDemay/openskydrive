@@ -9,6 +9,39 @@ the version and date.
 
 ## [Unreleased]
 
+### Fixed
+- **Audio:** a speaker that reports a rate of 0 no longer loses queued speech, the
+  playback queue can no longer grow past its limit, and the audio clocks use exact integer
+  math with no overflow (#53, #54, #66, #68, #76, thanks @GDemay).
+- **Wake word:** `en_US` and `en-US` count as one language, so the system language is not
+  tried twice. A push-to-talk wake can no longer pass on audio from before the last sleep,
+  and a held talk key no longer carries over a sleep (#55, #56, #67, thanks @GDemay).
+- **Pointer and input:** distances or offsets that are not a number, negative or huge can
+  no longer break pointer movement, and `sleep` stops as soon as its batch is cancelled
+  (#58, #78, #80, thanks @GDemay).
+- **Commands:** colours like `#+1+2+3`, and `find` lines with empty, too many or
+  coordinate-only targets, are refused when the line is read (#59, #77, thanks @GDemay).
+- **Sessions:** a batch from an interrupted turn no longer marks a reply as expected, an
+  empty model name or a malformed key is refused before any request, and a very long
+  session limit can no longer overflow (#57, #61, #65, #70, thanks @GDemay).
+- **Paths and sizes:** an empty or relative home folder can no longer put the log folder
+  or the app lookup in a relative place, and a huge picture width, a display that reports
+  no size or a zoom on a picture with no valid size no longer misbehave (#52, #74, #75,
+  #79, thanks @GDemay).
+
+### Security
+- **API keys stay out of the session log** when the service reports an error in the middle
+  of a session (#51, thanks @GDemay).
+- **Protected apps,** such as password managers, are recognised whatever the letter case of
+  their bundle identifier (#64, thanks @GDemay).
+
+### Internal
+- **Fewer copies on hot paths:** interface text, wake spelling, fresh words, audio deltas,
+  same-rate resampling and line endings no longer copy or allocate needlessly (#62, #63,
+  #69, #71, #72, #73, thanks @GDemay).
+- **`bundle.sh`** respects `CARGO_TARGET_DIR` and refuses unknown build profiles (#60,
+  thanks @GDemay).
+
 ## [0.1.0] - 2026-12-19
 
 The first release: a voice assistant that shares your Mac. It sees the screen, talks with
