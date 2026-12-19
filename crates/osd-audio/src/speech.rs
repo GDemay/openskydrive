@@ -51,10 +51,17 @@ pub const STANDARD_LANGUAGE: &str = "en-US";
 /// The languages to try, in order: the wanted one, then the system's own if it is another.
 fn languages_to_try(wanted: &str, system: Option<&str>) -> Vec<String> {
     let mut languages = vec![wanted.to_owned()];
-    if let Some(system) = system.filter(|system| !system.eq_ignore_ascii_case(wanted)) {
+    if let Some(system) = system.filter(|system| !same_locale(system, wanted)) {
         languages.push(system.to_owned());
     }
     languages
+}
+
+/// True when two locale identifiers name the same language, ignoring ASCII case and whether
+/// parts are separated by `-` or `_` (`NSLocale` uses `_`, while BCP 47 uses `-`).
+fn same_locale(left: &str, right: &str) -> bool {
+    let normalize = |byte: u8| if byte == b'_' { b'-' } else { byte.to_ascii_lowercase() };
+    left.len() == right.len() && left.bytes().zip(right.bytes()).all(|(a, b)| normalize(a) == normalize(b))
 }
 
 /// A recogniser that works without the network, and the language it listens for: `wanted`
@@ -308,6 +315,9 @@ mod tests {
     fn a_system_language_equal_to_the_wanted_one_is_tried_once() {
         assert_eq!(languages_to_try("en-US", Some("en-US")), ["en-US"]);
         assert_eq!(languages_to_try("en-US", Some("EN-us")), ["en-US"]);
+        assert_eq!(languages_to_try("en-US", Some("en_US")), ["en-US"]);
+        assert_eq!(languages_to_try("en-US", Some("EN_us")), ["en-US"]);
+        assert_eq!(languages_to_try("en-US", Some("fr_FR")), ["en-US", "fr_FR"]);
     }
 
     #[test]
