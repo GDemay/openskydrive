@@ -28,6 +28,7 @@ the version and date.
   or the app lookup in a relative place, and a huge picture width, a display that reports
   no size or a zoom on a picture with no valid size no longer misbehave (#52, #74, #75,
   #79, thanks @GDemay).
+**The wake word says why it cannot hear:** with Dictation turned off, macOS refuses every recognition. The session now ends with a message saying to turn Dictation on (or, with `--talk-key`, carries on with the talk key only) instead of retrying silently, and a recogniser that keeps failing is retried less and less often, with the reason in the session log (#82).
 
 ### Security
 - **API keys stay out of the session log** when the service reports an error in the middle
