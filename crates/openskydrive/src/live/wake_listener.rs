@@ -123,6 +123,10 @@ impl TalkKey {
         }
         is_long_enough
     }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// What a step of the wake thread did.
@@ -286,6 +290,7 @@ impl WakeListener {
             }
             Some(WakeAction::Sleep) => {
                 state.held_wake = None;
+                state.talk_key.clear();
                 self.shared.is_asleep.store(true, Ordering::SeqCst);
                 self.shared.send(EngineInput::ClearAudio);
                 return Outcome::Slept;
@@ -433,6 +438,16 @@ mod tests {
         key.down(start);
         key.up(start + Duration::from_millis(100));
         assert!(!key.is_held_long_enough(start + Duration::from_millis(400)));
+    }
+
+    #[test]
+    fn clearing_the_talk_key_drops_any_pending_hold() {
+        let start = Instant::now();
+        let mut key = TalkKey::default();
+        key.down(start);
+        key.up(start + TALK_HOLD + Duration::from_millis(50));
+        key.clear();
+        assert!(!key.is_held_long_enough(start + TALK_HOLD + Duration::from_millis(100)));
     }
 
     #[test]
