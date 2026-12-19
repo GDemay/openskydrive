@@ -53,6 +53,12 @@ the version and date.
   their bundle identifier (#64, thanks @GDemay).
 
 ### Internal
+- **Scenario tests for the live session:** the conductor runs on scripted model events
+  and checks what reaches the worker and the model, what is let go and how the session
+  ends, with no screen, microphone, network or keyboard. 26 scenarios cover every stop
+  path, turns, pauses, renewal and the exit modes; they run with the other tests in CI.
+  The conductor now returns how the session ended instead of exiting the process itself
+  (#86).
 - **Fewer copies on hot paths:** interface text, wake spelling, fresh words, audio deltas,
   same-rate resampling and line endings no longer copy or allocate needlessly (#62, #63,
   #69, #71, #72, #73, thanks @GDemay).
