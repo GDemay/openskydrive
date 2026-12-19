@@ -22,6 +22,7 @@ mod session_log;
 mod setup;
 #[cfg(target_os = "macos")]
 mod status_item;
+mod waiting;
 
 use clap::{Parser, Subcommand};
 
