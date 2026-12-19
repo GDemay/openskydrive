@@ -24,6 +24,7 @@ mod handle {
     use crate::window::OverlayWindow;
     use dispatch2::DispatchQueue;
     use objc2::MainThreadMarker;
+    use objc2_core_foundation::CGSize;
     use osd_command::{Command, Point};
     use std::cell::RefCell;
     use std::path::PathBuf;
@@ -125,7 +126,7 @@ mod handle {
         /// # Errors
         /// Returns a description of the failure, including the main thread not answering.
         pub fn snapshot_png(&self, path: PathBuf) -> Result<(), String> {
-            Self::snapshot(path, false)
+            Self::snapshot(path, false, None)
         }
 
         /// As [`OverlayHandle::snapshot_png`], but of this very instant: animations are shown
@@ -134,14 +135,33 @@ mod handle {
         /// # Errors
         /// Returns a description of the failure, including the main thread not answering.
         pub fn snapshot_moment_png(&self, path: PathBuf) -> Result<(), String> {
-            Self::snapshot(path, true)
+            Self::snapshot(path, true, None)
         }
 
-        fn snapshot(path: PathBuf, is_in_motion: bool) -> Result<(), String> {
+        /// As [`OverlayHandle::snapshot_moment_png`], of only a box `width` by `height`
+        /// screen points centred on the picture position `centre`: quick enough to be the
+        /// frames of a recording.
+        ///
+        /// # Errors
+        /// Returns a description of the failure, including the main thread not answering.
+        pub fn snapshot_moment_region_png(
+            &self,
+            path: PathBuf,
+            centre: Point,
+            (width, height): (f64, f64),
+        ) -> Result<(), String> {
+            Self::snapshot(path, true, Some((centre, CGSize::new(width, height))))
+        }
+
+        fn snapshot(
+            path: PathBuf,
+            is_in_motion: bool,
+            region: Option<(Point, CGSize)>,
+        ) -> Result<(), String> {
             let (sender, receiver) = mpsc::channel();
             Self::on_main(move |overlay| {
                 // The receiver only disappears if the caller gave up waiting.
-                let _ = sender.send(overlay.snapshot_png(&path, is_in_motion));
+                let _ = sender.send(overlay.snapshot_region_png(&path, is_in_motion, region));
             });
             receiver
                 .recv_timeout(SNAPSHOT_TIMEOUT)
