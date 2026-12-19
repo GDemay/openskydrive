@@ -310,7 +310,7 @@ pub fn app_locations(name: &str, home: Option<&std::path::Path>) -> Vec<std::pat
     .iter()
     .map(std::path::PathBuf::from)
     .collect();
-    if let Some(home) = home {
+    if let Some(home) = home.filter(|home| home.is_absolute()) {
         folders.push(home.join("Applications"));
     }
     folders.into_iter().map(|folder| folder.join(&bundle)).collect()
@@ -757,6 +757,16 @@ mod tests {
         assert!(places.iter().all(|place| place.extension().is_some_and(|extension| extension == "app")));
         assert_eq!(app_locations("Notes.app", None)[0], PathBuf::from("/Applications/Notes.app"));
         assert_eq!(app_locations("Notes", None).len(), 4);
+    }
+
+    #[test]
+    fn empty_or_relative_home_never_adds_a_relative_app_location() {
+        use std::path::Path;
+        for home in [Path::new(""), Path::new("."), Path::new("relative/home")] {
+            let places = app_locations("Safari", Some(home));
+            assert_eq!(places.len(), 4, "{home:?}: {places:?}");
+            assert!(places.iter().all(|place| place.is_absolute()), "{home:?}: {places:?}");
+        }
     }
 
     #[test]
