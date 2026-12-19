@@ -233,8 +233,32 @@ fn brightness_map(bitmap: &NSBitmapImageRep) -> Vec<u8> {
     if data.is_null() || layout.height == 0 {
         return Vec::new();
     }
+    let Some(len) = buffer_len(layout.bytes_per_row, layout.height) else {
+        return Vec::new();
+    };
     // SAFETY: `bitmapData` points to `bytesPerRow * pixelsHigh` bytes owned by the bitmap,
-    // which outlives this borrow; `thumbnail` checks every other dimension against the length.
-    let pixels = unsafe { std::slice::from_raw_parts(data, layout.bytes_per_row * layout.height) };
+    // which outlives this borrow; `len` fits in `isize`, and `thumbnail` checks every other
+    // dimension against it.
+    let pixels = unsafe { std::slice::from_raw_parts(data, len) };
     thumbnail(pixels, layout)
+}
+
+/// Total byte length of a bitmap buffer, or `None` when it exceeds `isize::MAX`.
+fn buffer_len(bytes_per_row: usize, height: usize) -> Option<usize> {
+    bytes_per_row.checked_mul(height).filter(|&len| len <= isize::MAX as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::buffer_len;
+
+    #[test]
+    fn buffer_len_rejects_overflow_and_sizes_past_isize_max() {
+        let max_slice = isize::MAX as usize;
+        assert_eq!(buffer_len(256, 40), Some(10_240));
+        assert_eq!(buffer_len(max_slice, 1), Some(max_slice));
+        assert_eq!(buffer_len(max_slice + 1, 1), None);
+        assert_eq!(buffer_len(max_slice, 2), None);
+        assert_eq!(buffer_len(usize::MAX, 2), None);
+    }
 }

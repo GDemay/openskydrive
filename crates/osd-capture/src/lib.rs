@@ -50,12 +50,22 @@ pub struct PixelLayout {
 /// the data.
 pub fn thumbnail(pixels: &[u8], layout: PixelLayout) -> Vec<u8> {
     let PixelLayout { width, height, bytes_per_row, bytes_per_pixel } = layout;
-    let is_valid = width >= THUMBNAIL_COLUMNS
-        && height >= THUMBNAIL_ROWS
-        && bytes_per_pixel >= 1
-        && bytes_per_row >= width * bytes_per_pixel
-        && pixels.len() >= bytes_per_row * (height - 1) + width * bytes_per_pixel;
-    if !is_valid {
+    let Some(row_bytes) = width.checked_mul(bytes_per_pixel) else {
+        return Vec::new();
+    };
+    let Some(required) = height
+        .checked_sub(1)
+        .and_then(|rows| bytes_per_row.checked_mul(rows))
+        .and_then(|prior| prior.checked_add(row_bytes))
+    else {
+        return Vec::new();
+    };
+    if width < THUMBNAIL_COLUMNS
+        || height < THUMBNAIL_ROWS
+        || bytes_per_pixel == 0
+        || bytes_per_row < row_bytes
+        || pixels.len() < required
+    {
         return Vec::new();
     }
     let colour_bytes = bytes_per_pixel.min(3);
@@ -66,8 +76,8 @@ pub fn thumbnail(pixels: &[u8], layout: PixelLayout) -> Vec<u8> {
             // A 3 x 3 spread of sample points inside the cell.
             for step_y in 0..3 {
                 for step_x in 0..3 {
-                    let x = (column * 6 + 1 + step_x * 2) * width / (THUMBNAIL_COLUMNS * 6);
-                    let y = (row * 6 + 1 + step_y * 2) * height / (THUMBNAIL_ROWS * 6);
+                    let x = sample_coord(column, step_x, width, THUMBNAIL_COLUMNS);
+                    let y = sample_coord(row, step_y, height, THUMBNAIL_ROWS);
                     let start = y * bytes_per_row + x * bytes_per_pixel;
                     let pixel = &pixels[start..start + colour_bytes];
                     total += pixel.iter().map(|sample| usize::from(*sample)).sum::<usize>() / colour_bytes;
@@ -77,6 +87,11 @@ pub fn thumbnail(pixels: &[u8], layout: PixelLayout) -> Vec<u8> {
         }
     }
     cells
+}
+
+/// Pixel index of one sample inside `cell` without overflowing `usize` on wide dimensions.
+fn sample_coord(cell: usize, step: usize, size: usize, cells: usize) -> usize {
+    ((cell * 6 + 1 + step * 2) as u128 * size as u128 / (cells * 6) as u128) as usize
 }
 
 /// True when two thumbnails differ enough to call the screen changed. Thumbnails of
@@ -695,5 +710,33 @@ mod tests {
         let region = zoom_region(300.0, 200.0, 900.0, 600.0);
         assert_eq!(region.right - region.left, 300.0);
         assert_eq!(region.bottom - region.top, 200.0);
+    }
+
+    #[test]
+    fn overflowing_layouts_return_no_thumbnail_without_panicking() {
+        let row_wrap = PixelLayout {
+            width: 1_usize << (usize::BITS - 2),
+            height: THUMBNAIL_ROWS,
+            bytes_per_row: 0,
+            bytes_per_pixel: 4,
+        };
+        assert!(thumbnail(&[], row_wrap).is_empty());
+
+        let stride_overflow = PixelLayout {
+            width: THUMBNAIL_COLUMNS,
+            height: THUMBNAIL_ROWS,
+            bytes_per_row: usize::MAX,
+            bytes_per_pixel: 1,
+        };
+        assert!(thumbnail(&[], stride_overflow).is_empty());
+
+        let total_overflow = PixelLayout {
+            width: THUMBNAIL_COLUMNS,
+            height: THUMBNAIL_ROWS,
+            bytes_per_row: usize::MAX / (THUMBNAIL_ROWS - 1),
+            bytes_per_pixel: 4,
+        };
+        assert!(thumbnail(&[], total_overflow).is_empty());
+        assert!(sample_coord(THUMBNAIL_COLUMNS - 1, 2, usize::MAX, THUMBNAIL_COLUMNS) < usize::MAX);
     }
 }
