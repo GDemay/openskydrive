@@ -173,12 +173,13 @@ fn collect(
 
 /// Keeps at most `max` characters on one line, marking any cut with an ellipsis.
 fn shorten(text: &str, max: usize) -> String {
-    let single_line: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    if single_line.chars().count() <= max {
-        return single_line;
+    let mut out = String::with_capacity(max.min(text.len()));
+    let mut chars = text.chars().map(|c| if c.is_control() { ' ' } else { c });
+    out.extend(chars.by_ref().take(max));
+    if chars.next().is_some() {
+        out.push('…');
     }
-    let kept: String = single_line.chars().take(max).collect();
-    format!("{kept}…")
+    out
 }
 
 #[cfg(test)]
@@ -338,5 +339,11 @@ mod tests {
     fn control_characters_become_spaces() {
         let text = render(&snapshot(leaf("Text", None, Some("a\nb"))), whole, RenderLimits::default());
         assert!(text.contains("= \"a b\""));
+    }
+
+    #[test]
+    fn shorten_handles_zero_exact_and_control_char_boundaries() {
+        assert_eq!([shorten("", 0), shorten("a", 0)], ["", "…"]);
+        assert_eq!([shorten("a\nb", 3), shorten("a\tb", 2), shorten("héllo", 2)], ["a b", "a …", "hé…"]);
     }
 }
