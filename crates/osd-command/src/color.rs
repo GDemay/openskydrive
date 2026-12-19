@@ -44,7 +44,7 @@ impl Color {
     }
 
     fn parse_hex(hex: &str) -> Option<Self> {
-        if !hex.is_ascii() || (hex.len() != 6 && hex.len() != 8) {
+        if (hex.len() != 6 && hex.len() != 8) || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }
         let channel = |index: usize| u8::from_str_radix(&hex[index..index + 2], 16).ok();
@@ -70,5 +70,8 @@ mod tests {
         assert_eq!(Color::parse("#12"), None);
         assert_eq!(Color::parse("#zzzzzz"), None);
         assert_eq!(Color::parse("#é2030"), None);
+        assert_eq!(Color::parse("#+1+2+3"), None);
+        assert_eq!(Color::parse("#+1+2+3+4"), None);
+        assert_eq!(Color::parse("#+f0000"), None);
     }
 }
