@@ -262,6 +262,16 @@ impl Transcript {
     }
 }
 
+/// What a renewed session is handed before the new picture: the recent conversation, then
+/// the open task's card, which comes last so that it is what the model reads just before
+/// it looks. `None` when there is neither.
+pub fn renewal_context(conversation: Option<String>, task_card: Option<String>) -> Option<String> {
+    match (conversation, task_card) {
+        (Some(conversation), Some(card)) => Some(format!("{conversation}\n\n{card}")),
+        (conversation, card) => conversation.or(card),
+    }
+}
+
 /// How long to wait before the next connection attempt, or `None` when it is time to give
 /// up. `failures` counts attempts in a row that ended quickly.
 pub fn reconnect_delay(failures: u32) -> Option<std::time::Duration> {
@@ -1125,5 +1135,46 @@ mod tests {
         assert!(is_hidden_from_pictures("DEV.OPENSKYDRIVE.APP"));
         assert!(!is_protected_app(Some("é")));
         assert!(!is_hidden_from_pictures("é"));
+    }
+
+    #[test]
+    fn a_renewed_session_gets_the_conversation_then_the_task() {
+        let both = renewal_context(Some("talk".to_owned()), Some("card".to_owned()));
+        assert_eq!(both.as_deref(), Some("talk\n\ncard"));
+        assert_eq!(renewal_context(None, Some("card".to_owned())).as_deref(), Some("card"));
+        assert_eq!(renewal_context(Some("talk".to_owned()), None).as_deref(), Some("talk"));
+        assert_eq!(renewal_context(None, None), None);
+    }
+
+    #[test]
+    fn empty_renewal_parts_are_kept_as_given() {
+        let both = renewal_context(Some(String::new()), Some(String::new()));
+        assert_eq!(both.as_deref(), Some("\n\n"));
+        assert_eq!(renewal_context(Some(String::new()), None).as_deref(), Some(""));
+        assert_eq!(renewal_context(None, Some(String::new())).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn the_conversation_comes_before_the_card_in_a_renewal() {
+        let text = renewal_context(Some("talk".to_owned()), Some("card".to_owned())).expect("both");
+        let (talk_at, card_at) = (text.find("talk").expect("talk"), text.find("card").expect("card"));
+        assert!(talk_at < card_at, "{text}");
+        assert!(text.ends_with("card"));
+    }
+
+    #[test]
+    fn very_long_renewal_parts_are_joined_whole() {
+        let talk = "t".repeat(100_000);
+        let card = "c".repeat(100_000);
+        let text = renewal_context(Some(talk.clone()), Some(card.clone())).expect("both");
+        assert_eq!(text.len(), talk.len() + card.len() + 2);
+        assert!(text.starts_with(&talk) && text.ends_with(&card));
+        assert_eq!(text[talk.len()..talk.len() + 2], *"\n\n");
+    }
+
+    #[test]
+    fn multibyte_and_multiline_renewal_parts_are_joined_without_change() {
+        let text = renewal_context(Some("é\n\"x\"".to_owned()), Some("日本\nline".to_owned())).expect("both");
+        assert_eq!(text, "é\n\"x\"\n\n日本\nline");
     }
 }
