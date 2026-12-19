@@ -218,10 +218,12 @@ impl LineStream {
 
     fn end_line(&mut self, lines: &mut Vec<String>) {
         self.flush_unpaired_surrogate();
-        let line = std::mem::take(&mut self.line);
-        let line = line.strip_suffix('\r').unwrap_or(&line);
+        let mut line = std::mem::take(&mut self.line);
+        if line.ends_with('\r') {
+            line.pop();
+        }
         if !line.trim().is_empty() {
-            lines.push(line.to_owned());
+            lines.push(line);
         }
     }
 }
@@ -262,6 +264,12 @@ mod tests {
     fn keeps_leading_spaces_and_drops_blank_lines() {
         let lines = feed_all(&["{\"commands\":\"text   x\\r\\n\\n  \\nclick\\n\"}"]);
         assert_eq!(lines, vec!["text   x", "click"]);
+    }
+
+    #[test]
+    fn end_line_strips_trailing_cr_and_skips_whitespace_only_cr_lines() {
+        let lines = feed_all(&["{\"commands\":\"move 1,2\\r\\n   \\r\\n\\r\\nclick\\r\"}"]);
+        assert_eq!(lines, vec!["move 1,2", "click"]);
     }
 
     #[test]
