@@ -22,6 +22,8 @@ pub const MAX_ARGUMENTS: usize = 16 * 1024;
 pub const NUDGES_WITHOUT_PROGRESS: u32 = 2;
 /// The shortest and longest wait between the rounds of a repeating task.
 const MIN_EVERY: Duration = Duration::from_secs(1);
+/// The wait between rounds when the model gives none.
+const DEFAULT_EVERY: Duration = Duration::from_secs(30);
 const MAX_EVERY: Duration = Duration::from_secs(10 * 60);
 /// The longest a task may last by the clock, waits between rounds included. While a task
 /// runs the assistant stays awake and listening, so this also bounds how long a repeating
@@ -69,6 +71,8 @@ pub struct TaskDesk {
     last_nudged_at: Option<Mark>,
     /// The task was paused for a sound not yet known to be meant for the assistant.
     is_paused_for_sound: bool,
+    /// While the task waits for the person, the model was asked to decide about it.
+    is_decision_asked: bool,
     /// When the task was planned, for [`MAX_SPAN`].
     planned_at: Duration,
 }
@@ -91,7 +95,17 @@ impl TaskDesk {
         let fields =
             match arguments.ok_or_else(|| "the arguments are too long".to_owned()).and_then(parse_object) {
                 Ok(fields) => fields,
-                Err(problem) => return self.with_card(&format!("Not done: {problem}."), now),
+                Err(problem) => {
+                    // An unreadable call is still a call: a model that keeps making them meets
+                    // the limits like any other.
+                    self.count_call(now);
+                    let text = format!("Not done: {problem}.");
+                    let text = match self.limit_text() {
+                        Some(limit) => format!("{text}\n{limit}"),
+                        None => text,
+                    };
+                    return self.with_card(&text, now);
+                }
             };
         let outcome = match name {
             PLAN_TOOL => self.plan(&fields, now),
@@ -139,8 +153,19 @@ impl TaskDesk {
     /// answer. Otherwise words alone (such as "starting now") are not progress, and the reply
     /// is treated as a silent one.
     pub fn after_spoken_reply(&mut self, now: Duration, is_question: bool) -> Nudge {
-        // A task paused for the person stays paused: the model answered them in words.
-        if std::mem::take(&mut self.is_paused_for_sound) || !self.is_running() {
+        self.is_paused_for_sound = false;
+        let is_paused_for_person =
+            self.task.as_ref().is_some_and(|task| *task.state() == TaskState::Paused(PauseReason::Asked));
+        if is_paused_for_person {
+            // The model answered the person in words while the task waits. A question waits
+            // for their answer; otherwise the model is asked, once, to decide what happens to
+            // the task, so it is neither left waiting unseen nor carried on unasked.
+            if is_question || std::mem::replace(&mut self.is_decision_asked, true) {
+                return Nudge::Nothing;
+            }
+            return Nudge::Tell(DECIDE.to_owned());
+        }
+        if !self.is_running() {
             return Nudge::Nothing;
         }
         if let Some(nudge) = self.end_if_too_long(now) {
@@ -157,7 +182,8 @@ impl TaskDesk {
     /// Ends a running task that has lasted [`MAX_SPAN`] by the clock at `now`, with what to
     /// tell the model.
     fn end_if_too_long(&mut self, now: Duration) -> Option<Nudge> {
-        let task = self.task.as_mut().filter(|task| task.is_open())?;
+        // A paused task is not running: it is left for the person, not announced.
+        let task = self.task.as_mut().filter(|task| *task.state() == TaskState::Running)?;
         if now.saturating_sub(self.planned_at) < MAX_SPAN {
             return None;
         }
@@ -204,8 +230,9 @@ impl TaskDesk {
         let text = match task.current_step() {
             Some(step) => format!(
                 "A task is running and your last reply made no call. Carry on with step {step} now: \
-                 call `act`, then `step` to record how it went. Speak only when the task is done or \
-                 you must ask the person something."
+                 call `act`, then `step` to record how it went. If you do not have the task card, \
+                 first call `step` with number {step} and state `doing` to get it. Speak only when \
+                 the task is done or you must ask the person something."
             ),
             None => {
                 "A task is running and every step is done. Call `finish` with a short summary now.".to_owned()
@@ -275,6 +302,16 @@ impl TaskDesk {
             task.pause(PauseReason::Asked, now);
         }
         self.is_paused_for_sound = false;
+        self.is_decision_asked = false;
+    }
+
+    /// The assistant goes to sleep at `now`: a running task stops, so nothing acts while it
+    /// sleeps. A task waiting for the person keeps waiting, so their answer after waking can
+    /// still carry it on.
+    pub fn go_to_sleep(&mut self, now: Duration) {
+        if self.is_running() {
+            self.stop_by_person(now);
+        }
     }
 
     /// The person made a sound at `now` while the assistant was idle, perhaps between the
@@ -305,7 +342,8 @@ impl TaskDesk {
         let repeat = match until {
             Some(until) => Some(Repeat {
                 until: until.to_owned(),
-                every: every.map(|every| every.max(MIN_EVERY)),
+                // Without a wait the rounds would follow each other at once.
+                every: Some(every.map_or(DEFAULT_EVERY, |every| every.max(MIN_EVERY))),
                 max_rounds: rounds.and_then(|rounds| u32::try_from(rounds).ok()),
             }),
             None if every.is_some() || rounds.is_some() => {
@@ -345,6 +383,7 @@ impl TaskDesk {
             task.resume(now);
         }
         self.is_paused_for_sound = false;
+        self.is_decision_asked = false;
         let next = if task.repeats() && task.is_plan_done() {
             "This round is done. Wait: the next round is started for you.".to_owned()
         } else if task.is_plan_done() {
@@ -398,6 +437,11 @@ impl TaskDesk {
         }
     }
 }
+
+/// What to tell the model when it answered the person in words while the task waits.
+const DECIDE: &str = "The task is waiting because the person spoke. If they want it to go on, \
+    call `step` and carry on. If they want it stopped or asked for something else, call `finish` \
+    with what was done. Otherwise wait for them, and say nothing more now.";
 
 /// What to tell the model when the task was paused for lack of progress.
 const STUCK: &str = "The task is paused: two reminders to carry on led nowhere. Tell the person in \
@@ -685,14 +729,6 @@ mod tests {
     }
 
     #[test]
-    fn without_a_wait_the_next_round_may_begin_at_once() {
-        let mut desk = planned(r#"{"goal":"g","steps":["a"],"until":"u"}"#);
-        desk.answer(STEP_TOOL, Some(r#"{"number":1,"state":"done"}"#), seconds(1));
-        // No `every`: the next round may begin at once.
-        assert_eq!(desk.after_idle_reply(seconds(4)), Nudge::WaitUntil(seconds(4)));
-    }
-
-    #[test]
     fn a_task_paused_for_the_person_is_not_nudged_until_the_model_records_a_step() {
         let mut desk = planned(r#"{"goal":"g","steps":["a","b"],"until":"u","every_seconds":5}"#);
         desk.pause_for_person(seconds(1));
@@ -802,6 +838,51 @@ mod tests {
             seconds(0),
         );
         assert!(answer.contains("from 1 to 600"), "{answer}");
+    }
+
+    #[test]
+    fn words_to_the_person_while_the_task_waits_ask_the_model_to_decide_once() {
+        let mut desk = planned(TWO_STEPS);
+        desk.pause_for_person(seconds(1));
+        assert_eq!(desk.after_spoken_reply(seconds(2), true), Nudge::Nothing, "a question waits for them");
+        assert_eq!(desk.after_spoken_reply(seconds(3), false), Nudge::Tell(DECIDE.to_owned()));
+        assert_eq!(desk.after_spoken_reply(seconds(4), false), Nudge::Nothing, "asked once");
+        desk.answer(STEP_TOOL, Some(r#"{"number":1,"state":"doing"}"#), seconds(5));
+        assert!(desk.is_running());
+    }
+
+    #[test]
+    fn going_to_sleep_stops_a_running_task_but_keeps_a_waiting_one() {
+        let mut desk = planned(TWO_STEPS);
+        desk.go_to_sleep(seconds(1));
+        assert!(desk.task().is_some_and(|task| !task.is_open()));
+        let mut desk = planned(TWO_STEPS);
+        desk.pause_for_person(seconds(1));
+        desk.go_to_sleep(seconds(2));
+        assert!(desk.task().is_some_and(Task::is_open));
+    }
+
+    #[test]
+    fn a_paused_task_is_not_announced_as_too_long() {
+        let mut desk = planned(TWO_STEPS);
+        desk.pause_for_person(seconds(1));
+        assert_eq!(desk.after_idle_reply(MAX_SPAN + seconds(1)), Nudge::Nothing);
+    }
+
+    #[test]
+    fn unreadable_task_calls_count_against_the_limit() {
+        let mut desk = planned(TWO_STEPS);
+        for _ in 1..300 {
+            desk.answer(STEP_TOOL, Some("not json"), seconds(1));
+        }
+        assert!(!desk.is_running());
+    }
+
+    #[test]
+    fn a_repeating_task_without_a_wait_waits_thirty_seconds() {
+        let mut desk = planned(r#"{"goal":"g","steps":["a"],"until":"u"}"#);
+        desk.answer(STEP_TOOL, Some(r#"{"number":1,"state":"done"}"#), seconds(1));
+        assert_eq!(desk.after_idle_reply(seconds(2)), Nudge::WaitUntil(seconds(30)));
     }
 
     #[test]
@@ -1066,10 +1147,10 @@ mod tests {
     fn a_repeating_task_with_one_round_ends_after_it() {
         let mut desk = planned(r#"{"goal":"g","steps":["a"],"until":"u","rounds":1}"#);
         desk.answer(STEP_TOOL, Some(r#"{"number":1,"state":"done"}"#), seconds(1));
-        assert!(matches!(desk.start_next_round(seconds(2)), Nudge::Tell(text) if text.contains("ended")));
+        assert!(matches!(desk.start_next_round(seconds(30)), Nudge::Tell(text) if text.contains("ended")));
         assert!(!desk.is_running());
-        assert_eq!(desk.after_idle_reply(seconds(3)), Nudge::Nothing);
-        assert_eq!(desk.start_next_round(seconds(4)), Nudge::Nothing);
+        assert_eq!(desk.after_idle_reply(seconds(31)), Nudge::Nothing);
+        assert_eq!(desk.start_next_round(seconds(60)), Nudge::Nothing);
     }
 
     #[test]
@@ -1090,8 +1171,8 @@ mod tests {
     fn a_second_round_signal_after_the_round_began_does_nothing() {
         let mut desk = planned(r#"{"goal":"g","steps":["a"],"until":"u"}"#);
         desk.answer(STEP_TOOL, Some(r#"{"number":1,"state":"done"}"#), seconds(1));
-        assert!(matches!(desk.start_next_round(seconds(2)), Nudge::Continue(_)));
-        assert_eq!(desk.start_next_round(seconds(2)), Nudge::Nothing, "the new round is not done");
+        assert!(matches!(desk.start_next_round(seconds(30)), Nudge::Continue(_)));
+        assert_eq!(desk.start_next_round(seconds(30)), Nudge::Nothing, "the new round is not done");
         assert_eq!(desk.task().map(Task::round), Some(2));
     }
 
@@ -1101,10 +1182,10 @@ mod tests {
         desk.after_idle_reply(seconds(1));
         desk.after_idle_reply(seconds(1));
         desk.answer(STEP_TOOL, Some(r#"{"number":1,"state":"done"}"#), seconds(2));
-        assert!(matches!(desk.start_next_round(seconds(3)), Nudge::Continue(_)));
-        assert!(matches!(desk.after_idle_reply(seconds(4)), Nudge::Continue(_)));
-        assert!(matches!(desk.after_idle_reply(seconds(4)), Nudge::Continue(_)));
-        assert!(matches!(desk.after_idle_reply(seconds(4)), Nudge::Tell(_)));
+        assert!(matches!(desk.start_next_round(seconds(30)), Nudge::Continue(_)));
+        assert!(matches!(desk.after_idle_reply(seconds(31)), Nudge::Continue(_)));
+        assert!(matches!(desk.after_idle_reply(seconds(31)), Nudge::Continue(_)));
+        assert!(matches!(desk.after_idle_reply(seconds(31)), Nudge::Tell(_)));
     }
 
     #[test]

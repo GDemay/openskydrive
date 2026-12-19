@@ -55,6 +55,8 @@ const WORDS_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a look at the running task is put off while the person speaks or the model is
 /// busy.
 const TASK_RETRY: Duration = Duration::from_secs(5);
+/// How many characters at the end of a reply are looked at for a question.
+const QUESTION_TAIL: usize = 120;
 /// Longest wait for queued speech to finish playing before `--exit-when-idle` exits.
 const MAX_PLAYBACK_WAIT: Duration = Duration::from_secs(120);
 
@@ -785,7 +787,7 @@ impl Conductor {
                     // Asleep, nothing goes on: what was being said or done stops, as when
                     // the person interrupts, and so does the task, so no round wakes the
                     // model. No picture follows, because pictures are not taken while asleep.
-                    self.shared.task().stop_by_person(self.shared.now());
+                    self.shared.task().go_to_sleep(self.shared.now());
                     self.interrupt();
                     self.set_reply_active(false);
                     // The sound in progress was cut off and cleared, so its end never comes.
@@ -947,7 +949,7 @@ impl Conductor {
                     self.set_reply_active(false);
                     self.is_reply_interrupted = false;
                     let did_speak = !spoken.trim().is_empty();
-                    let is_question = spoken.trim_end().ends_with('?');
+                    let is_question = is_question(&spoken);
                     if did_speak {
                         session_log::record("assistant", spoken.trim());
                         self.transcript.push("Assistant", &spoken);
@@ -1168,6 +1170,14 @@ fn arm_task_check(signals: &mpsc::Sender<Signal>, wait: Duration) {
     });
 }
 
+/// True when the end of what the model said asks something: a question mark, in any of its
+/// common forms, in about the last sentence or two.
+fn is_question(spoken: &str) -> bool {
+    let characters: Vec<char> = spoken.trim_end().chars().collect();
+    let tail = &characters[characters.len().saturating_sub(QUESTION_TAIL)..];
+    tail.iter().any(|character| matches!(character, '?' | '？' | '؟'))
+}
+
 fn print_line(speaker: &str, text: &str) {
     // Text from the service goes to a terminal; control characters could drive it.
     let text: String = text.chars().filter(|character| !character.is_control()).collect();
@@ -1234,6 +1244,13 @@ impl Worker {
                 }
                 Work::Say(text) => self.shared.send(EngineInput::Text(text)),
                 Work::Reply => self.shared.send(EngineInput::Reply),
+                // A reminder that waited in the queue may be for a task the person has since
+                // stopped, or come while asleep: then nothing is looked at or asked.
+                Work::Nudge(_)
+                    if self.shared.is_asleep.load(Ordering::SeqCst) || !self.shared.task().is_running() =>
+                {
+                    session_log::record("task", "reminder dropped: the task no longer runs");
+                }
                 Work::Nudge(text) => {
                     // Sent even if the person has just started speaking: like any reply, its
                     // answer is paused or cut off for them by the gate.
@@ -1861,6 +1878,20 @@ mod tests {
         assert!(!logged.contains("sk-proj-secret123456"), "key leaked: {logged}");
         assert!(logged.contains("sk-…"), "{logged}");
         assert!(logged.contains("Check your account."), "{logged}");
+    }
+
+    #[test]
+    fn a_question_is_found_near_the_end_in_any_common_form() {
+        for text in
+            ["Which one?", "Should I open the first? Let me know.", "Which one？", "أي واحد؟", "Open it? "]
+        {
+            assert!(is_question(text), "{text}");
+        }
+        for text in ["Starting now.", "", "Done!"] {
+            assert!(!is_question(text), "{text}");
+        }
+        let long = format!("Is this it? {}", "x".repeat(QUESTION_TAIL));
+        assert!(!is_question(&long), "an early question in a long reply is not the reply's ask");
     }
 
     #[test]
