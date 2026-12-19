@@ -91,6 +91,9 @@ enum Signal {
     WordsOverdue(String),
     /// The assistant went to sleep (`--wake-word`): stop talking and acting.
     Asleep,
+    /// Something the session cannot go on without failed: stop everything, let go of
+    /// every key and button, and end with this reason.
+    Failed(String),
 }
 
 /// State shared between the conductor and the worker.
@@ -716,6 +719,15 @@ impl Conductor {
                     let step = self.gate.on_timeout(&item_id);
                     self.follow(step);
                     continue;
+                }
+                Signal::Failed(reason) => {
+                    // As for the other failures: nothing may keep running or stay held down.
+                    IS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+                    self.shared.cancel.store(true, Ordering::SeqCst);
+                    release(&self.executor);
+                    session_log::record("error", &reason);
+                    tracing::error!(reason, "the session cannot go on");
+                    exit_on_failure(&reason);
                 }
                 Signal::StopKey => {
                     session_log::record("stop", "asked for by the keyboard or the menu bar");

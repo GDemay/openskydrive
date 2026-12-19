@@ -5,7 +5,7 @@
 //! recogniser, and nothing is sent to the model's service.
 
 use crate::voice_processing::pcm_buffer;
-use crate::{AudioError, HeardWord, SpeechAccess, SpeechEvent};
+use crate::{AudioError, HeardWord, SpeechAccess, SpeechEnd, SpeechEvent};
 use block2::RcBlock;
 use objc2::AnyThread;
 use objc2::rc::Retained;
@@ -201,10 +201,10 @@ impl LocalSpeech {
                 );
             }
             if let Some(error) = error {
-                on_event(
-                    mine,
-                    SpeechEvent::Ended(format!("{} (code {})", error.localizedDescription(), error.code())),
-                );
+                let end = speech_end(&error.domain().to_string(), error.code(), || {
+                    error.localizedDescription().to_string()
+                });
+                on_event(mine, SpeechEvent::Ended(end));
             }
         });
         // SAFETY: a fresh request configured before use; the handler block is copied by the
@@ -266,6 +266,22 @@ fn heard_words(result: &SFSpeechRecognitionResult, began: Duration) -> Vec<Heard
     }
 }
 
+/// The error domain of the on-device speech service.
+const LOCAL_SPEECH_DOMAIN: &str = "kLSRErrorDomain";
+/// The code it gives when Siri and Dictation are turned off in System Settings (seen on
+/// macOS 27 as "Siri and Dictation are disabled").
+const DICTATION_OFF_CODE: isize = 201;
+
+/// Why a recognition ended, from the error the system gave. `description` is only read
+/// when the cause is not one this app knows.
+fn speech_end(domain: &str, code: isize, description: impl FnOnce() -> String) -> SpeechEnd {
+    if domain == LOCAL_SPEECH_DOMAIN && code == DICTATION_OFF_CODE {
+        SpeechEnd::DictationOff
+    } else {
+        SpeechEnd::Other(format!("{} ({domain} {code})", description()))
+    }
+}
+
 /// How much audio `samples` samples at `rate` are.
 fn audio_time(samples: u64, rate: u32) -> Duration {
     let rate = u64::from(rate.max(1));
@@ -303,6 +319,66 @@ mod tests {
         assert_eq!(audio_time(u64::MAX, 1), Duration::from_secs(u64::MAX));
         assert_eq!(audio_time(2, 3), Duration::new(0, 666_666_667));
         assert_eq!(audio_time(1_999_999_999, 2_000_000_000), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn dictation_switched_off_is_recognised_by_its_domain_and_code() {
+        assert_eq!(speech_end("kLSRErrorDomain", 201, || unreachable!()), SpeechEnd::DictationOff);
+    }
+
+    #[test]
+    fn any_other_end_keeps_the_systems_reason_with_its_domain_and_code() {
+        let text = || "No speech detected".to_owned();
+        assert_eq!(
+            speech_end("kAFAssistantErrorDomain", 1110, text),
+            SpeechEnd::Other("No speech detected (kAFAssistantErrorDomain 1110)".to_owned())
+        );
+        // The same code in another domain, or another code in the same one, is not Dictation.
+        assert!(matches!(speech_end("kAFAssistantErrorDomain", 201, text), SpeechEnd::Other(_)));
+        assert!(matches!(speech_end("kLSRErrorDomain", 200, text), SpeechEnd::Other(_)));
+    }
+
+    #[test]
+    fn a_domain_or_code_that_only_looks_like_dictation_off_is_not_it() {
+        let text = || "refused".to_owned();
+        for (domain, code) in [
+            ("klsrerrordomain", 201),
+            ("kLSRErrorDomain ", 201),
+            ("", 201),
+            ("kLSRErrorDomain", 2_010),
+            ("kLSRErrorDomain", -201),
+            ("kLSRErrorDomain", 0),
+            ("kLSRErrorDomain", isize::MAX),
+        ] {
+            assert_eq!(
+                speech_end(domain, code, text),
+                SpeechEnd::Other(format!("refused ({domain} {code})")),
+                "{domain:?} {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_end_with_no_reason_text_still_names_its_domain_and_code() {
+        assert_eq!(
+            speech_end("kAFAssistantErrorDomain", -1, String::new),
+            SpeechEnd::Other(" (kAFAssistantErrorDomain -1)".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_reason_text_is_asked_for_only_when_the_cause_is_not_dictation_being_off() {
+        let mut times_asked = 0_u32;
+        let _ = speech_end("kLSRErrorDomain", 201, || {
+            times_asked += 1;
+            String::new()
+        });
+        assert_eq!(times_asked, 0, "the system's text is not read for a known cause");
+        let _ = speech_end("kLSRErrorDomain", 1, || {
+            times_asked += 1;
+            String::new()
+        });
+        assert_eq!(times_asked, 1);
     }
 
     #[test]

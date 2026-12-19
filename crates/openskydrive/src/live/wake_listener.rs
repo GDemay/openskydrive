@@ -8,7 +8,7 @@
 use super::{Shared, Signal, Work};
 use crate::session_log;
 use osd_audio::speech::{self, LocalSpeech, STANDARD_LANGUAGE};
-use osd_audio::{AudioRing, HeardWord, Playback, SpeechAccess, SpeechEvent};
+use osd_audio::{AudioRing, HeardWord, Playback, SpeechAccess, SpeechEnd, SpeechEvent};
 use osd_engine::wake::{WakePhrase, words};
 use osd_engine::wake_cache::TimedWord;
 use osd_engine::wake_gate::{WakeAction, WakeGate, WakeSettings};
@@ -26,6 +26,17 @@ const TICK: Duration = Duration::from_millis(250);
 /// The shortest time between two starts of the recogniser after it ended by itself, so a
 /// recogniser that keeps failing does not spin.
 const RESTART_GAP: Duration = Duration::from_millis(500);
+/// A recognition that ends sooner than this without hearing a word has failed: the
+/// recogniser is broken, not waiting through a silence (that ends much later).
+const QUICK_END: Duration = Duration::from_secs(2);
+/// The longest wait between two starts of a recogniser that keeps failing.
+const MAX_RESTART_GAP: Duration = Duration::from_secs(30);
+/// Failures in a row before the reason goes to the session log.
+const FAILURES_BEFORE_LOGGING: u32 = 3;
+/// Why the session ends when the name can never be heard and there is no talk key.
+const DICTATION_OFF: &str = "the wake word needs Dictation, which is turned off: turn it on in System Settings > Keyboard > Dictation, then start again";
+/// What is logged when the name can never be heard but the talk key still works.
+const DICTATION_OFF_TALK_KEY: &str = "the name cannot be heard because Dictation is turned off (System Settings > Keyboard > Dictation); holding the talk key still wakes it";
 /// How long the talk key must be held on its own to wake the assistant. Option with a
 /// letter types a character; that must not wake it.
 const TALK_HOLD: Duration = Duration::from_millis(400);
@@ -76,11 +87,92 @@ struct State {
     talk_key: TalkKey,
     /// Where the kept audio stood when the talk key went down: the request starts there.
     talk_key_audio: Duration,
+    /// When to start the recogniser again after it ends.
+    pacer: RestartPacer,
+    /// Dictation is off: the recogniser is not started again.
+    is_recogniser_off: bool,
+    /// The last failure written to the session log, so a repeated one is written once.
+    logged_failure: Option<String>,
 }
 
 struct HeldWake {
     audio_from: Duration,
     said_before: String,
+}
+
+/// When to start the recogniser again after it ended. A recognition that ends at once
+/// without hearing anything means the recogniser is failing, not that the room is quiet:
+/// each failure in a row doubles the wait, up to [`MAX_RESTART_GAP`], so it neither spins
+/// nor fills the log.
+#[derive(Debug)]
+struct RestartPacer {
+    /// When the current recognition started.
+    started: Instant,
+    /// It has reported words.
+    has_heard: bool,
+    failures_in_a_row: u32,
+}
+
+impl RestartPacer {
+    fn new(now: Instant) -> Self {
+        Self { started: now, has_heard: false, failures_in_a_row: 0 }
+    }
+
+    /// A new recognition started at `now`.
+    fn started(&mut self, now: Instant) {
+        self.started = now;
+        self.has_heard = false;
+    }
+
+    /// The current recognition reported words: the recogniser works.
+    fn heard(&mut self) {
+        self.has_heard = true;
+        self.failures_in_a_row = 0;
+    }
+
+    /// The current recognition ended at `now`. Returns how long after its start the next
+    /// one may begin.
+    fn ended(&mut self, now: Instant) -> Duration {
+        let lasted = now.saturating_duration_since(self.started);
+        if self.has_heard || lasted >= QUICK_END {
+            self.failures_in_a_row = 0;
+            return RESTART_GAP;
+        }
+        self.failures_in_a_row = self.failures_in_a_row.saturating_add(1);
+        let doublings = self.failures_in_a_row.saturating_sub(1).min(16);
+        RESTART_GAP.saturating_mul(1 << doublings).min(MAX_RESTART_GAP)
+    }
+
+    /// The recogniser has failed often enough in a row to tell the person why.
+    fn is_failing(&self) -> bool {
+        self.failures_in_a_row >= FAILURES_BEFORE_LOGGING
+    }
+}
+
+/// The failure to write to the session log, if any: only once the recogniser is failing,
+/// and only when it differs from the last one written. Hearing words clears `logged`, so
+/// the same failure is written again after a recovery.
+fn failure_to_log_once(pacer: &RestartPacer, logged: &mut Option<String>, reason: String) -> Option<String> {
+    if !pacer.is_failing() || logged.as_deref() == Some(reason.as_str()) {
+        return None;
+    }
+    *logged = Some(reason.clone());
+    Some(reason)
+}
+
+/// What to do when macOS says Dictation is off, so the name can never be heard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DictationOff {
+    /// Nothing else can wake the assistant: end the session and say why.
+    EndSession,
+    /// The talk key still wakes it: carry on without the recogniser.
+    KeepTalkKey,
+}
+
+impl DictationOff {
+    fn when(is_talk_key_on: bool) -> Self {
+        if is_talk_key_on { Self::KeepTalkKey } else { Self::EndSession }
+    }
 }
 
 /// The talk key: held on its own for [`TALK_HOLD`], it wakes the assistant once. Letting
@@ -178,6 +270,9 @@ impl WakeListener {
                 held_wake: None,
                 talk_key: TalkKey::default(),
                 talk_key_audio: Duration::ZERO,
+                pacer: RestartPacer::new(Instant::now()),
+                is_recogniser_off: false,
+                logged_failure: None,
             })),
             speech: Arc::new(speech),
             shared,
@@ -192,9 +287,13 @@ impl WakeListener {
         // reference here would keep the listener and this thread alive forever.
         let thread_listener = Arc::downgrade(&listener);
         std::thread::spawn(move || {
-            run_loop(thread_listener, &event_queue, TICK, RESTART_GAP, WakeListener::step, |listener| {
-                listener.speech.restart();
-            });
+            run_loop(
+                thread_listener,
+                &event_queue,
+                TICK,
+                WakeListener::step,
+                WakeListener::restart_recogniser,
+            );
         });
         Ok(listener)
     }
@@ -231,12 +330,21 @@ impl WakeListener {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn step(&self, event: Option<(u64, SpeechEvent)>) -> bool {
+    fn restart_recogniser(&self) {
+        self.speech.restart();
+        self.lock().pacer.started(Instant::now());
+    }
+
+    /// Handles one event, or a tick when there is none. Returns how long after the current
+    /// recognition's start the recogniser should be started again, when it has ended.
+    fn step(&self, event: Option<(u64, SpeechEvent)>) -> Option<Duration> {
         // An event of a recognition already replaced says nothing about the current
         // one; acting on its end would cancel the recognition that replaced it.
         let event = event
             .and_then(|(recognition, event)| (recognition == self.speech.recognition()).then_some(event));
-        let mut should_restart = false;
+        let mut restart_after = None;
+        let mut is_newly_off = false;
+        let mut failure_to_log = None;
         let outcome = {
             let mut state = self.lock();
             let now = state.ring.heard();
@@ -244,14 +352,33 @@ impl WakeListener {
                 state.gate.note_activity(now);
             }
             let action = match event {
-                Some(SpeechEvent::Partial(heard)) => state.gate.heard(timed(heard), false, now),
+                Some(SpeechEvent::Partial(heard)) => {
+                    // Only words prove the recogniser works: an empty result says nothing.
+                    if !heard.is_empty() {
+                        state.pacer.heard();
+                        state.logged_failure = None;
+                    }
+                    state.gate.heard(timed(heard), false, now)
+                }
                 Some(SpeechEvent::Final(heard)) => {
-                    should_restart = true;
+                    if !heard.is_empty() {
+                        state.pacer.heard();
+                        state.logged_failure = None;
+                    }
+                    restart_after = Some(state.pacer.ended(Instant::now()));
                     state.gate.heard(timed(heard), true, now)
                 }
-                Some(SpeechEvent::Ended(reason)) => {
+                Some(SpeechEvent::Ended(SpeechEnd::DictationOff)) => {
+                    is_newly_off = !state.is_recogniser_off;
+                    state.is_recogniser_off = true;
+                    state.gate.new_utterance();
+                    None
+                }
+                Some(SpeechEvent::Ended(SpeechEnd::Other(reason))) => {
                     tracing::debug!(reason, "the recogniser ended");
-                    should_restart = true;
+                    restart_after = Some(state.pacer.ended(Instant::now()));
+                    let State { pacer, logged_failure, .. } = &mut *state;
+                    failure_to_log = failure_to_log_once(pacer, logged_failure, reason);
                     state.gate.new_utterance();
                     None
                 }
@@ -267,7 +394,32 @@ impl WakeListener {
             self.apply(&mut state, action)
         };
         self.after(outcome);
-        should_restart
+        if is_newly_off {
+            self.dictation_is_off();
+        }
+        if let Some(reason) = failure_to_log {
+            session_log::record(
+                "wake",
+                &format!("the speech recogniser keeps stopping ({reason}); trying again less often"),
+            );
+            tracing::warn!(reason, "the speech recogniser keeps stopping");
+        }
+        restart_after
+    }
+
+    /// Dictation is off, so the recogniser can never hear the name. Says so, and ends the
+    /// session unless the talk key can still wake it.
+    fn dictation_is_off(&self) {
+        match DictationOff::when(self.is_talk_key_on) {
+            DictationOff::EndSession => {
+                // Through the conductor, which lets go of held keys and buttons first.
+                let _ = self.signals.send(Signal::Failed(DICTATION_OFF.to_owned()));
+            }
+            DictationOff::KeepTalkKey => {
+                session_log::record("wake", DICTATION_OFF_TALK_KEY);
+                tracing::warn!("{DICTATION_OFF_TALK_KEY}");
+            }
+        }
     }
 
     /// True while the assistant is answering or acting, or the person is being heard.
@@ -334,31 +486,35 @@ impl WakeListener {
     }
 }
 
-/// Drives the wake thread until `events` disconnects or `listener` is dropped.
+/// Drives the wake thread until `events` disconnects or `listener` is dropped. When `step`
+/// asks for a restart it gives the time after the last start before which it must not
+/// happen; the loop keeps handling events and ticks while it waits, so the talk key and
+/// the quiet time still work during a long back-off.
 fn run_loop<T, E>(
     listener: Weak<T>,
     events: &mpsc::Receiver<E>,
     tick: Duration,
-    restart_gap: Duration,
-    step: impl Fn(&T, Option<E>) -> bool,
+    step: impl Fn(&T, Option<E>) -> Option<Duration>,
     restart: impl Fn(&T),
 ) {
     let mut last_restart = Instant::now();
+    let mut restart_at: Option<Instant> = None;
     loop {
-        let event = match events.recv_timeout(tick) {
+        let wait = restart_at.map_or(tick, |at| at.saturating_duration_since(Instant::now()).min(tick));
+        let event = match events.recv_timeout(wait) {
             Ok(event) => Some(event),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
         let Some(active) = listener.upgrade() else { return };
-        let should_restart = step(&active, event);
+        if let Some(gap) = step(&active, event) {
+            // A restart already planned stands: one recognition ends once.
+            restart_at.get_or_insert(last_restart + gap);
+        }
         drop(active);
-        if should_restart {
-            let since = last_restart.elapsed();
-            if since < restart_gap {
-                std::thread::sleep(restart_gap - since);
-            }
+        if restart_at.is_some_and(|at| Instant::now() >= at) {
             let Some(active) = listener.upgrade() else { return };
+            restart_at = None;
             restart(&active);
             last_restart = Instant::now();
         }
@@ -420,6 +576,7 @@ fn chime(is_rising: bool, rate: u32) -> Vec<i16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn a_long_enough_hold_let_go_before_the_next_look_still_wakes() {
@@ -718,10 +875,9 @@ mod tests {
                 thread_listener,
                 &event_queue,
                 Duration::from_secs(60),
-                Duration::ZERO,
                 |_, _| {
                     let _ = started_tx.send(());
-                    false
+                    None
                 },
                 |_| {},
             );
@@ -753,11 +909,10 @@ mod tests {
                 thread_listener,
                 &event_queue,
                 Duration::from_secs(60),
-                Duration::ZERO,
                 |_, _| {
                     let _ = in_step_tx.send(());
                     let _ = release_rx.recv();
-                    true
+                    Some(Duration::ZERO)
                 },
                 move |_| {
                     restarted_flag.store(true, Ordering::SeqCst);
@@ -772,5 +927,452 @@ mod tests {
         assert!(done_rx.recv_timeout(Duration::from_secs(5)).is_ok(), "loop thread did not stop");
         assert!(dropped.load(Ordering::SeqCst));
         assert!(!restarted.load(Ordering::SeqCst), "restart must not run after drop");
+    }
+
+    /// A recognition that ends soon after it starts, as a refusing recogniser does.
+    const SOON: Duration = Duration::from_millis(100);
+
+    /// A recognition that starts at `at` and ends `lasting` later without a word. Returns how
+    /// long after its start the pacer lets the next one begin.
+    fn end_without_words(pacer: &mut RestartPacer, at: Instant, lasting: Duration) -> Duration {
+        pacer.started(at);
+        pacer.ended(at + lasting)
+    }
+
+    /// `count` recognitions in a row that end [`SOON`] without a word; the wait asked after each.
+    fn fail_quickly(pacer: &mut RestartPacer, at: Instant, count: u32) -> Vec<Duration> {
+        (0..count).map(|_| end_without_words(pacer, at, SOON)).collect()
+    }
+
+    fn millis<const COUNT: usize>(waits: [u64; COUNT]) -> [Duration; COUNT] {
+        waits.map(Duration::from_millis)
+    }
+
+    #[test]
+    fn quick_failures_in_a_row_double_the_wait_up_to_the_longest() {
+        let at = Instant::now();
+        let mut pacer = RestartPacer::new(at);
+        let waits = fail_quickly(&mut pacer, at, 9);
+        assert_eq!(waits, millis([500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]));
+    }
+
+    #[test]
+    fn a_hundred_quick_failures_in_a_row_wait_the_longest_without_overflowing() {
+        let at = Instant::now();
+        let mut pacer = RestartPacer::new(at);
+        let waits = fail_quickly(&mut pacer, at, 100);
+        assert_eq!(waits.len(), 100);
+        assert!(waits.windows(2).all(|pair| pair[0] <= pair[1]), "never shorter than before: {waits:?}");
+        assert!(waits[6..].iter().all(|wait| *wait == MAX_RESTART_GAP), "{waits:?}");
+        assert!(pacer.is_failing());
+    }
+
+    #[test]
+    fn a_failure_count_already_at_its_largest_number_stays_there_and_waits_the_longest() {
+        let at = Instant::now();
+        let mut pacer = RestartPacer::new(at);
+        pacer.failures_in_a_row = u32::MAX;
+        assert_eq!(end_without_words(&mut pacer, at, SOON), MAX_RESTART_GAP);
+        assert_eq!(pacer.failures_in_a_row, u32::MAX);
+        assert!(pacer.is_failing());
+    }
+
+    #[test]
+    fn a_new_pacer_is_not_failing_and_counts_its_first_recognition_from_its_creation() {
+        let at = Instant::now();
+        let mut pacer = RestartPacer::new(at);
+        assert!(!pacer.is_failing());
+        assert_eq!(pacer.ended(at + SOON), RESTART_GAP);
+        assert_eq!(pacer.ended(at + SOON), 2 * RESTART_GAP, "a second quick end is the second failure");
+        assert_eq!(pacer.ended(at + QUICK_END), RESTART_GAP, "an end long after the start is not a failure");
+    }
+
+    #[test]
+    fn a_recognition_that_lasted_long_enough_resets_the_wait() {
+        let at = Instant::now();
+        let mut pacer = RestartPacer::new(at);
+        fail_quickly(&mut pacer, at, 4);
+        assert_eq!(end_without_words(&mut pacer, at, QUICK_END), RESTART_GAP);
+        assert!(!pacer.is_failing());
+        assert_eq!(fail_quickly(&mut pacer, at, 2), millis([500, 1_000]), "counting starts again from one");
+    }
+
+    #[test]
+    fn a_recognition_one_nanosecond_short_of_the_quick_end_is_still_a_failure() {
+        let at = Instant::now();
+        let mut pacer = RestartPacer::new(at);
+        let just_short = QUICK_END - Duration::from_nanos(1);
+        assert_eq!(end_without_words(&mut pacer, at, just_short), RESTART_GAP);
+        assert_eq!(end_without_words(&mut pacer, at, just_short), 2 * RESTART_GAP);
+    }
+
+    #[test]
+    fn words_heard_reset_the_wait_even_when_the_end_then_comes_quickly() {
+        let at = Instant::now();
+        let mut pacer = RestartPacer::new(at);
+        fail_quickly(&mut pacer, at, 3);
+        assert!(pacer.is_failing());
+        pacer.started(at);
+        pacer.heard();
+        assert_eq!(pacer.ended(at + SOON), RESTART_GAP);
+        assert!(!pacer.is_failing());
+        assert_eq!(fail_quickly(&mut pacer, at, 2), millis([500, 1_000]), "counting starts again from one");
+    }
+
+    #[test]
+    fn hearing_words_clears_the_failures_at_once_not_only_when_the_recognition_ends() {
+        let at = Instant::now();
+        let mut pacer = RestartPacer::new(at);
+        fail_quickly(&mut pacer, at, 5);
+        pacer.started(at);
+        pacer.heard();
+        assert!(!pacer.is_failing());
+    }
+
+    #[test]
+    fn a_new_recognition_that_hears_nothing_is_a_failure_even_after_one_that_heard_words() {
+        let at = Instant::now();
+        let mut pacer = RestartPacer::new(at);
+        pacer.started(at);
+        pacer.heard();
+        assert_eq!(pacer.ended(at + SOON), RESTART_GAP);
+        // The words belonged to the recognition before; these two hear nothing.
+        assert_eq!(fail_quickly(&mut pacer, at, 2), millis([500, 1_000]));
+    }
+
+    #[test]
+    fn the_pacer_is_failing_exactly_from_the_third_failure_until_a_reset() {
+        let at = Instant::now();
+        let mut pacer = RestartPacer::new(at);
+        assert!(!pacer.is_failing());
+        let is_failing_after_each: Vec<bool> = (0..5)
+            .map(|_| {
+                end_without_words(&mut pacer, at, SOON);
+                pacer.is_failing()
+            })
+            .collect();
+        assert_eq!(is_failing_after_each, [false, false, true, true, true]);
+
+        end_without_words(&mut pacer, at, QUICK_END);
+        assert!(!pacer.is_failing(), "a long recognition resets it");
+
+        fail_quickly(&mut pacer, at, 3);
+        assert!(pacer.is_failing());
+        pacer.heard();
+        assert!(!pacer.is_failing(), "words heard reset it");
+    }
+
+    #[test]
+    fn a_start_earlier_than_the_previous_one_does_not_panic() {
+        let base = Instant::now();
+        let (earlier, later) = (base + Duration::from_secs(5), base + Duration::from_secs(10));
+        let mut pacer = RestartPacer::new(later);
+        pacer.started(later);
+        pacer.started(earlier);
+        assert_eq!(pacer.ended(earlier + SOON), RESTART_GAP);
+        // An end earlier than its own start lasted no time at all: a failure, not a panic.
+        pacer.started(later);
+        assert_eq!(pacer.ended(earlier), 2 * RESTART_GAP);
+        assert!(!pacer.is_failing());
+    }
+
+    #[test]
+    fn a_failure_is_logged_only_once_the_recogniser_is_failing_and_once_per_reason() {
+        let start = Instant::now();
+        let mut pacer = RestartPacer::new(start);
+        let mut logged = None;
+        for failure in 1..=2 {
+            pacer.ended(start);
+            assert_eq!(failure_to_log_once(&pacer, &mut logged, "x".to_owned()), None, "failure {failure}");
+        }
+        pacer.ended(start);
+        assert_eq!(failure_to_log_once(&pacer, &mut logged, "x".to_owned()), Some("x".to_owned()));
+        pacer.ended(start);
+        assert_eq!(failure_to_log_once(&pacer, &mut logged, "x".to_owned()), None, "the same reason again");
+        assert_eq!(failure_to_log_once(&pacer, &mut logged, "y".to_owned()), Some("y".to_owned()));
+        // After a recovery (words heard clear what was logged) the same reason is news again.
+        logged = None;
+        assert_eq!(failure_to_log_once(&pacer, &mut logged, "y".to_owned()), Some("y".to_owned()));
+    }
+
+    #[test]
+    fn without_the_talk_key_dictation_off_ends_the_session() {
+        assert_eq!(DictationOff::when(false), DictationOff::EndSession);
+    }
+
+    #[test]
+    fn with_the_talk_key_dictation_off_carries_on_without_the_recogniser() {
+        assert_eq!(DictationOff::when(true), DictationOff::KeepTalkKey);
+    }
+
+    #[test]
+    fn both_dictation_off_messages_say_where_to_turn_it_on_and_the_talk_key_one_says_what_still_works() {
+        for message in [DICTATION_OFF, DICTATION_OFF_TALK_KEY] {
+            assert!(message.contains("System Settings > Keyboard > Dictation"), "{message}");
+        }
+        assert!(DICTATION_OFF_TALK_KEY.contains("talk key"));
+        assert!(DICTATION_OFF.contains("start again"));
+    }
+
+    /// The longest a test waits for something that must happen. Far above the times the
+    /// tests use, so a loaded machine makes them slower, never red.
+    const PATIENCE: Duration = Duration::from_secs(10);
+    /// A tick short enough to count many of them while a restart waits.
+    const FAST_TICK: Duration = Duration::from_millis(10);
+    /// A restart gap long enough to watch, short enough to keep the tests quick.
+    const SHORT_GAP: Duration = Duration::from_millis(200);
+
+    /// What a fake listener saw the loop do.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Happened {
+        /// `step` was given an event.
+        Event,
+        /// `step` was given nothing: a tick.
+        Tick,
+        /// `step` asked for a restart.
+        Asked,
+        /// The recogniser was restarted.
+        Restart,
+    }
+
+    /// A listener that only writes down what the loop does to it, and when.
+    #[derive(Default)]
+    struct Recorder {
+        log: Mutex<Vec<(Instant, Happened)>>,
+    }
+
+    impl Recorder {
+        fn note(&self, what: Happened) {
+            self.log.lock().unwrap_or_else(PoisonError::into_inner).push((Instant::now(), what));
+        }
+
+        fn log(&self) -> Vec<(Instant, Happened)> {
+            self.log.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        }
+
+        fn count(&self, what: Happened) -> usize {
+            self.log().iter().filter(|(_, seen)| *seen == what).count()
+        }
+
+        fn times_of(&self, what: Happened) -> Vec<Instant> {
+            self.log().iter().filter(|(_, seen)| *seen == what).map(|(at, _)| *at).collect()
+        }
+    }
+
+    /// `run_loop` on its own thread over a [`Recorder`]. Dropping it ends the loop.
+    struct RunningLoop {
+        recorder: Arc<Recorder>,
+        events: mpsc::Sender<()>,
+        stopped: mpsc::Receiver<()>,
+        /// Taken before the loop starts, so the loop's own start is never earlier than this.
+        began: Instant,
+    }
+
+    impl RunningLoop {
+        /// Starts the loop; `answer` is what `step` returns after it has been written down.
+        fn start(tick: Duration, answer: impl Fn(&Recorder) -> Option<Duration> + Send + 'static) -> Self {
+            let (events, event_queue) = mpsc::channel::<()>();
+            let (stopped_sender, stopped) = mpsc::channel::<()>();
+            let recorder = Arc::new(Recorder::default());
+            let listener = Arc::downgrade(&recorder);
+            let began = Instant::now();
+            std::thread::spawn(move || {
+                run_loop(
+                    listener,
+                    &event_queue,
+                    tick,
+                    |recorder: &Recorder, event: Option<()>| {
+                        recorder.note(if event.is_some() { Happened::Event } else { Happened::Tick });
+                        let asked = answer(recorder);
+                        if asked.is_some() {
+                            recorder.note(Happened::Asked);
+                        }
+                        asked
+                    },
+                    |recorder: &Recorder| recorder.note(Happened::Restart),
+                );
+                let _ = stopped_sender.send(());
+            });
+            Self { recorder, events, stopped, began }
+        }
+
+        fn wait_until(&self, what: &str, is_done: impl Fn(&Recorder) -> bool) {
+            let give_up = Instant::now() + PATIENCE;
+            while !is_done(&self.recorder) {
+                assert!(Instant::now() < give_up, "gave up waiting for {what}: {:?}", self.recorder.log());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        fn wait_for_restarts(&self, count: usize) {
+            self.wait_until(&format!("{count} restart(s)"), |recorder| {
+                recorder.count(Happened::Restart) >= count
+            });
+        }
+
+        /// How long after `began` something happened.
+        fn since_began(&self, at: Instant) -> Duration {
+            at.saturating_duration_since(self.began)
+        }
+
+        /// Ends the events and waits for the loop to return.
+        fn stop(self) -> Arc<Recorder> {
+            let Self { recorder, events, stopped, .. } = self;
+            drop(events);
+            assert!(stopped.recv_timeout(PATIENCE).is_ok(), "the loop did not stop when its events ended");
+            recorder
+        }
+    }
+
+    /// An `answer` that asks for a restart after `gap` once, on the first step.
+    fn ask_once(gap: Duration) -> impl Fn(&Recorder) -> Option<Duration> + Send + 'static {
+        let has_asked = AtomicBool::new(false);
+        move |_| (!has_asked.swap(true, Ordering::SeqCst)).then_some(gap)
+    }
+
+    #[test]
+    fn a_restart_does_not_happen_before_its_gap_since_the_loop_began_and_does_happen_after() {
+        let run = RunningLoop::start(FAST_TICK, ask_once(SHORT_GAP));
+        run.wait_for_restarts(1);
+        let restarts = run.recorder.times_of(Happened::Restart);
+        assert_eq!(restarts.len(), 1, "one request, one restart");
+        let waited = run.since_began(restarts[0]);
+        assert!(waited >= SHORT_GAP, "restarted after {waited:?}, before the gap of {SHORT_GAP:?}");
+        run.stop();
+    }
+
+    #[test]
+    fn step_keeps_being_called_on_every_tick_while_a_restart_waits() {
+        let run = RunningLoop::start(FAST_TICK, ask_once(SHORT_GAP));
+        run.wait_for_restarts(1);
+        let log = run.recorder.log();
+        let restart_index = log.iter().position(|(_, what)| *what == Happened::Restart).expect("one restart");
+        let ticks_while_waiting =
+            log[..restart_index].iter().filter(|(_, what)| *what == Happened::Tick).count();
+        // About twenty are expected in 200 ms at a tick of 10 ms; three is far from the edge.
+        assert!(ticks_while_waiting >= 3, "only {ticks_while_waiting} ticks before the restart: {log:?}");
+        run.stop();
+    }
+
+    #[test]
+    fn events_are_handled_at_once_while_a_long_back_off_waits() {
+        let run = RunningLoop::start(FAST_TICK, ask_once(MAX_RESTART_GAP));
+        for _ in 0..3 {
+            run.events.send(()).expect("the loop is listening");
+        }
+        // A loop that slept out its back-off would not look at them for thirty seconds.
+        run.wait_until("three events to be handled", |recorder| recorder.count(Happened::Event) >= 3);
+        assert_eq!(run.recorder.count(Happened::Restart), 0, "the back-off is not over");
+        run.stop();
+    }
+
+    #[test]
+    fn a_restart_that_is_due_happens_right_after_the_step_that_asked_without_waiting_for_a_tick() {
+        let run = RunningLoop::start(Duration::from_secs(60), |_| Some(Duration::ZERO));
+        run.events.send(()).expect("the loop is listening");
+        run.wait_for_restarts(1);
+        assert_eq!(run.recorder.count(Happened::Tick), 0, "no tick was needed");
+        let recorder = run.stop();
+        assert_eq!(recorder.count(Happened::Event), 1);
+    }
+
+    #[test]
+    fn a_second_request_while_one_is_planned_neither_adds_a_restart_nor_brings_it_forward() {
+        let first_gap = Duration::from_millis(400);
+        let earlier_gap = Duration::from_millis(100);
+        let calls = AtomicUsize::new(0);
+        let run = RunningLoop::start(FAST_TICK, move |_| match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => Some(first_gap),
+            1 => Some(earlier_gap),
+            _ => None,
+        });
+        run.wait_for_restarts(1);
+        let log = run.recorder.log();
+        let restart_index = log.iter().position(|(_, what)| *what == Happened::Restart).expect("one restart");
+        let asks_while_planned =
+            log[..restart_index].iter().filter(|(_, what)| *what == Happened::Asked).count();
+        assert_eq!(asks_while_planned, 2, "both requests came before the restart: {log:?}");
+        let waited = run.since_began(log[restart_index].0);
+        assert!(waited >= first_gap, "restarted after {waited:?}: the second request moved the first");
+        // A second restart, if one had been planned, would be due within this time.
+        std::thread::sleep(Duration::from_millis(500));
+        let recorder = run.stop();
+        assert_eq!(recorder.count(Happened::Restart), 1, "{:?}", recorder.log());
+    }
+
+    #[test]
+    fn a_second_request_for_a_later_restart_does_not_postpone_the_one_planned() {
+        let calls = AtomicUsize::new(0);
+        let run = RunningLoop::start(FAST_TICK, move |_| match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => Some(SHORT_GAP),
+            1 => Some(MAX_RESTART_GAP),
+            _ => None,
+        });
+        // Postponed to thirty seconds, it would not come within the time this waits.
+        run.wait_for_restarts(1);
+        let log = run.recorder.log();
+        let restart_index = log.iter().position(|(_, what)| *what == Happened::Restart).expect("one restart");
+        let asks_while_planned =
+            log[..restart_index].iter().filter(|(_, what)| *what == Happened::Asked).count();
+        assert_eq!(asks_while_planned, 2, "both requests came before the restart: {log:?}");
+        let waited = run.since_began(log[restart_index].0);
+        assert!(waited >= SHORT_GAP && waited < MAX_RESTART_GAP, "{waited:?}");
+        run.stop();
+    }
+
+    #[test]
+    fn a_restart_whose_gap_has_already_passed_since_the_last_one_happens_at_once() {
+        let gap = Duration::from_millis(400);
+        let asked_after = Duration::from_millis(500);
+        let has_asked = AtomicBool::new(false);
+        let began = Instant::now();
+        let run = RunningLoop::start(FAST_TICK, move |_| {
+            let is_time = began.elapsed() >= asked_after;
+            (is_time && !has_asked.swap(true, Ordering::SeqCst)).then_some(gap)
+        });
+        run.wait_for_restarts(1);
+        let asked = run.recorder.times_of(Happened::Asked)[0];
+        let restarted = run.recorder.times_of(Happened::Restart)[0];
+        assert!(run.since_began(asked) >= asked_after, "asked too early to show anything");
+        // Counted from the request it would take the whole gap; from the last restart it is due.
+        let waited = restarted.saturating_duration_since(asked);
+        assert!(waited < gap - Duration::from_millis(100), "waited {waited:?} after the request");
+        run.stop();
+    }
+
+    #[test]
+    fn a_request_after_a_restart_is_measured_from_that_restart() {
+        let first_gap = Duration::from_millis(100);
+        let second_gap = Duration::from_millis(300);
+        let run = RunningLoop::start(FAST_TICK, move |recorder| match recorder.count(Happened::Restart) {
+            0 => Some(first_gap),
+            1 => Some(second_gap),
+            _ => None,
+        });
+        run.wait_for_restarts(2);
+        let restarts = run.recorder.times_of(Happened::Restart);
+        assert!(run.since_began(restarts[0]) >= first_gap);
+        let between = restarts[1].saturating_duration_since(restarts[0]);
+        assert!(between >= second_gap, "the second restart came {between:?} after the first");
+        let recorder = run.stop();
+        assert_eq!(recorder.count(Happened::Restart), 2);
+    }
+
+    #[test]
+    fn the_loop_ends_when_its_events_end_even_with_a_far_off_restart_planned() {
+        let run = RunningLoop::start(FAST_TICK, ask_once(MAX_RESTART_GAP));
+        run.wait_until("the request to have been made and a tick to follow", |recorder| {
+            recorder.count(Happened::Tick) >= 2
+        });
+        let recorder = run.stop();
+        assert_eq!(recorder.count(Happened::Restart), 0, "the planned restart must not run");
+    }
+
+    #[test]
+    fn a_loop_that_never_asks_for_a_restart_never_restarts() {
+        let run = RunningLoop::start(FAST_TICK, |_| None);
+        run.wait_until("some ticks", |recorder| recorder.count(Happened::Tick) >= 5);
+        let recorder = run.stop();
+        assert_eq!(recorder.count(Happened::Restart), 0);
     }
 }
