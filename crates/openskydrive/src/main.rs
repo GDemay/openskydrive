@@ -180,7 +180,8 @@ struct StartOptions {
     no_update_check: bool,
     /// Sleep until the wake phrase is heard. While asleep the microphone is heard only on
     /// this Mac and nothing is sent; it sleeps again after a quiet spell or "go to sleep".
-    /// Needs the Speech Recognition permission.
+    /// Needs the Speech Recognition permission and Dictation turned on (System Settings >
+    /// Keyboard).
     #[arg(long)]
     wake_word: bool,
     /// The phrase that wakes it with --wake-word: two to four words.

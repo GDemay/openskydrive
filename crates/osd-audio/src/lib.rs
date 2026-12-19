@@ -168,8 +168,19 @@ pub enum SpeechEvent {
     Partial(Vec<HeardWord>),
     /// The current utterance in its final form. The recognition is over; start a new one.
     Final(Vec<HeardWord>),
-    /// The recognition ended without a result, with the system's reason. Start a new one.
-    Ended(String),
+    /// The recognition ended without a result. Start a new one, unless it says that
+    /// recognition is switched off.
+    Ended(SpeechEnd),
+}
+
+/// Why a recognition ended without a result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpeechEnd {
+    /// Siri and Dictation are turned off in System Settings, so nothing can be recognised
+    /// until the person turns Dictation on. Starting again only fails again.
+    DictationOff,
+    /// Anything else, with the system's reason.
+    Other(String),
 }
 
 /// Whether this app may recognise speech.
