@@ -374,6 +374,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         settings: SessionSettings {
             instructions: instructions::build(width, height, locator.is_some()),
             voice: options.voice.clone(),
+            is_text_only: false,
         },
         max_session: (options.session_minutes > 0.0)
             .then(|| Duration::from_secs_f64((options.session_minutes * 60.0).clamp(10.0, 55.0 * 60.0))),
@@ -1191,6 +1192,8 @@ impl Conductor {
                     tracing::error!(message, "the service rejected the session");
                     return Ending::Failed(format!("the service rejected the session: {message}"));
                 }
+                // Counted only by the evaluations.
+                EngineEvent::Usage(_) => {}
                 EngineEvent::Error(message) => {
                     // The error may be a refused reply, which then never starts.
                     self.shared.is_reply_expected.store(false, Ordering::SeqCst);
