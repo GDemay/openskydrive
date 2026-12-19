@@ -60,9 +60,10 @@ impl AudioRing {
 
 /// How many samples at `rate` fill `time`.
 fn samples_in(time: Duration, rate: u32) -> u64 {
-    let samples = time.as_secs_f64() * f64::from(rate);
-    // Saturates: a time far beyond any session is simply "more than there is".
-    samples.round() as u64
+    let rate = u128::from(rate);
+    let whole = u128::from(time.as_secs()).saturating_mul(rate);
+    let subsec = (u128::from(time.subsec_nanos()) * rate + 500_000_000) / 1_000_000_000;
+    u64::try_from(whole.saturating_add(subsec)).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -254,5 +255,14 @@ mod tests {
         let mut ring = AudioRing::new(3, Duration::from_secs(1));
         ring.total = 2;
         assert_eq!(ring.heard(), Duration::new(0, 666_666_667));
+    }
+
+    #[test]
+    fn since_heard_stays_exact_beyond_f64_integer_precision() {
+        let mut ring = AudioRing::new(16_000, Duration::from_millis(500));
+        ring.total = 1_u64 << 53;
+        ring.push(&[42]);
+        assert!(ring.since(ring.heard()).is_empty());
+        assert_eq!(ring.since(ring.heard() - Duration::from_micros(63)), [42]);
     }
 }
