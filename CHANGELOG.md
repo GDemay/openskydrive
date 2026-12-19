@@ -10,6 +10,11 @@ the version and date.
 ## [Unreleased]
 
 ### Added
+- **Live evals:** `scripts/eval-live` runs tasks from `evals/tasks.tsv` through the real app
+  (local course pages, a form, an enroll button it must not press, a web search, and an
+  optional chess game against the lichess computer), checks each with `read` and prints a
+  scoreboard. It runs only when no session is open and the Mac has been idle for two minutes,
+  after a spoken heads-up.
 - **`read`:** the front window or web page as a short page of text: headings, text, and
   its links, buttons, fields, boxes to tick and menus numbered with the point to click.
   Only what is on the screen is listed, at most about 4000 characters, and a password
