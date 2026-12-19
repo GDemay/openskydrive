@@ -171,6 +171,16 @@ impl OverlayWindow {
         self.cursor.set_mood(mood);
     }
 
+    /// Shows how loud the voice is on the agent cursor, from 0 to 1.
+    pub fn set_cursor_level(&mut self, level: f64) {
+        self.cursor.set_level(level);
+    }
+
+    /// Shows how much of a task is done around the agent cursor; `None` takes it away.
+    pub fn set_cursor_progress(&mut self, done: Option<f64>) {
+        self.cursor.set_progress(done);
+    }
+
     /// Turns the agent cursor on or off. Drawings are not affected.
     pub fn set_cursor_enabled(&mut self, is_enabled: bool) {
         self.cursor.set_enabled(is_enabled);

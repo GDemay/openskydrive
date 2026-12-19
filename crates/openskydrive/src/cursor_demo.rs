@@ -55,12 +55,23 @@ fn play(overlay: OverlayHandle, centre: Point, snapshots: Option<&std::path::Pat
         overlay.set_cursor_mood(mood);
         // Drawn after the mood starts on purpose: a drawing must not stop the cursor's movement.
         label(overlay, centre, name);
-        std::thread::sleep(MOOD_TIME);
+        if matches!(mood, Mood::Listening | Mood::Speaking) {
+            pretend_voice(overlay);
+        } else {
+            std::thread::sleep(MOOD_TIME);
+        }
         // Two moments of the same mood, so its movement can be told from the pictures.
         snapshot(overlay, snapshots, &format!("{name}-1"));
         std::thread::sleep(Duration::from_millis(130));
         snapshot(overlay, snapshots, &format!("{name}-2"));
     }
+    // A task of four steps fills the progress arc, then it goes away.
+    label(overlay, centre, "progress");
+    for done in 0..=4 {
+        overlay.set_cursor_progress(Some((done, 4)));
+        std::thread::sleep(MOOD_TIME / 4);
+    }
+    overlay.set_cursor_progress(None);
     // A round trip with a click at every stop, then the cursor is switched off and on.
     label(overlay, centre, "flying and clicking");
     let stops = [(260.0, -150.0), (-280.0, -60.0), (-120.0, 190.0), (240.0, 140.0), (0.0, 0.0)];
@@ -85,6 +96,24 @@ fn play(overlay: OverlayHandle, centre: Point, snapshots: Option<&std::path::Pat
     label(overlay, centre, "on again");
     overlay.set_cursor_enabled(true);
     std::thread::sleep(MOOD_TIME);
+}
+
+/// Feeds the cursor a voice level for a mood's time: syllables about five a second, louder
+/// and softer, so listening and speaking can be seen reacting without a microphone.
+fn pretend_voice(overlay: OverlayHandle) {
+    let tick = Duration::from_millis(33);
+    let ticks = MOOD_TIME.as_millis() / tick.as_millis();
+    let mut level = 0.0;
+    for step in 0..ticks {
+        #[allow(clippy::cast_precision_loss)]
+        let seconds = step as f64 * tick.as_secs_f64();
+        let syllable = (seconds * std::f64::consts::TAU * 2.5).sin().max(0.0);
+        let phrase = 0.6 + 0.4 * (seconds * std::f64::consts::TAU * 0.4).sin();
+        level = osd_overlay::cursor::follow_level(level, syllable * phrase);
+        overlay.set_cursor_level(level);
+        std::thread::sleep(tick);
+    }
+    overlay.set_cursor_level(0.0);
 }
 
 /// Writes a picture of the overlay as it is at this moment, when a folder was given.
