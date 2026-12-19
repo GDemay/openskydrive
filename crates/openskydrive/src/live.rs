@@ -312,6 +312,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         overlay,
         shared: Arc::clone(&shared),
         picture_width: options.picture_width,
+        grids: std::cell::RefCell::default(),
         locator,
     };
     std::thread::spawn(move || worker.run(work_queue));
@@ -550,6 +551,23 @@ fn spawn_cursor_mood(overlay: OverlayHandle, shared: Arc<Shared>, playback: Opti
             }
         }
     });
+}
+
+/// What the model is told when it names a grid: how it reads, so it can check it once.
+fn grid_note(name: &str, grid: &osd_command::grid::Grid) -> String {
+    let corner = if grid.is_flipped { "top-right" } else { "bottom-left" };
+    let center = |cell: &str| {
+        grid.cell_center(cell).map_or_else(String::new, |point| format!("{:.0},{:.0}", point.x, point.y))
+    };
+    let last_letter = char::from_u32(u32::from('a') + grid.columns.saturating_sub(1)).unwrap_or('z');
+    let last = format!("{last_letter}{}", grid.rows);
+    format!(
+        "Grid {name} set: {} columns by {} rows; a1 is the {corner} cell, at {}, and {last} is at {}. Use its cells as {name}:a1.",
+        grid.columns,
+        grid.rows,
+        center("a1"),
+        center(&last)
+    )
 }
 
 /// Asks the worker at regular intervals to check whether the screen changed. One check at
@@ -1055,6 +1073,8 @@ struct Worker {
     overlay: OverlayHandle,
     shared: Arc<Shared>,
     picture_width: u32,
+    /// The grids the model has named this session, so `board:e4` needs no lookup.
+    grids: std::cell::RefCell<osd_command::grid::Grids>,
 }
 
 impl Worker {
@@ -1435,7 +1455,16 @@ impl Worker {
         if log.has_failed() {
             return;
         }
-        let parsed = parse_line(line);
+        // Cells of a named grid become positions before anything else looks at the line.
+        let parsed = match self.grids.borrow().resolve(line) {
+            Ok(resolved) => parse_line(&resolved),
+            Err(error) => {
+                session_log::record("command", &batch::loggable(line));
+                session_log::record("failed", "unknown grid or cell");
+                release(&self.executor);
+                return log.fail(&format!("`{line}`: {error}"));
+            }
+        };
         // After a find only lines that act on nothing may follow: drawing around what was found
         // is what find is for, but an input line would act on a guess.
         let is_safe_after_find = matches!(&parsed,
@@ -1519,6 +1548,11 @@ impl Worker {
                 return Err(batch::PERSON_TYPED.to_owned());
             }
             log.add_note(&runner::arrange_window(*action)?);
+            return Ok(());
+        }
+        if let Command::Grid { name, grid } = command {
+            self.grids.borrow_mut().set(name, *grid).map_err(|error| error.to_string())?;
+            log.add_note(&grid_note(name, grid));
             return Ok(());
         }
         if matches!(command, Command::Inspect) {
