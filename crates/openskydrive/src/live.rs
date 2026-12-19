@@ -1094,8 +1094,10 @@ impl Worker {
     }
 
     /// Waits while the assistant is paused because of a sound. The pause ends when the sound
-    /// turns out to be noise, or when the person's words make this batch stale.
-    fn wait_while_held(&self, turn: u64) {
+    /// turns out to be noise, or when the person's words make this batch stale. Returns how
+    /// long it waited.
+    fn wait_while_held(&self, turn: u64) -> Duration {
+        let started = Instant::now();
         while self.shared.is_held.load(Ordering::SeqCst)
             // A key or button held down must not stay down for the length of a pause: the
             // batch goes on until it has let go.
@@ -1105,6 +1107,7 @@ impl Worker {
         {
             std::thread::sleep(Duration::from_millis(20));
         }
+        started.elapsed()
     }
 
     /// Takes a fresh picture and asks the vision model where the described things are: one
@@ -1125,6 +1128,10 @@ impl Worker {
             return Err(format!("name 1 to {} things, separated by `;`", osd_engine::locate::MAX_TARGETS));
         }
         let frame = self.capture(capturer).ok_or("could not take a picture")?;
+        // Taking the picture takes a moment; a person who spoke meanwhile does not want it sent.
+        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return Err(batch::INTERRUPTED.to_owned());
+        }
         let _looking = ExecutingGuard::new(&self.shared.is_looking);
         // The request runs on its own thread so that an interruption is noticed at once
         // instead of after the service answers.
@@ -1167,7 +1174,13 @@ impl Worker {
                 tracing::error!(%error, reason, "lookups are turned off for this session; check --locator-model");
                 Err(UNAVAILABLE.to_owned())
             }
-            Err(error) => Err(error.to_string()),
+            Err(error) => {
+                // Refusals count only in a row: any other outcome breaks the run.
+                if !error.is_refusal() {
+                    locator.refusals.store(0, Ordering::SeqCst);
+                }
+                Err(error.to_string())
+            }
         }
     }
 
@@ -1197,9 +1210,14 @@ impl Worker {
         let pointer_before = lock(&self.executor).pointer_in_picture().map_err(|error| error.to_string())?;
         let positions = self.locate(targets, turn, capturer)?;
         // A sound during the lookup pauses the assistant like it does between lines.
-        self.wait_while_held(turn);
+        let paused_for = self.wait_while_held(turn);
         if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
             return Err(batch::INTERRUPTED.to_owned());
+        }
+        // A pause can last long enough for a dialog to come up where the target was. A blip of
+        // noise cannot, and must not cost a paid lookup.
+        if paused_for > batch::MAX_AIM_PAUSE {
+            return Err(batch::PAUSED_WHILE_AIMING.to_owned());
         }
         // The lookup, and a pause, took a moment. The positions belong to the picture the
         // lookup was given, so they are dropped when the person has since moved the mouse or
@@ -1211,7 +1229,16 @@ impl Worker {
         refuse_protected_app()?;
         let found = batch::aimed_points(targets, &positions)?;
         let note = osd_engine::locate::describe(targets, &positions);
-        session_log::record("found", &format!("{note}({:.1} s)", started.elapsed().as_secs_f64()));
+        // The log keeps counts only: descriptions name what is on the screen.
+        session_log::record(
+            "found",
+            &format!(
+                "{} of {} ({:.1} s)",
+                positions.iter().flatten().count(),
+                targets.len(),
+                started.elapsed().as_secs_f64()
+            ),
+        );
         // The positions go back to the model too, so it can reuse them without a lookup.
         log.add_note(&note);
         action.at(&found).ok_or_else(|| "the wrong number of things was described".to_owned())
@@ -1311,6 +1338,15 @@ impl Worker {
             return;
         }
         let parsed = parse_line(line);
+        // After a find only lines that act on nothing may follow: drawing around what was found
+        // is what find is for, but an input line would act on a guess.
+        let is_safe_after_find = matches!(&parsed,
+            Ok(command) if command.is_annotation() || matches!(command, Command::Zoom(_) | Command::Stop));
+        if log.has_found() && !is_safe_after_find {
+            session_log::record("command", &batch::loggable(line));
+            session_log::record("failed", batch::AFTER_FIND);
+            return log.fail(batch::AFTER_FIND);
+        }
         // A line that describes something right after typed text is most likely the rest of
         // that text, broken over two lines: it is private, and must not be logged, sent to
         // the lookup model or acted on.
@@ -1329,13 +1365,14 @@ impl Worker {
             Ok(command) => command,
             Err(error) => {
                 release(&self.executor);
-                session_log::record("failed", &error.to_string());
+                session_log::record("failed", &batch::loggable_error(&error));
                 return log.fail(&format!("`{line}`: {error}"));
             }
         };
         if let Err(reason) = self.execute(&command, turn, log, capturer) {
             release(&self.executor);
-            session_log::record("failed", &reason);
+            // A reason can quote a description, which names what is on the screen.
+            session_log::record("failed", &batch::without_quotes(&reason));
             log.fail(&format!("`{line}`: {reason}"));
         } else {
             log.record_success();
@@ -1401,6 +1438,7 @@ impl Worker {
             let targets = osd_engine::locate::targets(text);
             let positions = self.locate(&targets, turn, capturer)?;
             log.add_note(&osd_engine::locate::describe(&targets, &positions));
+            log.mark_found();
             return Ok(());
         }
         let aimed;
