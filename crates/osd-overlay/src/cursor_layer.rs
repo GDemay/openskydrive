@@ -12,8 +12,9 @@ use objc2_core_graphics::{CGColor, CGMutablePath};
 use objc2_foundation::{NSArray, NSNumber, NSObjectNSKeyValueCoding, NSString, ns_string};
 use objc2_quartz_core::{
     CABasicAnimation, CAKeyframeAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction,
-    CAMediaTimingFunctionName, CAShapeLayer, CATransaction, kCALineCapRound, kCAMediaTimingFunctionEaseIn,
-    kCAMediaTimingFunctionEaseInEaseOut, kCAMediaTimingFunctionEaseOut, kCAMediaTimingFunctionLinear,
+    CAMediaTimingFunctionName, CAShapeLayer, CATransaction, kCALineCapRound, kCALineJoinRound,
+    kCAMediaTimingFunctionEaseIn, kCAMediaTimingFunctionEaseInEaseOut, kCAMediaTimingFunctionEaseOut,
+    kCAMediaTimingFunctionLinear,
 };
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -122,6 +123,9 @@ impl CursorLayer {
         wing.setAnchorPoint(CGPoint::new(1.0, 1.0));
         wing.setPosition(tip);
         let (long, short) = cursor::wing_facets();
+        // A dark rim round the outside, under the facets' white edge: white then dark keeps
+        // the wing readable on light and dark pages alike.
+        wing.addSublayer(&rim(&cursor::wing_outline(), bounds));
         wing.addSublayer(&facet(&long, bounds, LONG_FACET));
         wing.addSublayer(&facet(&short, bounds, SHORT_FACET));
         // A soft dark edge keeps the wing readable on white pages and bright pictures.
@@ -515,6 +519,8 @@ const LONG_FACET: (u8, u8, u8) = (47, 123, 255);
 const SHORT_FACET: (u8, u8, u8) = (185, 217, 255);
 const WHITE: (u8, u8, u8) = (255, 255, 255);
 const BLACK: (u8, u8, u8) = (0, 0, 0);
+/// A deep navy for the rim: darker than the long facet, softer than black.
+const DEEP_RIM: (u8, u8, u8) = (10, 24, 64);
 
 fn color((red, green, blue): (u8, u8, u8), alpha: CGFloat) -> CFRetained<CGColor> {
     let channel = |value: u8| CGFloat::from(value) / 255.0;
@@ -550,6 +556,32 @@ fn facet(corners: &[cursor::WingPoint; 3], bounds: CGRect, fill: (u8, u8, u8)) -
     layer.setFillColor(Some(&color(fill, 1.0)));
     layer.setStrokeColor(Some(&color(WHITE, 0.9)));
     layer.setLineWidth(0.75);
+    layer
+}
+
+/// A dark line round the wing's outer edge, half of it hidden under the facets.
+fn rim(corners: &[cursor::WingPoint; 4], bounds: CGRect) -> Retained<CAShapeLayer> {
+    let path = CGMutablePath::new();
+    for (index, (x, y)) in corners.iter().enumerate() {
+        let (x, y) = (x * WING_WIDTH, y * WING_WIDTH);
+        // SAFETY: `path` is valid, a null transform is allowed, and the corners are constants.
+        unsafe {
+            if index == 0 {
+                CGMutablePath::move_to_point(Some(&path), std::ptr::null(), x, y);
+            } else {
+                CGMutablePath::add_line_to_point(Some(&path), std::ptr::null(), x, y);
+            }
+        }
+    }
+    CGMutablePath::close_subpath(Some(&path));
+    let layer = CAShapeLayer::new();
+    layer.setFrame(bounds);
+    layer.setPath(Some(&path));
+    layer.setFillColor(None);
+    layer.setStrokeColor(Some(&color(DEEP_RIM, 0.75)));
+    layer.setLineWidth(2.4);
+    // SAFETY: a constant string exported by QuartzCore.
+    unsafe { layer.setLineJoin(kCALineJoinRound) };
     layer
 }
 
