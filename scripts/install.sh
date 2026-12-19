@@ -28,7 +28,12 @@ fi
 mkdir -p "$destination"
 
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+stage=""
+cleanup() {
+    rm -rf "$work"
+    [ -z "$stage" ] || rm -rf "$stage"
+}
+trap cleanup EXIT
 
 echo "Downloading OpenSkyDrive…"
 curl -fsSL --proto '=https,file' -o "$work/OpenSkyDrive.zip" "$base/OpenSkyDrive.zip" \
@@ -52,8 +57,19 @@ is_update=false
 if [ -d "$destination/OpenSkyDrive.app" ]; then
     is_update=true
 fi
-rm -rf "$destination/OpenSkyDrive.app"
-ditto "$work/unpacked/OpenSkyDrive.app" "$destination/OpenSkyDrive.app"
+# Stage on the same filesystem so the existing copy is replaced only after the new one is
+# copied in full, and can be restored if the final move fails.
+stage="$(mktemp -d "$destination/.OpenSkyDrive.install.XXXXXX")"
+ditto "$work/unpacked/OpenSkyDrive.app" "$stage/OpenSkyDrive.app"
+if [ "$is_update" = true ]; then
+    mv "$destination/OpenSkyDrive.app" "$stage/previous.app"
+fi
+if ! mv "$stage/OpenSkyDrive.app" "$destination/OpenSkyDrive.app"; then
+    if [ "$is_update" = true ] && [ -d "$stage/previous.app" ]; then
+        mv "$stage/previous.app" "$destination/OpenSkyDrive.app" || true
+    fi
+    fail "could not replace $destination/OpenSkyDrive.app."
+fi
 
 # An ad hoc signature is different in every build, so permissions given to the earlier copy
 # no longer apply to this one, yet System Settings still shows them switched on. Clearing
