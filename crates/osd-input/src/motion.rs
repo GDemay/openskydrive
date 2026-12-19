@@ -50,7 +50,7 @@ pub(crate) fn preset_duration(distance: f64, speed: CursorSpeed) -> Duration {
     };
     let seconds =
         CALIBRATION_POINTS * (distance / LOG_SCALE_POINTS).ln_1p() / LOG_NORMALISER / points_per_second;
-    Duration::from_secs_f64(seconds).min(MAX_MOVE)
+    bounded_duration(seconds)
 }
 
 /// How long a move takes when the command names an explicit speed in points per second.
@@ -60,7 +60,15 @@ pub(crate) fn explicit_duration(distance: f64, points_per_second: f64) -> Durati
     if points_per_second > IMMEDIATE_ABOVE {
         return Duration::ZERO;
     }
-    Duration::from_secs_f64(distance / points_per_second.max(1.0)).min(MAX_MOVE)
+    bounded_duration(distance / points_per_second.max(1.0))
+}
+
+/// Clamps a duration in seconds to `0..=MAX_MOVE`, turning `NaN` into an immediate move.
+fn bounded_duration(seconds: f64) -> Duration {
+    if seconds.is_nan() {
+        return Duration::ZERO;
+    }
+    Duration::from_secs_f64(seconds.clamp(0.0, MAX_MOVE.as_secs_f64()))
 }
 
 /// Intermediate positions for a move, ending exactly at `to`. Eases in and out.
@@ -126,5 +134,20 @@ mod tests {
     fn immediate_path_is_a_single_point() {
         let to = ScreenPoint { x: 5.0, y: 5.0 };
         assert_eq!(path(ScreenPoint { x: 0.0, y: 0.0 }, to, Duration::ZERO), vec![to]);
+    }
+
+    #[test]
+    fn non_finite_negative_and_huge_distances_never_panic() {
+        assert_eq!(preset_duration(f64::NAN, CursorSpeed::Balanced), Duration::ZERO);
+        assert_eq!(preset_duration(-1.0, CursorSpeed::Balanced), Duration::ZERO);
+        assert_eq!(preset_duration(-200.0, CursorSpeed::Balanced), Duration::ZERO);
+        assert_eq!(preset_duration(f64::NEG_INFINITY, CursorSpeed::Balanced), Duration::ZERO);
+        assert_eq!(preset_duration(f64::INFINITY, CursorSpeed::Balanced), MAX_MOVE);
+
+        assert_eq!(explicit_duration(f64::NAN, 100.0), Duration::ZERO);
+        assert_eq!(explicit_duration(-1.0, 100.0), Duration::ZERO);
+        assert_eq!(explicit_duration(f64::NEG_INFINITY, 100.0), Duration::ZERO);
+        assert_eq!(explicit_duration(f64::INFINITY, 100.0), MAX_MOVE);
+        assert_eq!(explicit_duration(1e20, 1.0), MAX_MOVE);
     }
 }
