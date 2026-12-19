@@ -347,6 +347,18 @@ impl Worker {
         };
         refuse_protected_app()?;
         let mut executor = lock(executor);
+        if let Command::Keys { chords, times } = command {
+            // One press at a time, as in a live session: a protected app that comes to the
+            // front partway through a row gets none of the remaining keys.
+            for (index, press) in key_presses(chords, *times).iter().enumerate() {
+                if index > 0 {
+                    std::thread::sleep(osd_input::KEY_GAP);
+                    refuse_protected_app()?;
+                }
+                executor.execute(press)?;
+            }
+            return Ok(());
+        }
         refuse_protected_window(&touched_places(&mut executor, command, self.geometry)?)?;
         match executor.execute(command) {
             Ok(()) => {
@@ -376,6 +388,11 @@ impl Worker {
             self.overlay.set_cursor(point);
         }
     }
+}
+
+/// A row of keys as single presses, in the order they are pressed: the whole row `times` times.
+fn key_presses(chords: &[osd_command::KeyChord], times: u32) -> Vec<Command> {
+    (0..times).flat_map(|_| chords.iter().map(|chord| Command::Press(*chord))).collect()
 }
 
 /// Reads commands from `reader` line by line and passes each to `execute`, stopping on the
@@ -444,6 +461,20 @@ mod tests {
         let ok = tracing::subscriber::with_default(subscriber, || execute_lines(input.as_bytes(), execute));
         let logged = String::from_utf8(writer.0.lock().expect("log lock").clone()).expect("utf-8 logs");
         (ok, logged)
+    }
+
+    #[test]
+    fn a_row_of_keys_is_pressed_one_key_at_a_time() {
+        let Ok(Command::Keys { chords, times }) = osd_command::parse_line("press down left x2") else {
+            panic!("a row of keys");
+        };
+        let presses = key_presses(&chords, times);
+        let expected: Vec<Command> = ["press down", "press left", "press down", "press left"]
+            .into_iter()
+            .map(|line| osd_command::parse_line(line).expect("a press"))
+            .collect();
+        assert_eq!(presses, expected);
+        assert!(key_presses(&chords, 0).is_empty());
     }
 
     #[test]
