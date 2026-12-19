@@ -185,8 +185,8 @@ pub fn label_at(x: f64, y: f64) -> Result<Option<String>, InspectError> {
     }
     add_element_words(&element, &role, &mut words);
     // A web button built from a plain group, hit on its padding, names itself only by the
-    // text inside it.
-    if words.is_empty() {
+    // text inside it. Never a text box: the text inside is what the person typed.
+    if words.is_empty() && !TEXT_ENTRY_ROLES.contains(&role.as_str()) {
         add_child_words(&element, &mut words);
     }
     let label: String = words.join(" · ").chars().take(MAX_LABEL_CHARS).collect();
@@ -245,45 +245,81 @@ fn add_child_words(control: &AXUIElement, words: &mut Vec<String>) {
 
 /// The words on the control with the keyboard focus in the frontmost app, when it is one a
 /// click works (a button, a link ...): Return or Space then works it as a click would. For
-/// Return (`is_return`), elsewhere the window's default button, which Return presses.
-/// `None` for anything else.
+/// Return (`is_return`), also those of the sheet's or window's default button, which Return
+/// presses. `None` when there are none.
 ///
 /// # Errors
-/// Returns an error when Accessibility permission is missing or no app is frontmost.
+/// Returns an error when Accessibility permission is missing, no app is frontmost, or the
+/// app does not answer.
 pub fn focused_control_label(is_return: bool) -> Result<Option<String>, InspectError> {
+    expose_accessibility_of_front_app();
     let (_, application) = frontmost_application()?;
-    let focused =
-        attribute(&application, "AXFocusedUIElement").and_then(|value| value.downcast::<AXUIElement>().ok());
-    let role = focused.as_ref().and_then(|focused| text_attribute(focused, "AXRole")).unwrap_or_default();
-    let control = match focused {
-        Some(focused) if CLICKABLE_ROLES.contains(&role.as_str()) => focused,
-        // Return anywhere else presses the window's default button, as in a "Delete?" dialog.
-        _ if is_return => {
-            let Some(window) = attribute(&application, "AXFocusedWindow")
-                .and_then(|value| value.downcast::<AXUIElement>().ok())
-            else {
-                return Ok(None);
-            };
-            // A sheet over the window holds its own default button, and takes Return first.
-            let sheets = child_elements(&window)
-                .into_iter()
-                .filter(|child| text_attribute(child, "AXRole").as_deref() == Some("AXSheet"));
-            let default_button = |element: &AXUIElement| {
-                attribute(element, "AXDefaultButton").and_then(|value| value.downcast::<AXUIElement>().ok())
-            };
-            let Some(button) =
-                sheets.filter_map(|sheet| default_button(&sheet)).next().or_else(|| default_button(&window))
-            else {
-                return Ok(None);
-            };
-            button
-        }
-        _ => return Ok(None),
-    };
+    let element = |value: CFRetained<CFType>| value.downcast::<AXUIElement>().ok();
+    let focused = read_attribute(&application, "AXFocusedUIElement")?.and_then(element);
     let mut words: Vec<String> = Vec::new();
-    add_control_words(&control, &mut words);
+    if let Some(focused) = &focused {
+        // Every element has a role: one that cannot be read is an app too busy to answer.
+        let role = text_attribute(focused, "AXRole").ok_or(InspectError::NotRead)?;
+        if CLICKABLE_ROLES.contains(&role.as_str()) {
+            add_control_words(focused, &mut words);
+        }
+    }
+    // Return presses the default button of the sheet or window whatever has the focus, as in
+    // a "Delete?" dialog: its words are read as well.
+    if is_return && let Some(window) = read_attribute(&application, "AXFocusedWindow")?.and_then(element) {
+        let sheets: Vec<_> = child_elements(&window)
+            .into_iter()
+            .filter(|child| text_attribute(child, "AXRole").as_deref() == Some("AXSheet"))
+            .collect();
+        let mut default_button = None;
+        for holder in sheets.iter().map(|sheet| &**sheet).chain(std::iter::once(&*window)) {
+            if let Some(button) = read_attribute(holder, "AXDefaultButton")?.and_then(element) {
+                default_button = Some(button);
+                break;
+            }
+        }
+        if let Some(button) = default_button {
+            add_control_words(&button, &mut words);
+        }
+    }
     let label: String = words.join(" · ").chars().take(MAX_LABEL_CHARS).collect();
     Ok(Some(label).filter(|label| !label.is_empty()))
+}
+
+/// Roles whose inner text is what the person typed, never read for a label.
+const TEXT_ENTRY_ROLES: [&str; 5] =
+    ["AXTextField", "AXTextArea", "AXComboBox", "AXSecureTextField", "AXSearchField"];
+
+/// The role of the element with the keyboard focus in the frontmost app, if any.
+///
+/// # Errors
+/// Returns an error when Accessibility permission is missing, no app is frontmost, or the
+/// app does not answer.
+pub fn focused_role() -> Result<Option<String>, InspectError> {
+    let (_, application) = frontmost_application()?;
+    let Some(focused) = read_attribute(&application, "AXFocusedUIElement")?
+        .and_then(|value| value.downcast::<AXUIElement>().ok())
+    else {
+        return Ok(None);
+    };
+    text_attribute(&focused, "AXRole").map(Some).ok_or(InspectError::NotRead)
+}
+
+/// Like [`attribute`], but an app that fails to answer is an error, not a missing value.
+fn read_attribute(element: &AXUIElement, name: &str) -> Result<Option<CFRetained<CFType>>, InspectError> {
+    let name = CFString::from_str(name);
+    let mut value: *const CFType = std::ptr::null();
+    // SAFETY: `value` is a valid place for one pointer; on success the function stores an
+    // object this code then owns.
+    let status = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
+    match status {
+        // SAFETY: on success the pointer is either null or an owned (+1) CoreFoundation object.
+        AXError::Success => {
+            Ok(NonNull::new(value.cast_mut()).map(|value| unsafe { CFRetained::from_raw(value) }))
+        }
+        AXError::NoValue | AXError::AttributeUnsupported | AXError::NotImplemented => Ok(None),
+        _ => Err(InspectError::NotRead),
+    }
 }
 
 /// What is left of a snapshot's limits.

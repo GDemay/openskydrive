@@ -251,12 +251,28 @@ pub fn risk_of<S: osd_input::EventSink>(
         if let Some(risk) = risk_in_keys(chord, held) {
             return Some((risk, None));
         }
+        // A plain Delete in a list moves the selected items to the Trash.
+        if crate::risk::is_plain_delete(chord, held) {
+            return match osd_inspect::macos::focused_role() {
+                Ok(role) => {
+                    role.as_deref().is_some_and(crate::risk::is_list_role).then_some((Risk::Delete, None))
+                }
+                Err(error) => risk_in(Err(error)),
+            };
+        }
         // Return or Space works the focused button as a click would.
         if !is_activating_key(chord, held) {
             return None;
         }
         let is_return = matches!(chord.key, Some(osd_command::Key::Named(osd_command::NamedKey::Return)));
-        risk_in(osd_inspect::macos::focused_control_label(is_return))
+        let found = risk_in(osd_inspect::macos::focused_control_label(is_return));
+        // Return in a chat app's message box sends the message.
+        let is_chat = || {
+            osd_inspect::macos::frontmost_app()
+                .and_then(|app| app.bundle_id)
+                .is_some_and(|bundle| crate::risk::is_messaging_app(&bundle))
+        };
+        found.or_else(|| (is_return && is_chat()).then_some((Risk::Send, None)))
     };
     let named = |name: &str| osd_command::KeyChord::parse(name).and_then(|chord| for_keys(&chord));
     match command {
@@ -267,10 +283,12 @@ pub fn risk_of<S: osd_input::EventSink>(
         Command::Text(text) => {
             // A tab moves the focus partway, so the focus read now says nothing about what a
             // later space or newline works.
-            if text.contains('\t') && text.contains([' ', '\n']) {
+            // A carriage return or Enter character is typed as Return too.
+            const RETURNS: [char; 3] = ['\n', '\r', '\u{3}'];
+            if text.contains('\t') && (text.contains(' ') || text.contains(RETURNS)) {
                 return Ok(Some((Risk::Unread, None)));
             }
-            let on_return = if text.contains('\n') { named("return") } else { None };
+            let on_return = if text.contains(RETURNS) { named("return") } else { None };
             Ok(on_return.or_else(|| if text.contains(' ') { named("space") } else { None }))
         }
         // A drag sent one step at a time: the move with the button held, and the release.
@@ -439,6 +457,8 @@ impl Worker {
         };
         refuse_protected_app()?;
         let mut executor = lock(executor);
+        // Before anything is read from the window there.
+        refuse_protected_window(&touched_places(&mut executor, command, self.geometry)?)?;
         // `run` has no one to ask: a risky step is refused, never taken unasked.
         if let Some((risk, _)) = risk_of(&mut executor, command, self.geometry)? {
             return Err(InputError::Other(format!(
@@ -465,7 +485,6 @@ impl Worker {
             }
             return Ok(());
         }
-        refuse_protected_window(&touched_places(&mut executor, command, self.geometry)?)?;
         match executor.execute(command) {
             Ok(()) => {
                 self.overlay.set_cursor(executor.pointer_in_picture()?);

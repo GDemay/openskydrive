@@ -1439,9 +1439,9 @@ impl Worker {
     /// pay, buy, send, delete and the like. No answer, or a stop, is no. Never by voice: a
     /// spoken "yes" could come from the page or from the model's own speech.
     ///
-    /// Returns where the pointer was when the person was asked, after an approval: they move
-    /// it to answer, and [`Worker::act`] puts it back before the step, so that a step that
-    /// works where the pointer is works on what was approved.
+    /// Returns where the pointer is after an approval, for the takeover check: the person
+    /// moved it to answer. A click with no position has it put back first, so that it works
+    /// on what was approved.
     fn confirm_if_risky(&self, command: &Command, turn: u64, log: &CallLog) -> Result<Option<Point>, String> {
         let should_stop = || self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst);
         let (found, pointer_before) = {
@@ -1472,6 +1472,11 @@ impl Worker {
             if executor.is_button_held()
                 || matches!(command, Command::Hold(osd_command::HoldTarget::Button(_)))
             {
+                // In an app without accessibility nothing can be read: that is no risk found,
+                // or step-by-step drags there could never be done.
+                if found.0 == crate::risk::Risk::Unread {
+                    return Ok(None);
+                }
                 return Err(format!(
                     "this step would {} with the mouse button held, which cannot be approved; use `click` or one `drag` instead",
                     found.0.describe()
@@ -1480,6 +1485,7 @@ impl Worker {
             (found, pointer)
         };
         let (risk, label) = &found;
+        let front_before = osd_inspect::macos::frontmost_app().map(|app| app.process_id);
         session_log::record("confirm", &format!("asked to {}", risk.describe()));
         let is_allowed =
             self.overlay.ask(&crate::risk::question(*risk, label.as_deref()), CONFIRM_WAIT, &should_stop);
@@ -1495,7 +1501,7 @@ impl Worker {
         }
         // The page may have changed while the person read the question: what is approved is
         // what was shown, nothing else.
-        let again = {
+        let (again, pointer_after) = {
             let mut executor = lock(&self.executor);
             let back = Command::Move { target: MoveTarget::Absolute(pointer_before), speed: None };
             // As in `act`: an interruption from an earlier turn is over, and one that comes
@@ -1505,16 +1511,27 @@ impl Worker {
                 self.shared.cancel.store(true, Ordering::SeqCst);
                 return Err(batch::INTERRUPTED.to_owned());
             }
-            // Read where the step works now, with the pointer where it was asked about.
-            executor.execute(&back).map_err(|error| error.to_string())?;
-            runner::risk_of(&mut executor, command, self.geometry).map_err(|error| error.to_string())?
+            // Only a click with no position works where the pointer is: it goes back to where
+            // it was asked about. Other steps carry their place, or none.
+            if matches!(command, Command::Click { at: None, .. }) {
+                executor.execute(&back).map_err(|error| error.to_string())?;
+            }
+            let pointer = executor.pointer_in_picture().map_err(|error| error.to_string())?;
+            let again =
+                runner::risk_of(&mut executor, command, self.geometry).map_err(|error| error.to_string())?;
+            (again, pointer)
         };
-        if again.as_ref() != Some(&found) {
+        // A key combination has no label to compare: the app it goes to must be the same.
+        let front_after = osd_inspect::macos::frontmost_app().map(|app| app.process_id);
+        // What could not be read was approved as unknown: a reading now (an app that built its
+        // accessibility tree meanwhile) does not undo that.
+        let is_same = found.0 == crate::risk::Risk::Unread || again.as_ref() == Some(&found);
+        if !is_same || front_after != front_before {
             return Err(
                 "what this step would work changed while the person was asked, so it was not done".to_owned()
             );
         }
-        Ok(Some(pointer_before))
+        Ok(Some(pointer_after))
     }
 
     /// Ends the session if the main display is no longer the one the session was set up for.
