@@ -102,6 +102,11 @@ impl<S: EventSink> Executor<S> {
         self.held_button.is_some() || !self.held_modifiers.is_empty() || !self.held_keys.is_empty()
     }
 
+    /// The modifiers held down by `hold`, which every press is sent with.
+    pub fn held_modifiers(&self) -> Modifiers {
+        self.held_modifiers
+    }
+
     /// True while a mouse button is held, so that a move is a drag.
     pub fn is_button_held(&self) -> bool {
         self.held_button.is_some()

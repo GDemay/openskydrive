@@ -14,6 +14,7 @@ mod gate;
 mod key_store;
 #[cfg(target_os = "macos")]
 mod live;
+mod risk;
 #[cfg(target_os = "macos")]
 mod runner;
 #[cfg(target_os = "macos")]

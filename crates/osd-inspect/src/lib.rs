@@ -61,6 +61,9 @@ pub enum InspectError {
     /// The frontmost app has no window to act on.
     #[error("The frontmost app has no window to arrange.")]
     NoWindow,
+    /// The screen could not be asked what lies at a point, or did not answer in time.
+    #[error("Could not read what is at that point.")]
+    NotRead,
     /// The app did not carry out a change to its window.
     #[error("The app did not let its window {0}.")]
     WindowRefused(&'static str),
