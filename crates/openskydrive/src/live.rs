@@ -831,8 +831,7 @@ impl Conductor {
                 EngineEvent::Error(message) => {
                     // The error may be a refused reply, which then never starts.
                     self.shared.is_reply_expected.store(false, Ordering::SeqCst);
-                    session_log::record("error", &message);
-                    tracing::warn!(message, "the service reported an error");
+                    log_service_error(&message);
                     // With nothing running, no reply will end and trigger the exit below.
                     if self.options.exit_when_idle && !self.is_reply_active {
                         std::process::exit(1);
@@ -1583,5 +1582,54 @@ fn cursor_target(command: &Command) -> Option<Point> {
         Command::Click { at: Some(point), .. } => Some(*point),
         Command::Drag { path, .. } => path.last().copied(),
         _ => None,
+    }
+}
+
+/// Records and logs a service error reported during an active session, masking any API key.
+fn log_service_error(message: &str) {
+    let message = batch::without_key(message);
+    session_log::record("error", &message);
+    tracing::warn!(message, "the service reported an error");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[derive(Clone, Default)]
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture_logs(run: impl FnOnce()) -> String {
+        let writer = SharedWriter::default();
+        let sink = writer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || sink.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        String::from_utf8(writer.0.lock().expect("log lock").clone()).expect("utf-8 logs")
+    }
+
+    #[test]
+    fn service_error_masks_api_key_before_logging() {
+        let logged = capture_logs(|| {
+            log_service_error("Incorrect API key provided: sk-proj-secret123456. Check your account.");
+        });
+        assert!(!logged.contains("sk-proj-secret123456"), "key leaked: {logged}");
+        assert!(logged.contains("sk-…"), "{logged}");
+        assert!(logged.contains("Check your account."), "{logged}");
     }
 }
