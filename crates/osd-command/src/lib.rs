@@ -220,6 +220,8 @@ pub enum Command {
     Zoom(Point),
     /// Ask for a text snapshot of the accessibility tree.
     Inspect,
+    /// Ask for the front window as a short page of text, with its controls numbered.
+    Read,
     /// End the current turn.
     Stop,
     /// Draw or replace an annotation on the overlay.

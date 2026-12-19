@@ -114,7 +114,15 @@ fn read_element(element: &AXUIElement, depth: usize, budget: &mut Budget) -> Ele
     let title = read("AXTitle", budget)
         .filter(|title| !title.trim().is_empty())
         .or_else(|| read("AXDescription", budget));
-    let value = read("AXValue", budget);
+    // A password field is a text field with its own subrole. Its value is never read, and it
+    // is shown under its own role so nothing downstream mistakes it for a plain field.
+    let subrole = read("AXSubrole", budget);
+    // A text field whose subrole could not be read may be a password field: its value is
+    // left unread too, rather than risk it.
+    let is_secure =
+        subrole.as_deref() == Some("AXSecureTextField") || (role == "AXTextField" && subrole.is_none());
+    let value = if is_secure { None } else { read("AXValue", budget) };
+    let role = if is_secure { "AXSecureTextField".to_owned() } else { role };
     let frame = if budget.is_spent() { None } else { frame(element) };
     let children = if depth >= MAX_DEPTH || budget.is_spent() {
         Vec::new()

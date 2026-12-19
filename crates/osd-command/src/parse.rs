@@ -96,6 +96,7 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
             .map(Command::Zoom)
             .ok_or_else(|| usage("zoom", "zoom X,Y, for example zoom 640,400")),
         "inspect" => no_arguments(rest, Command::Inspect, "inspect", "inspect"),
+        "read" => no_arguments(rest, Command::Read, "read", "read"),
         "stop" => no_arguments(rest, Command::Stop, "stop", "stop"),
         "clear" => parse_clear(rest),
         "rect" => parse_rect(rest),
@@ -1309,6 +1310,9 @@ mod tests {
         assert_eq!(parse("sleep"), Command::Sleep { milliseconds: 250 });
         assert_eq!(parse("sleep 40"), Command::Sleep { milliseconds: 40 });
         assert_eq!(parse("inspect"), Command::Inspect);
+        assert_eq!(parse("read"), Command::Read);
+        assert_eq!(parse("READ"), Command::Read);
+        assert!(is_usage_error("read the page", "read"));
         assert_eq!(parse("zoom 640,400"), Command::Zoom(Point::new(640.0, 400.0)));
         assert!(is_usage_error("zoom", "zoom"));
         assert!(is_usage_error("zoom -5,10", "zoom"));

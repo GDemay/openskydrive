@@ -275,7 +275,26 @@ pub fn inspect_text(geometry: PictureGeometry) -> anyhow::Result<String> {
     if crate::batch::is_protected_app(snapshot.bundle_id.as_deref()) {
         return Err(InputError::ProtectedApp(snapshot.app_name).into());
     }
-    let to_picture = |frame: osd_inspect::Frame| {
+    Ok(osd_inspect::render(&snapshot, picture_box(geometry), osd_inspect::RenderLimits::default()))
+}
+
+/// The front window as a short page of text with its controls numbered, for `read`.
+///
+/// # Errors
+/// As [`inspect_text`].
+pub fn read_text(geometry: PictureGeometry) -> anyhow::Result<String> {
+    refuse_protected_app()?;
+    let snapshot = osd_inspect::macos::snapshot_frontmost()?;
+    if crate::batch::is_protected_app(snapshot.bundle_id.as_deref()) {
+        return Err(InputError::ProtectedApp(snapshot.app_name).into());
+    }
+    Ok(osd_inspect::read::read(&snapshot, picture_box(geometry)).text)
+}
+
+/// Turns a box on the screen into picture pixels (left, top, right, bottom), or `None` when
+/// it lies outside the picture.
+fn picture_box(geometry: PictureGeometry) -> impl Fn(osd_inspect::Frame) -> Option<[i64; 4]> {
+    move |frame: osd_inspect::Frame| {
         let top_left = geometry.to_picture(ScreenPoint { x: frame.x, y: frame.y });
         let bottom_right =
             geometry.to_picture(ScreenPoint { x: frame.x + frame.width, y: frame.y + frame.height });
@@ -283,11 +302,18 @@ pub fn inspect_text(geometry: PictureGeometry) -> anyhow::Result<String> {
             && bottom_right.y > 0.0
             && top_left.x < geometry.width
             && top_left.y < geometry.height;
+        // Clipped to the picture, so the middle of a box that runs off the screen is still a
+        // point on it.
         is_inside.then(|| {
-            [top_left.x, top_left.y, bottom_right.x, bottom_right.y].map(|value| value.round() as i64)
+            [
+                top_left.x.max(0.0),
+                top_left.y.max(0.0),
+                bottom_right.x.min(geometry.width),
+                bottom_right.y.min(geometry.height),
+            ]
+            .map(|value| value.round() as i64)
         })
-    };
-    Ok(osd_inspect::render(&snapshot, to_picture, osd_inspect::RenderLimits::default()))
+    }
 }
 
 /// Geometry for the `inspect` subcommand and other one-off uses.
@@ -323,14 +349,19 @@ impl Worker {
             self.overlay.apply(command.clone());
             return Ok(());
         }
-        if matches!(command, Command::Inspect) {
-            match inspect_text(self.geometry) {
+        if matches!(command, Command::Inspect | Command::Read) {
+            let text = if matches!(command, Command::Read) {
+                read_text(self.geometry)
+            } else {
+                inspect_text(self.geometry)
+            };
+            match text {
                 Ok(text) => {
                     use std::io::Write;
                     // A closed stdout only loses this report; the run itself can continue.
                     let _ = std::io::stdout().lock().write_all(text.as_bytes());
                 }
-                Err(error) => tracing::error!(%error, "inspect failed"),
+                Err(error) => tracing::error!(%error, "reading the window failed"),
             }
             return Ok(());
         }
@@ -456,6 +487,21 @@ where
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn a_box_that_runs_off_the_screen_is_clipped_to_the_picture() {
+        let geometry = PictureGeometry {
+            display_origin: ScreenPoint { x: 0.0, y: 0.0 },
+            points_per_pixel: 1.0,
+            width: 1000.0,
+            height: 600.0,
+        };
+        let to_picture = picture_box(geometry);
+        let tall = osd_inspect::Frame { x: -50.0, y: 400.0, width: 200.0, height: 1000.0 };
+        assert_eq!(to_picture(tall), Some([0, 400, 150, 600]));
+        let below = osd_inspect::Frame { x: 10.0, y: 700.0, width: 20.0, height: 20.0 };
+        assert_eq!(to_picture(below), None);
+    }
 
     #[derive(Clone, Default)]
     struct SharedWriter(Arc<Mutex<Vec<u8>>>);
