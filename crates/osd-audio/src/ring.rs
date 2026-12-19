@@ -37,7 +37,15 @@ impl AudioRing {
 
     /// How much audio has been pushed since the start.
     pub fn heard(&self) -> Duration {
-        Duration::from_secs_f64(self.total as f64 / f64::from(self.rate))
+        let rate = u128::from(self.rate);
+        let secs = self.total / u64::from(self.rate);
+        let remainder = u128::from(self.total % u64::from(self.rate));
+        let nanos = (remainder * 1_000_000_000 + rate / 2) / rate;
+        if nanos >= 1_000_000_000 {
+            Duration::new(secs.saturating_add(1), 0)
+        } else {
+            Duration::new(secs, nanos as u32)
+        }
     }
 
     /// The audio from `from` (on the clock of [`Self::heard`]) until now. When `from` is
@@ -234,5 +242,17 @@ mod tests {
         let heard = ring.heard();
         assert_eq!(ring.since(heard), Vec::<i16>::new());
         assert_eq!(ring.since(heard - Duration::from_secs_f64(1.0 / 16_000.0)), [3]);
+    }
+
+    #[test]
+    fn heard_does_not_overflow_at_low_rates_and_maximum_count() {
+        for rate in [0_u32, 1] {
+            let mut ring = AudioRing::new(rate, Duration::from_secs(1));
+            ring.total = u64::MAX;
+            assert_eq!(ring.heard(), Duration::from_secs(u64::MAX), "rate {rate}");
+        }
+        let mut ring = AudioRing::new(3, Duration::from_secs(1));
+        ring.total = 2;
+        assert_eq!(ring.heard(), Duration::new(0, 666_666_667));
     }
 }
