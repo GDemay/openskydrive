@@ -87,6 +87,43 @@ const RISKY_WORDS: [(&str, Risk); 34] = [
     ("tweet", Risk::Send),
 ];
 
+/// Chat apps in which Return in the message box sends it.
+const MESSAGING_APPS: [&str; 16] = [
+    "com.apple.mobilesms",
+    "com.tinyspeck.slackmacgap",
+    "net.whatsapp.whatsapp",
+    "desktop.whatsapp",
+    "com.hnc.discord",
+    "com.microsoft.teams",
+    "com.microsoft.teams2",
+    "ru.keepcoder.telegram",
+    "org.telegram.desktop",
+    "com.facebook.archon",
+    "com.facebook.archon.developerid",
+    "org.whispersystems.signal-desktop",
+    "com.tencent.xinwechat",
+    "com.skype.skype",
+    "jp.naver.line.mac",
+    "im.riot.app",
+];
+
+/// True for an app in which Return in a text box sends a message.
+pub fn is_messaging_app(bundle_id: &str) -> bool {
+    MESSAGING_APPS.contains(&bundle_id.to_lowercase().as_str())
+}
+
+/// True for a Delete or Forward Delete with no Command: in a list (Mail's messages, Photos)
+/// it moves the selected item to the Trash.
+pub fn is_plain_delete(chord: &KeyChord, held: Modifiers) -> bool {
+    !sent_with(chord, held).command
+        && matches!(chord.key, Some(Key::Named(NamedKey::Delete | NamedKey::ForwardDelete)))
+}
+
+/// True for the role of a list whose selected items a plain Delete removes.
+pub fn is_list_role(role: &str) -> bool {
+    matches!(role, "AXTable" | "AXOutline" | "AXList" | "AXRow" | "AXCell" | "AXBrowser")
+}
+
 /// True for a price such as "$4.99" or "£20": a button showing one usually buys.
 fn has_price(label: &str) -> bool {
     let characters: Vec<char> = label.chars().collect();
@@ -570,5 +607,26 @@ mod tests {
         assert_eq!(risk_in_label("Move to Bin"), Some(Risk::Delete));
         assert_eq!(risk_in_label("Check the outline"), None);
         assert_eq!(risk_in_label("Costs in $"), None);
+    }
+
+    #[test]
+    fn chat_apps_are_known_by_their_bundle_id() {
+        assert!(is_messaging_app("com.tinyspeck.slackmacgap"));
+        assert!(is_messaging_app("com.apple.MobileSMS"));
+        assert!(!is_messaging_app("com.apple.Safari"));
+        assert!(!is_messaging_app(""));
+    }
+
+    #[test]
+    fn a_plain_delete_is_told_apart_from_a_command_delete() {
+        let chord = |text: &str| KeyChord::parse(text).expect("a valid chord");
+        let none = Modifiers::default();
+        assert!(is_plain_delete(&chord("delete"), none));
+        assert!(is_plain_delete(&chord("forwarddelete"), none));
+        assert!(!is_plain_delete(&chord("cmd+delete"), none));
+        assert!(!is_plain_delete(&chord("return"), none));
+        assert!(is_list_role("AXTable") && is_list_role("AXOutline"));
+        assert!(!is_list_role("AXTextField"));
+        assert!(is_messaging_app("org.whispersystems.signal-desktop"));
     }
 }

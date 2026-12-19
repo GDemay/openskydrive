@@ -35,6 +35,9 @@ mod handle {
     use std::time::Duration;
 
     /// How often a question on the chip checks for a stop while it waits.
+    /// How long [`OverlayHandle::ask`] waits for the main thread to hide the chip.
+    #[cfg(target_os = "macos")]
+    const HIDE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
     const ASK_POLL: Duration = Duration::from_millis(250);
 
     /// How long to wait for the main thread to render a snapshot.
@@ -204,7 +207,14 @@ mod handle {
                     }
                 }
             };
-            Self::on_chip(|chip| chip.hide());
+            // Gone before the step goes on: it would otherwise be read, or clicked, as part of
+            // the app under it. No chip (no screen) drops the sender at once.
+            let (hidden, is_hidden) = std::sync::mpsc::channel::<()>();
+            Self::on_chip(move |chip| {
+                chip.hide();
+                let _ = hidden.send(());
+            });
+            let _ = is_hidden.recv_timeout(HIDE_WAIT);
             answer
         }
 
