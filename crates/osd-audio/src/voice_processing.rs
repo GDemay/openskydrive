@@ -210,14 +210,18 @@ fn start_engine(rate: u32, on_microphone: OnMicrophone, playback: &Playback) -> 
         engine.attachNode(&player);
         let mixer = engine.mainMixerNode();
         let output = engine.outputNode();
+        let microphone_rate = input.outputFormatForBus(0).sampleRate();
         let speaker_format = output.inputFormatForBus(0);
         tracing::debug!(
-            microphone_rate = input.outputFormatForBus(0).sampleRate(),
+            microphone_rate,
             microphone_channels = input.outputFormatForBus(0).channelCount(),
             speaker_rate = speaker_format.sampleRate(),
             speaker_channels = speaker_format.channelCount(),
             "voice processing formats"
         );
+        if !microphone_rate.is_finite() || microphone_rate < 8000.0 {
+            return Err(AudioError::NoInputDevice);
+        }
         engine.connect_to_format(&player, &mixer, Some(&format));
         // Connected by hand in the speaker's own format: with voice processing on, the
         // connection the engine would make by itself can pick a format the speaker refuses.
@@ -226,16 +230,11 @@ fn start_engine(rate: u32, on_microphone: OnMicrophone, playback: &Playback) -> 
         // when its own default connection uses the speaker's different rate.
         let matched = AVAudioFormat::initStandardFormatWithSampleRate_channels(
             AVAudioFormat::alloc(),
-            input.outputFormatForBus(0).sampleRate(),
+            microphone_rate,
             speaker_format.channelCount().max(1),
         )
         .ok_or_else(|| AudioError::Device("the speaker format is not supported".to_owned()))?;
         engine.connect_to_format(&mixer, &output, Some(&matched));
-
-        let microphone_rate = input.outputFormatForBus(0).sampleRate();
-        if microphone_rate < 8000.0 {
-            return Err(AudioError::NoInputDevice);
-        }
         // The tap runs on one audio thread at a time; the mutex only makes that explicit.
         let resampler = std::sync::Mutex::new(Resampler::new(microphone_rate as u32, rate));
         let tap = RcBlock::new(move |buffer: NonNull<AVAudioPCMBuffer>, _: NonNull<AVAudioTime>| {
