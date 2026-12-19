@@ -128,7 +128,7 @@ impl WakeGate {
         }
         let fresh: Vec<TimedWord> = heard.into_iter().skip(self.ended_words).collect();
         let action = match self.awake {
-            Some(awake) => self.heard_awake(&fresh, awake, has_new_speech, now),
+            Some(awake) => self.heard_awake(fresh, awake, has_new_speech, now),
             None => self.heard_asleep(fresh, now),
         };
         if is_final {
@@ -169,7 +169,7 @@ impl WakeGate {
 
     fn heard_awake(
         &mut self,
-        fresh: &[TimedWord],
+        fresh: Vec<TimedWord>,
         awake: Awake,
         has_new_speech: bool,
         now: Duration,
@@ -177,7 +177,7 @@ impl WakeGate {
         if has_new_speech {
             self.note_activity(now);
         }
-        self.cache.set_pending(fresh.to_vec());
+        self.cache.set_pending(fresh);
         // The name said again while awake is only a way of speaking; it must not count as a
         // wake later.
         while self.cache.take_wake(&self.phrase).is_some() {}
