@@ -133,6 +133,15 @@ impl Session {
                 messages.extend(self.request_reply());
                 messages
             }
+            EngineInput::Announce(text) => {
+                let mut messages = vec![protocol::context_item(&text)];
+                messages.extend(self.request_reply());
+                // Owed to the person, so a reply cancelled for their command does not take
+                // the answer to that command with it. It is the answer to what they said.
+                self.is_reply_owed_to_person |= self.is_reply_owed;
+                self.is_sound_unanswered = false;
+                messages
+            }
             EngineInput::ClearAudio => {
                 // The speech that was cleared can never be answered.
                 self.is_sound_unanswered = false;
@@ -836,6 +845,19 @@ mod reply_tests {
         session.outgoing(EngineInput::Text("more".to_owned()));
         let (messages, _) = session.incoming(r#"{"type":"response.done","response":{"status":"cancelled"}}"#);
         assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn an_announcement_after_a_cancel_keeps_its_reply_owed_to_the_person_when_the_cancelled_reply_ends() {
+        let mut session = session();
+        session.incoming(r#"{"type":"response.created"}"#);
+        assert_eq!(types(&session.outgoing(EngineInput::Cancel)), vec!["response.cancel"]);
+        let messages = session.outgoing(EngineInput::Announce("The person stopped the task.".to_owned()));
+        assert_eq!(types(&messages), vec!["conversation.item.create"]);
+        assert!(session.is_reply_owed && session.is_reply_owed_to_person);
+        assert!(!session.is_sound_unanswered, "the announcement answers the person's command");
+        let (messages, _) = session.incoming(r#"{"type":"response.done","response":{"status":"cancelled"}}"#);
+        assert_eq!(types(&messages), vec!["response.create"], "the announced reply survives the cancel");
     }
 
     #[test]

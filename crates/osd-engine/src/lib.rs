@@ -57,6 +57,10 @@ pub enum EngineInput {
     /// A reminder from the app about the running task, sent as a system message, with a
     /// reply asked for. Unlike [`EngineInput::Reply`] it does not answer any sound heard.
     Remind(String),
+    /// News for the person about their task (stopped, paused), sent as a system message,
+    /// with a reply asked for that survives the cancel of the reply it stopped: the
+    /// person's own command is what it answers.
+    Announce(String),
     /// Words the person said, given as text because they were heard before the microphone
     /// went to the model. No reply is requested: that comes when they stop speaking.
     Words(String),
