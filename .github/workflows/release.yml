@@ -90,7 +90,21 @@ jobs:
           TAG: ${{ github.ref_name }}
           IS_NOTARISED: ${{ steps.signing.outputs.is_notarised }}
         run: |
+          # The notes open with this version's section of the changelog, its thanks included.
+          version="${TAG#v}"
+          awk -v heading="## [$version]" '
+            index($0, heading) == 1 { found = 1; next }
+            found && /^## \[/ { exit }
+            found && /^\[[^]]+\]: / { exit }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/changes.md"
+          if [ ! -s "$RUNNER_TEMP/changes.md" ]; then
+            echo "CHANGELOG.md has no section for $version." >&2
+            exit 1
+          fi
           {
+            cat "$RUNNER_TEMP/changes.md"
+            echo
             echo "## Install"
             echo
             echo '```'
