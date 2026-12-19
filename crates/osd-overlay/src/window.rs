@@ -191,11 +191,24 @@ impl OverlayWindow {
     /// This draws the layers directly, so it works without Screen Recording permission. It is
     /// meant for checking what the overlay shows. With `is_in_motion` the picture is of this
     /// very instant, animations part-way through; without it, of everything as it ends up.
+    /// With `region`, only a box of that many overlay points centred on that picture
+    /// position is drawn: small boxes render fast enough to be the frames of a recording.
     ///
     /// # Errors
     /// Returns a description of the step that failed.
-    pub fn snapshot_png(&self, path: &Path, is_in_motion: bool) -> Result<(), String> {
-        let bounds = self.root.bounds();
+    pub fn snapshot_region_png(
+        &self,
+        path: &Path,
+        is_in_motion: bool,
+        region: Option<(Point, CGSize)>,
+    ) -> Result<(), String> {
+        let bounds = match region {
+            Some((centre, size)) => {
+                let centre = self.to_overlay(centre);
+                CGRect::new(CGPoint::new(centre.x - size.width / 2.0, centre.y - size.height / 2.0), size)
+            }
+            None => self.root.bounds(),
+        };
         let scale = self.backing_scale;
         let width = (bounds.size.width * scale).round() as usize;
         let height = (bounds.size.height * scale).round() as usize;
@@ -215,6 +228,7 @@ impl OverlayWindow {
         }
         .ok_or("could not create a bitmap")?;
         CGContext::scale_ctm(Some(&context), scale, scale);
+        CGContext::translate_ctm(Some(&context), -bounds.origin.x, -bounds.origin.y);
         CGContext::set_rgb_fill_color(Some(&context), 0.16, 0.17, 0.2, 1.0);
         CGContext::fill_rect(Some(&context), bounds);
         // The presentation copy holds what is on screen at this instant, with every running

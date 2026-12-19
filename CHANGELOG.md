@@ -19,6 +19,11 @@ the version and date.
   listening the ring and the wing swell with the person's voice, and while speaking the
   waves swell with the assistant's. The thinking orbit has a comet tail, and an arc around
   the wing can show how many steps of a task are done (#84).
+- **A clearer wing and a cursor tour:** a dark rim round the wing keeps it readable on
+  white pages. `cursor-demo --tour` plays every motion and mood with its name, and
+  `--frames DIR` records the tour as frames of the overlay alone (nothing from the screen
+  behind it), ready to turn into a GIF. `--idle SECONDS` holds the cursor at rest for
+  measuring its cost (#85).
 
 ### Fixed
 - **Audio:** a speaker that reports a rate of 0 no longer loses queued speech, the
