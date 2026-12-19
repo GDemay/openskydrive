@@ -784,8 +784,10 @@ impl Conductor {
                     had_call = true;
                     let turn = self.turn_of(&call_id);
                     self.call_turns.remove(&call_id);
-                    // The batch's result asks for the next reply.
-                    self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    // Only the current turn's batch expects a reply; stale ones return `should_reply: false`.
+                    if expects_reply_for_call(turn, self.shared.turn()) {
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
                     self.send_work(Work::Finish { call_id, turn, is_complete });
                 }
                 EngineEvent::ResponseStarted { is_cancelled } => {
@@ -1585,6 +1587,11 @@ fn cursor_target(command: &Command) -> Option<Point> {
     }
 }
 
+/// True when a finished tool call still belongs to the active turn and should ask for a reply.
+fn expects_reply_for_call(call_turn: u64, current_turn: u64) -> bool {
+    call_turn == current_turn
+}
+
 /// Records and logs a service error reported during an active session, masking any API key.
 fn log_service_error(message: &str) {
     let message = batch::without_key(message);
@@ -1631,5 +1638,11 @@ mod tests {
         assert!(!logged.contains("sk-proj-secret123456"), "key leaked: {logged}");
         assert!(logged.contains("sk-…"), "{logged}");
         assert!(logged.contains("Check your account."), "{logged}");
+    }
+
+    #[test]
+    fn stale_call_finished_does_not_expect_a_reply() {
+        assert!(expects_reply_for_call(4, 4));
+        assert!(!expects_reply_for_call(3, 4));
     }
 }
