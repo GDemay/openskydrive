@@ -15,7 +15,7 @@ use objc2_quartz_core::{
     CAMediaTimingFunctionName, CAShapeLayer, CATransaction, kCALineCapRound, kCAMediaTimingFunctionEaseIn,
     kCAMediaTimingFunctionEaseInEaseOut, kCAMediaTimingFunctionEaseOut, kCAMediaTimingFunctionLinear,
 };
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 /// Width of the wing, in points.
 const WING_WIDTH: CGFloat = 34.0;
@@ -24,6 +24,7 @@ const HALO_RADIUS: CGFloat = 27.0;
 const ORBIT_RADIUS: CGFloat = 25.0;
 const WAVE_RADII: [CGFloat; 3] = [21.0, 28.0, 35.0];
 const RIPPLE_RADIUS: CGFloat = 18.0;
+const PROGRESS_RADIUS: CGFloat = 31.0;
 /// Depth of the cursor among the overlay's layers; drawings stay at zero, below it.
 const CURSOR_DEPTH: CGFloat = 1000.0;
 /// Seconds one voice wave takes to swell and fade.
@@ -48,6 +49,14 @@ pub struct CursorLayer {
     orbit: Retained<CALayer>,
     radar: Retained<CAShapeLayer>,
     waves: [Retained<CAShapeLayer>; 3],
+    /// One group per mood with signs, in the order listening, thinking, looking, speaking.
+    /// A change of mood fades one group out and the next in.
+    sign_groups: [Retained<CALayer>; 4],
+    /// The arc that fills as a task's steps are done, over a faint full ring.
+    progress_group: Retained<CALayer>,
+    progress: Retained<CAShapeLayer>,
+    /// How loud the person or the assistant is, from 0 to 1, while listening or speaking.
+    level: f64,
     ripple: Retained<CAShapeLayer>,
     /// A wider, fainter ring that follows the ripple out.
     echo: Retained<CAShapeLayer>,
@@ -59,6 +68,8 @@ pub struct CursorLayer {
     trail_group: Retained<CALayer>,
     /// Scales the whole wing for a click, apart from the flight's stretch inside it.
     press: Retained<CALayer>,
+    /// Swells the wing with the voice, apart from the click's squash around it.
+    swell: Retained<CALayer>,
     mood: Mood,
     /// The macOS setting "Reduce motion": no idle drift, no stretch, no squash, no trail.
     is_motion_reduced: bool,
@@ -92,6 +103,11 @@ impl CursorLayer {
             CGSize::new(ORBIT_RADIUS * 2.0, ORBIT_RADIUS * 2.0),
         ));
         orbit.setPosition(centre);
+        // A comet tail behind the leading dot, on the side it has just passed: the orbit
+        // turns clockwise, so the tail lies anticlockwise of the dot.
+        let orbit_centre = CGPoint::new(ORBIT_RADIUS, ORBIT_RADIUS);
+        orbit.addSublayer(&arc(orbit_centre, ORBIT_RADIUS, (0.0, 0.55), 2.5, 0.55, false));
+        orbit.addSublayer(&arc(orbit_centre, ORBIT_RADIUS, (0.55, 1.2), 1.8, 0.22, false));
         orbit.addSublayer(&dot(CGPoint::new(ORBIT_RADIUS * 2.0, ORBIT_RADIUS), 3.0, 1.0));
         orbit.addSublayer(&dot(CGPoint::new(0.0, ORBIT_RADIUS), 2.0, 0.6));
         let waves = WAVE_RADII.map(|radius| wave(radius, centre, bounds));
@@ -120,22 +136,44 @@ impl CursorLayer {
             layer.setPosition(tip);
             layer
         };
-        let (press, aim, stretch, unaim) = (around_tip(), around_tip(), around_tip(), around_tip());
+        let (press, swell) = (around_tip(), around_tip());
+        let (aim, stretch, unaim) = (around_tip(), around_tip(), around_tip());
         unaim.addSublayer(&wing);
         stretch.addSublayer(&unaim);
         aim.addSublayer(&stretch);
-        press.addSublayer(&aim);
+        swell.addSublayer(&aim);
+        press.addSublayer(&swell);
 
-        for sign in [&halo, &radar] {
-            sign.setHidden(true);
-            container.addSublayer(sign);
-        }
-        orbit.setHidden(true);
-        container.addSublayer(&orbit);
+        // Each group turns and grows around the middle of the wing, where its signs are
+        // centred, and starts out faded away.
+        let sign_group = || {
+            let group = CALayer::new();
+            group.setBounds(bounds);
+            group.setAnchorPoint(CGPoint::new(centre.x / size.width, centre.y / size.height));
+            group.setPosition(centre);
+            group.setOpacity(0.0);
+            container.addSublayer(&group);
+            group
+        };
+        let sign_groups = [sign_group(), sign_group(), sign_group(), sign_group()];
+        sign_groups[0].addSublayer(&halo);
+        sign_groups[1].addSublayer(&orbit);
+        sign_groups[2].addSublayer(&radar);
         for wave in &waves {
-            wave.setHidden(true);
-            container.addSublayer(wave);
+            sign_groups[3].addSublayer(wave);
         }
+        let progress_group = sign_group();
+        progress_group.addSublayer(&arc(
+            centre,
+            PROGRESS_RADIUS,
+            (FRAC_PI_2, FRAC_PI_2 - TAU),
+            2.0,
+            0.22,
+            true,
+        ));
+        let progress = arc(centre, PROGRESS_RADIUS, (FRAC_PI_2, FRAC_PI_2 - TAU), 2.5, 1.0, true);
+        progress.setStrokeEnd(0.0);
+        progress_group.addSublayer(&progress);
         container.addSublayer(&echo);
         container.addSublayer(&ripple);
         container.addSublayer(&press);
@@ -160,12 +198,17 @@ impl CursorLayer {
             orbit,
             radar,
             waves,
+            sign_groups,
+            progress_group,
+            progress,
+            level: 0.0,
             ripple,
             echo,
             trail,
             trail_glow,
             trail_group,
             press,
+            swell,
             mood: Mood::Idle,
             is_motion_reduced,
             position: None,
@@ -275,6 +318,30 @@ impl CursorLayer {
         self.show_mood();
     }
 
+    /// Shows how loud the person (while listening) or the assistant (while speaking) is,
+    /// from 0 to 1: the signs and the wing swell with the voice. Called about 30 times a
+    /// second; other moods ignore it.
+    pub fn set_level(&mut self, level: f64) {
+        self.level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
+        self.show_level();
+    }
+
+    /// Shows how much of a task is done, from 0 to 1, as an arc around the wing; `None`
+    /// takes the arc away.
+    pub fn set_progress(&self, done: Option<f64>) {
+        let Some(done) = done.filter(|done| done.is_finite()).map(|done| done.clamp(0.0, 1.0)) else {
+            fade(&self.progress_group, 0.0);
+            return;
+        };
+        fade(&self.progress_group, 1.0);
+        // Steps are seconds apart, so the arc has reached its last value by the next one.
+        let shown = self.progress.strokeEnd();
+        without_actions(|| self.progress.setStrokeEnd(done));
+        if !self.is_motion_reduced {
+            animate(&self.progress, "strokeEnd", shown, done, 0.35, Ease::Out, Repeat::Once);
+        }
+    }
+
     /// Shows or hides the cursor. While hidden it still follows the moves, so it comes back
     /// in the right place.
     pub fn set_enabled(&mut self, is_enabled: bool) {
@@ -345,14 +412,11 @@ impl CursorLayer {
             layer.removeAnimationForKey(&drift_key);
         }
         let shown = if self.is_enabled { self.mood } else { Mood::Acting };
-        without_actions(|| {
-            self.halo.setHidden(shown != Mood::Listening);
-            self.orbit.setHidden(shown != Mood::Thinking);
-            self.radar.setHidden(shown != Mood::Looking);
-            for wave in &self.waves {
-                wave.setHidden(shown != Mood::Speaking);
-            }
-        });
+        let group_moods = [Mood::Listening, Mood::Thinking, Mood::Looking, Mood::Speaking];
+        for (group, mood) in self.sign_groups.iter().zip(group_moods) {
+            fade(group, if shown == mood { 1.0 } else { 0.0 });
+        }
+        self.show_level();
         match shown {
             Mood::Idle if self.is_motion_reduced => {}
             Mood::Idle => {
@@ -399,7 +463,6 @@ impl CursorLayer {
                 // The ring closes in on the wing, like sound being taken in.
                 looping(&self.halo, "transform.scale", 1.5, 0.92, 1.0, Ease::Out, false, 0.0);
                 looping_as(&self.halo, &scale_key, "opacity", 0.0, 0.95, 1.0, Ease::Out, false, 0.0);
-                looping(&self.wing, "transform.scale", 1.0, 0.93, 1.0, Ease::InOut, true, 0.0);
             }
             Mood::Thinking => {
                 looping(&self.orbit, "transform.rotation.z", 0.0, -TAU, 1.3, Ease::Linear, false, 0.0);
@@ -414,10 +477,31 @@ impl CursorLayer {
                     let behind = WAVE_SECONDS * 2.0 * (1.0 - index as f64 / 3.0);
                     looping(wave, "opacity", 0.12, 1.0, WAVE_SECONDS, Ease::InOut, true, behind);
                 }
-                looping(&self.wing, "transform.scale", 1.0, 1.08, WAVE_SECONDS, Ease::InOut, true, 0.0);
             }
             Mood::Acting => {}
         }
+    }
+
+    /// Swells the signs and the wing with the voice while listening or speaking, and lets
+    /// them rest otherwise.
+    fn show_level(&self) {
+        let is_voiced = self.is_enabled && matches!(self.mood, Mood::Listening | Mood::Speaking);
+        let level = if is_voiced && !self.is_motion_reduced { self.level } else { 0.0 };
+        let scale = |layer: &CALayer, value: f64| {
+            let value = NSNumber::new_f64(value);
+            let value: &AnyObject = &value;
+            // SAFETY: `transform.scale` is a numeric key path of every layer, and the value
+            // is an NSNumber.
+            unsafe { layer.setValue_forKeyPath(Some(value), ns_string!("transform.scale")) };
+        };
+        // A short glide between updates, so 30 levels a second look like one movement.
+        CATransaction::begin();
+        CATransaction::setAnimationDuration(0.05);
+        CATransaction::setAnimationTimingFunction(Some(&timing(Ease::Linear)));
+        scale(&self.sign_groups[0], 1.0 + 0.3 * level);
+        scale(&self.sign_groups[3], 0.9 + 0.4 * level);
+        scale(&self.swell, 1.0 + 0.07 * level);
+        CATransaction::commit();
     }
 
     fn signs(&self) -> Vec<&CALayer> {
@@ -513,6 +597,61 @@ fn trail_line(width: CGFloat, stroke: (u8, u8, u8), alpha: CGFloat) -> Retained<
     unsafe { line.setLineCap(kCALineCapRound) };
     line.setOpacity(0.0);
     line
+}
+
+/// A piece of a circle of `radius` around `centre`, from one angle to the other (radians,
+/// anticlockwise from east), drawn the short way unless `is_clockwise`.
+fn arc(
+    centre: CGPoint,
+    radius: CGFloat,
+    (from, to): (f64, f64),
+    width: CGFloat,
+    alpha: CGFloat,
+    is_clockwise: bool,
+) -> Retained<CAShapeLayer> {
+    let path = CGMutablePath::new();
+    // SAFETY: `path` is valid, a null transform is allowed, and every number is a constant.
+    unsafe {
+        CGMutablePath::add_arc(
+            Some(&path),
+            std::ptr::null(),
+            centre.x,
+            centre.y,
+            radius,
+            from,
+            to,
+            is_clockwise,
+        );
+    }
+    let layer = CAShapeLayer::new();
+    layer.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(centre.x * 2.0, centre.y * 2.0)));
+    layer.setPath(Some(&path));
+    layer.setFillColor(None);
+    layer.setStrokeColor(Some(&color(WHITE, alpha)));
+    layer.setLineWidth(width);
+    // SAFETY: a constant string exported by QuartzCore.
+    unsafe { layer.setLineCap(kCALineCapRound) };
+    glow(&layer);
+    layer
+}
+
+/// Fades `layer` to `opacity` from wherever it is now, over a mood's fade time.
+fn fade(layer: &CALayer, opacity: f32) {
+    // SAFETY: asking a layer for its presentation copy has no preconditions.
+    let shown = unsafe { layer.presentationLayer() }.map_or(layer.opacity(), |shown| shown.opacity());
+    if (shown - opacity).abs() < f32::EPSILON && (layer.opacity() - opacity).abs() < f32::EPSILON {
+        return;
+    }
+    without_actions(|| layer.setOpacity(opacity));
+    animate(
+        layer,
+        "opacity",
+        f64::from(shown),
+        f64::from(opacity),
+        cursor::MOOD_FADE_SECONDS,
+        Ease::InOut,
+        Repeat::Once,
+    );
 }
 
 /// One voice wave: a piece of a circle behind the wing's tail, opposite the tip.

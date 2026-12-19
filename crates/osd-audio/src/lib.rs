@@ -4,6 +4,7 @@
 //! so the rest of the app only sees one format.
 
 mod device;
+mod level;
 mod resample;
 mod ring;
 #[cfg(target_os = "macos")]
@@ -12,10 +13,12 @@ pub mod speech;
 mod voice_processing;
 
 pub use device::{AudioIo, start};
+pub use level::{loudness, loudness_pcm16};
 pub use resample::Resampler;
 pub use ring::AudioRing;
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -51,6 +54,9 @@ struct PlaybackState {
 #[derive(Debug, Clone)]
 pub struct Playback {
     state: Arc<Mutex<PlaybackState>>,
+    /// How loud the last device buffer was, from 0 to 1, as the bits of an `f32`. Kept
+    /// outside the lock, so reading it never holds up the speaker's callback.
+    level: Arc<AtomicU32>,
     device_rate: u32,
 }
 
@@ -64,7 +70,7 @@ impl Playback {
             last_audible: None,
             is_paused: false,
         };
-        Self { state: Arc::new(Mutex::new(state)), device_rate }
+        Self { state: Arc::new(Mutex::new(state)), level: Arc::new(AtomicU32::new(0)), device_rate }
     }
 
     /// Queues speech for playback.
@@ -88,6 +94,7 @@ impl Playback {
         state.queue.clear();
         state.resampler.reset();
         state.is_paused = false;
+        self.level.store(0, Ordering::Relaxed);
     }
 
     /// Holds playback where it is, or lets it carry on. Speech that arrives while paused is
@@ -103,12 +110,18 @@ impl Playback {
             || state.last_audible.is_some_and(|at| at.elapsed() < ECHO_TAIL)
     }
 
+    /// How loud the speech being played is, from 0 for silence to 1 for loud speech.
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+
     /// Fills one device buffer of `channels` interleaved channels, with silence once the queue
     /// is empty.
     pub fn fill(&self, output: &mut [f32], channels: usize) {
         let mut state = self.lock();
         if state.is_paused {
             output.fill(0.0);
+            self.level.store(0, Ordering::Relaxed);
             return;
         }
         let mut has_played = false;
@@ -120,6 +133,9 @@ impl Playback {
         if has_played {
             state.last_audible = Some(Instant::now());
         }
+        // Every channel carries the same sample, so the first one is the whole sound.
+        let level = level::loudness_of(output.iter().step_by(channels.max(1)).copied());
+        self.level.store(level.to_bits(), Ordering::Relaxed);
     }
 
     /// Locks the state. A panic elsewhere must not silence audio, so poisoning is ignored.
@@ -229,6 +245,100 @@ mod tests {
         playback.push(&[16_384; 4]);
         playback.fill(&mut output, 1);
         assert!(output.iter().all(|sample| *sample > 0.4), "clearing also ends the pause");
+    }
+
+    #[test]
+    fn a_new_queue_and_an_empty_queue_show_no_level() {
+        let playback = Playback::new(24_000, 24_000);
+        assert_eq!(playback.level(), 0.0);
+        let mut output = [1.0_f32; 16];
+        playback.fill(&mut output, 1);
+        assert_eq!(playback.level(), 0.0);
+    }
+
+    #[test]
+    fn loud_speech_shows_a_high_level_once_filled_and_not_before() {
+        let playback = Playback::new(24_000, 24_000);
+        playback.push(&[16_384; 64]);
+        assert_eq!(playback.level(), 0.0, "nothing has been played yet");
+        let mut output = [0.0_f32; 64];
+        playback.fill(&mut output, 1);
+        assert!(playback.level() > 0.9, "{}", playback.level());
+        playback.fill(&mut output, 1);
+        assert_eq!(playback.level(), 0.0, "the queue ran dry, so the buffer was silence");
+    }
+
+    #[test]
+    fn a_quiet_voice_shows_a_low_but_nonzero_level() {
+        let playback = Playback::new(24_000, 24_000);
+        // About -40 dBFS, a quarter of the way up the scale.
+        playback.push(&[328; 64]);
+        let mut output = [0.0_f32; 64];
+        playback.fill(&mut output, 1);
+        let level = playback.level();
+        assert!(level > 0.1 && level < 0.4, "{level}");
+    }
+
+    #[test]
+    fn a_paused_queue_shows_no_level_and_resuming_shows_it_again() {
+        let playback = Playback::new(24_000, 24_000);
+        playback.push(&[16_384; 128]);
+        let mut output = [0.0_f32; 64];
+        playback.fill(&mut output, 1);
+        assert!(playback.level() > 0.9);
+        playback.set_paused(true);
+        playback.fill(&mut output, 1);
+        assert_eq!(playback.level(), 0.0);
+        playback.set_paused(false);
+        playback.fill(&mut output, 1);
+        assert!(playback.level() > 0.9);
+    }
+
+    #[test]
+    fn clearing_resets_the_level_at_once() {
+        let playback = Playback::new(24_000, 24_000);
+        playback.push(&[16_384; 64]);
+        let mut output = [0.0_f32; 32];
+        playback.fill(&mut output, 1);
+        assert!(playback.level() > 0.9);
+        playback.clear();
+        assert_eq!(playback.level(), 0.0);
+    }
+
+    #[test]
+    fn the_level_is_the_same_for_mono_stereo_and_many_channels() {
+        let samples: Vec<i16> = (0..256).map(|index| if index % 2 == 0 { 3_000 } else { -3_000 }).collect();
+        let level_for = |channels: usize| -> f32 {
+            let playback = Playback::new(24_000, 24_000);
+            playback.push(&samples);
+            let mut output = vec![0.0_f32; 128 * channels];
+            playback.fill(&mut output, channels);
+            playback.level()
+        };
+        let mono = level_for(1);
+        assert!(mono > 0.0);
+        assert!((level_for(2) - mono).abs() < 1e-6);
+        assert!((level_for(6) - mono).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_zero_channel_count_is_treated_as_mono_for_the_level() {
+        let playback = Playback::new(24_000, 24_000);
+        playback.push(&[16_384; 16]);
+        let mut output = [0.0_f32; 16];
+        playback.fill(&mut output, 0);
+        assert!(playback.level() > 0.9);
+    }
+
+    #[test]
+    fn a_clone_sees_the_level_of_the_shared_queue() {
+        let playback = Playback::new(24_000, 24_000);
+        let listener = playback.clone();
+        playback.push(&[16_384; 16]);
+        let mut output = [0.0_f32; 16];
+        playback.fill(&mut output, 1);
+        assert_eq!(listener.level(), playback.level());
+        assert!(listener.level() > 0.9);
     }
 
     #[test]
