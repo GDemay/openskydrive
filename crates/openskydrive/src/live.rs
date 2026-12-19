@@ -8,6 +8,8 @@
 //! goes up. Each batch of commands belongs to the turn in which it began, and work from an
 //! earlier turn is never executed.
 
+#[cfg(test)]
+mod scenario;
 mod wake_listener;
 
 use crate::StartOptions;
@@ -53,6 +55,7 @@ const WORDS_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PLAYBACK_WAIT: Duration = Duration::from_secs(120);
 
 /// Work for the worker thread. `turn` is the turn the work belongs to.
+#[derive(Debug, Clone, PartialEq)]
 enum Work {
     Line {
         call_id: String,
@@ -327,11 +330,13 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         let _ = listener_slot.set(listener);
     }
     spawn_screen_watch(options.watch_seconds, Arc::clone(&shared), Arc::clone(&is_ready), work.clone());
+    let menu_executor = Arc::clone(&executor);
     let conductor = Conductor {
         shared,
         work,
         playback,
-        executor,
+        let_go: Box::new(move || release(&executor)),
+        is_shutting_down: &IS_SHUTTING_DOWN,
         options,
         is_ready,
         call_turns: HashMap::new(),
@@ -344,9 +349,8 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     };
     let is_cursor_shown = !conductor.options.no_cursor;
     let should_check_for_update = !conductor.options.no_update_check;
-    let menu_executor = Arc::clone(&conductor.executor);
     let menu_cancel = Arc::clone(&conductor.shared.cancel);
-    std::thread::spawn(move || conductor.run(signal_queue));
+    std::thread::spawn(move || conductor.run(signal_queue).end_process());
 
     let newer_version = Arc::new(std::sync::OnceLock::new());
     if should_check_for_update {
@@ -680,12 +684,38 @@ fn refuse_protected_app() -> Result<(), String> {
     }
 }
 
+/// How the conductor's part of a session ended.
+#[derive(Debug, Clone, PartialEq)]
+enum Ending {
+    /// Something the session cannot go on without failed: end with this reason.
+    Failed(String),
+    /// End the process with this status and nothing more to say: done (0) or, with
+    /// `--exit-when-idle`, a service error with nothing left running (1).
+    Exit(i32),
+    /// Every sender of signals is gone; nothing more will happen.
+    Closed,
+}
+
+impl Ending {
+    /// What the process does once its session ended this way.
+    fn end_process(self) {
+        match self {
+            Self::Failed(reason) => exit_on_failure(&reason),
+            Self::Exit(status) => std::process::exit(status),
+            Self::Closed => {}
+        }
+    }
+}
+
 /// Reacts to the model's events.
 struct Conductor {
     shared: Arc<Shared>,
     work: mpsc::Sender<Work>,
     playback: Option<osd_audio::Playback>,
-    executor: SharedExecutor,
+    /// Lifts every held key and button.
+    let_go: Box<dyn Fn() + Send>,
+    /// Set as the session ends, so nothing new starts: the process-wide flag in a session.
+    is_shutting_down: &'static AtomicBool,
     options: StartOptions,
     is_ready: Arc<AtomicBool>,
     /// The turn in which each open batch began.
@@ -706,7 +736,7 @@ struct Conductor {
 }
 
 impl Conductor {
-    fn run(mut self, signals: mpsc::Receiver<Signal>) {
+    fn run(mut self, signals: mpsc::Receiver<Signal>) -> Ending {
         let mut spoken = String::new();
         let mut had_call = false;
         for signal in signals {
@@ -742,12 +772,12 @@ impl Conductor {
                 }
                 Signal::Failed(reason) => {
                     // As for the other failures: nothing may keep running or stay held down.
-                    IS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+                    self.is_shutting_down.store(true, Ordering::SeqCst);
                     self.shared.cancel.store(true, Ordering::SeqCst);
-                    release(&self.executor);
+                    (self.let_go)();
                     session_log::record("error", &reason);
                     tracing::error!(reason, "the session cannot go on");
-                    exit_on_failure(&reason);
+                    return Ending::Failed(reason);
                 }
                 Signal::StopKey => {
                     session_log::record("stop", "asked for by the keyboard or the menu bar");
@@ -852,7 +882,8 @@ impl Conductor {
                     // A reply without commands means the model is done and waiting for the person.
                     let is_idle = !had_call && !is_followup_requested && status == "completed";
                     if self.options.exit_when_idle && is_idle {
-                        self.exit_after_playback();
+                        self.wait_for_playback();
+                        return Ending::Exit(0);
                     }
                     had_call = false;
                 }
@@ -860,7 +891,7 @@ impl Conductor {
                     let message = batch::without_key(&message);
                     session_log::record("error", &format!("the service rejected the session: {message}"));
                     tracing::error!(message, "the service rejected the session");
-                    exit_on_failure(&format!("the service rejected the session: {message}"));
+                    return Ending::Failed(format!("the service rejected the session: {message}"));
                 }
                 EngineEvent::Error(message) => {
                     // The error may be a refused reply, which then never starts.
@@ -868,11 +899,12 @@ impl Conductor {
                     log_service_error(&message);
                     // With nothing running, no reply will end and trigger the exit below.
                     if self.options.exit_when_idle && !self.is_reply_active {
-                        std::process::exit(1);
+                        return Ending::Exit(1);
                     }
                 }
             }
         }
+        Ending::Closed
     }
 
     /// Records whether the model is producing a reply, here and for the cursor.
@@ -969,13 +1001,13 @@ impl Conductor {
         // Drops a reply that is owed or on its way, so the model does not talk over the person.
         self.shared.send(EngineInput::Cancel);
         // The cancel flag makes a running command return at once, which frees the lock.
-        release(&self.executor);
+        (self.let_go)();
         // The model should see the screen as it is when the person speaks.
         self.send_work(Work::Picture);
     }
 
-    /// Waits for the spoken answer to finish playing, lingers, and exits.
-    fn exit_after_playback(&self) -> ! {
+    /// Waits for the spoken answer to finish playing, then lingers.
+    fn wait_for_playback(&self) {
         // Nothing after this point can end a pause, so the rest of the answer is played now.
         self.set_held(false);
         let deadline = Instant::now() + MAX_PLAYBACK_WAIT;
@@ -984,7 +1016,6 @@ impl Conductor {
             std::thread::sleep(Duration::from_millis(50));
         }
         std::thread::sleep(Duration::from_secs_f64(self.options.linger.min(600.0)));
-        std::process::exit(0);
     }
 
     fn send_work(&self, work: Work) {
