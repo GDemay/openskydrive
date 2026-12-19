@@ -10,6 +10,9 @@ the version and date.
 ## [Unreleased]
 
 ### Added
+- **Acting on what `read` numbered:** `press #N`, `fill #N TEXT` and `pick #N OPTION` click
+  a control, replace what a field holds, or choose from a menu without a position. The
+  control is found again first, and the line is refused if the window changed.
 - **`read`:** the front window or web page as a short page of text: headings, text, and
   its links, buttons, fields, boxes to tick and menus numbered with the point to click.
   Only what is on the screen is listed, at most about 4000 characters, and a password

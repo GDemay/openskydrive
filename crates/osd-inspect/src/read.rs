@@ -15,12 +15,134 @@ pub const MAX_READING_CHARS: usize = 4000;
 const MAX_NAME_CHARS: usize = 120;
 
 /// A control listed in a reading, by its number.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Ref {
     /// The number shown as `#N`, from 1.
     pub number: usize,
-    /// The control's box on the screen, in screen points.
+    /// The control's box on the screen, in screen points: the part that shows.
     pub frame: Frame,
+    /// Its whole box, which is larger than `frame` when the control runs past what shows
+    /// (a long text area in a scrolled view).
+    pub whole: Frame,
+    /// What kind of control it is, as `read` names it: `link`, `button`, `field` ...
+    pub kind: &'static str,
+    /// Its name as shown, if it has one.
+    pub name: Option<String>,
+    /// What it holds or shows as chosen, as shown; never a password's.
+    pub value: Option<String>,
+    /// True for a combo box, a menu whose text can also be typed in.
+    pub is_editable: bool,
+    /// The last line of plain text or heading before it, which tells apart controls with
+    /// the same name in a list (the "Delete" of one row from that of the next).
+    pub context: Option<String>,
+    /// True when another control in the same reading has the same kind and name.
+    pub is_name_shared: bool,
+}
+
+/// The index of the menu item titled `option`: the same words ignoring case, or else the
+/// only item whose title starts with them as [`is_picked`] allows. `None` when no item, or
+/// more than one, could be meant.
+pub fn choose_item(titles: &[String], option: &str) -> Option<usize> {
+    let wanted = option.trim().to_lowercase();
+    if wanted.is_empty() {
+        return None;
+    }
+    if let Some(index) = titles.iter().position(|title| title.trim().to_lowercase() == wanted) {
+        return Some(index);
+    }
+    let mut matches = titles.iter().enumerate().filter(|(_, title)| is_picked(title, option));
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
+}
+
+/// True when the element with the keyboard focus is the control whose whole box is
+/// `target`: its middle lies inside it, and it is no bigger (a web field's focus can be its
+/// inner text area or its outer box with the border).
+pub fn is_focus_on(target: &Frame, focused: Option<&Frame>) -> bool {
+    let Some(focused) = focused else { return false };
+    // Never a container: the page or window that holds the focus after a click on a
+    // disabled field also holds the field.
+    let is_small_enough =
+        focused.width <= target.width + FOCUS_MARGIN && focused.height <= target.height + FOCUS_MARGIN;
+    is_small_enough && contains_middle(target, focused, FOCUS_MARGIN)
+}
+
+/// How much bigger, in points, a focused element may be than the control it belongs to
+/// (a web field's outer box with its border).
+const FOCUS_MARGIN: f64 = 8.0;
+
+/// True when the middle of `inner` lies inside `outer` grown by `margin` on every side.
+fn contains_middle(outer: &Frame, inner: &Frame, margin: f64) -> bool {
+    let (x, y) = (inner.x + inner.width / 2.0, inner.y + inner.height / 2.0);
+    x >= outer.x - margin
+        && x <= outer.x + outer.width + margin
+        && y >= outer.y - margin
+        && y <= outer.y + outer.height + margin
+}
+
+/// True when a menu at `menu` can be the list `control` opened: pop-up lists open over
+/// their control's column, on it or right above or below it. A menu with no frame cannot
+/// be placed.
+pub fn is_menu_by(menu: Option<&Frame>, control: &Frame) -> bool {
+    let Some(menu) = menu else { return false };
+    let is_over_column = menu.x <= control.x + control.width && menu.x + menu.width >= control.x;
+    let is_by_row =
+        menu.y <= control.y + control.height + MENU_REACH && menu.y + menu.height >= control.y - MENU_REACH;
+    is_over_column && is_by_row && menu.width > 0.0 && menu.height > 0.0
+}
+
+/// How far, in points, above or below its control a pop-up list may open.
+const MENU_REACH: f64 = 40.0;
+
+/// True when a menu showing `shown` has `option` chosen: the same words, ignoring case and
+/// the spaces around them, or `shown` starting with them followed by more words, as in
+/// "Mexico (MX)" for "Mexico".
+pub fn is_picked(shown: &str, option: &str) -> bool {
+    let shown = shown.trim().to_lowercase();
+    let option = option.trim().to_lowercase();
+    if option.is_empty() {
+        return false;
+    }
+    shown == option || shown.strip_prefix(&option).is_some_and(|rest| rest.starts_with([' ', '(', ',', '-']))
+}
+
+/// How far, in screen points, a control's middle may have moved and still be the same one.
+const SAME_PLACE: f64 = 12.0;
+
+/// The control in `fresh` that is `old` from an earlier reading: the same kind and name,
+/// with its middle within [`SAME_PLACE`]. `None` when the page has changed so much that it
+/// cannot be told, and the model must read again.
+pub fn find_again<'a>(old: &Ref, fresh: &'a [Ref]) -> Option<&'a Ref> {
+    let namesakes: Vec<&Ref> =
+        fresh.iter().filter(|candidate| candidate.kind == old.kind && candidate.name == old.name).collect();
+    // The text before a control tells apart controls that share a name (the "Delete" of each
+    // row). A control alone with its name keeps its identity when that text changes, as a
+    // character count does when a field is filled.
+    let must_share_context = old.is_name_shared || namesakes.len() > 1;
+    nearest(
+        old,
+        namesakes.into_iter().filter(|candidate| !must_share_context || candidate.context == old.context),
+    )
+}
+
+/// The control in `fresh` of the same kind as `old` and at its place, whatever its name now:
+/// a menu whose name is the option it shows changes name when an option is picked.
+pub fn find_at<'a>(old: &Ref, fresh: &'a [Ref]) -> Option<&'a Ref> {
+    nearest(old, fresh.iter().filter(|candidate| candidate.kind == old.kind))
+}
+
+/// The candidate whose middle is nearest that of `old`, if within [`SAME_PLACE`].
+fn nearest<'a>(old: &Ref, candidates: impl Iterator<Item = &'a Ref>) -> Option<&'a Ref> {
+    let middle = |frame: &Frame| (frame.x + frame.width / 2.0, frame.y + frame.height / 2.0);
+    let (x, y) = middle(&old.frame);
+    candidates
+        .map(|candidate| {
+            let (cx, cy) = middle(&candidate.frame);
+            (candidate, (cx - x).hypot(cy - y))
+        })
+        .filter(|(_, distance)| *distance <= SAME_PLACE)
+        .min_by(|(_, first), (_, second)| first.total_cmp(second))
+        .map(|(candidate, _)| candidate)
 }
 
 /// What `read` gives: the text for the model, and the numbered controls.
@@ -55,8 +177,14 @@ fn kind_of(role: &str) -> Option<(&'static str, bool)> {
 /// Reads `snapshot`. `to_picture` gives an element's box in picture pixels
 /// (left, top, right, bottom), or `None` when it is outside the picture.
 pub fn read(snapshot: &Snapshot, to_picture: impl Fn(Frame) -> Option<[i64; 4]>) -> Reading {
-    let mut reader =
-        Reader { to_picture: &to_picture, lines: Vec::new(), refs: Vec::new(), numbered: 0, off_screen: 0 };
+    let mut reader = Reader {
+        to_picture: &to_picture,
+        lines: Vec::new(),
+        refs: Vec::new(),
+        numbered: 0,
+        off_screen: 0,
+        last_text: None,
+    };
     // A window on another display is not in the picture at all: say so, rather than
     // suggesting a scroll that would never bring it into view.
     if snapshot.root.frame.is_some_and(|frame| to_picture(frame).is_none()) {
@@ -99,6 +227,16 @@ pub fn read(snapshot: &Snapshot, to_picture: impl Fn(Frame) -> Option<[i64; 4]>)
     }
     // A control whose line was cut cannot be referred to.
     reader.refs.retain(|item| item.number <= kept_numbers);
+    let shared: Vec<bool> = reader
+        .refs
+        .iter()
+        .map(|item| {
+            reader.refs.iter().filter(|other| other.kind == item.kind && other.name == item.name).count() > 1
+        })
+        .collect();
+    for (item, is_shared) in reader.refs.iter_mut().zip(shared) {
+        item.is_name_shared = is_shared;
+    }
     Reading { text, refs: reader.refs }
 }
 
@@ -109,6 +247,8 @@ struct Reader<'a, F: Fn(Frame) -> Option<[i64; 4]>> {
     refs: Vec<Ref>,
     /// Controls numbered so far.
     numbered: usize,
+    /// The last line of plain text or heading so far.
+    last_text: Option<String>,
     off_screen: usize,
 }
 
@@ -168,13 +308,24 @@ impl<F: Fn(Frame) -> Option<[i64; 4]>> Reader<'_, F> {
         let has_text = title.is_some() || value.is_some();
         if !is_repeat && (has_text || is_control) {
             let mut line = String::new();
-            if is_control {
+            // Only a control with a known place gets a number: one without could not be acted on.
+            if is_control && box_in_picture.is_some() {
                 self.numbered += 1;
                 let number = self.numbered;
                 // Writing to a String cannot fail.
                 let _ = write!(line, "#{number} ");
                 if let Some((frame, _)) = box_in_picture {
-                    self.refs.push(Ref { number, frame });
+                    self.refs.push(Ref {
+                        number,
+                        frame,
+                        whole: element.frame.unwrap_or(frame),
+                        kind,
+                        name: title.map(shorten),
+                        value: value.filter(|_| element.role != "SecureTextField").map(shorten),
+                        is_editable: element.role == "ComboBox",
+                        context: self.last_text.clone(),
+                        is_name_shared: false,
+                    });
                 }
             }
             line.push_str(kind);
@@ -195,6 +346,9 @@ impl<F: Fn(Frame) -> Option<[i64; 4]>> Reader<'_, F> {
                 && is_control
             {
                 let _ = write!(line, " at {},{}", (left + right) / 2, (top + bottom) / 2);
+            }
+            if !is_control {
+                self.last_text = title.or(value).map(shorten);
             }
             self.lines.push((line, self.numbered));
         }
@@ -514,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn a_control_without_a_box_is_numbered_but_has_no_ref_and_no_position() {
+    fn a_control_without_a_box_is_listed_without_a_number_or_position() {
         let reading = read(
             &page(vec![
                 element("Link", Some("First"), None, 10.0),
@@ -523,10 +677,10 @@ mod tests {
             ]),
             half,
         );
-        assert!(reading.text.contains("\n#2 button \"Hidden box\"\n"), "{}", reading.text);
-        assert!(reading.text.contains("#3 link \"Third\" at"), "{}", reading.text);
+        assert!(reading.text.contains("\nbutton \"Hidden box\"\n"), "{}", reading.text);
+        assert!(reading.text.contains("#2 link \"Third\" at"), "{}", reading.text);
         let ref_numbers: Vec<usize> = reading.refs.iter().map(|item| item.number).collect();
-        assert_eq!(ref_numbers, vec![1, 3]);
+        assert_eq!(ref_numbers, vec![1, 2]);
     }
 
     #[test]
@@ -542,10 +696,9 @@ mod tests {
             half,
         );
         let in_text = numbers_in(&reading.text);
-        assert_eq!(in_text, vec![1, 2, 3, 4]);
-        for item in &reading.refs {
-            assert!(in_text.contains(&item.number));
-        }
+        assert_eq!(in_text, vec![1, 2, 3]);
+        let ref_numbers: Vec<usize> = reading.refs.iter().map(|item| item.number).collect();
+        assert_eq!(ref_numbers, in_text, "every number shown can be acted on");
     }
 
     #[test]
@@ -705,5 +858,300 @@ mod tests {
     fn an_unknown_role_with_a_value_but_no_controls_inside_adds_nothing() {
         let table = element("Table", Some("Orders"), Some("3 rows"), 10.0);
         assert_eq!(read(&page(vec![table]), half).text, "Safari, window \"DuckDuckGo\"\n");
+    }
+
+    #[test]
+    fn a_picked_option_matches_the_same_words_or_a_longer_label() {
+        assert!(is_picked("Mexico", "mexico"));
+        assert!(is_picked(" Mexico (MX) ", "Mexico"));
+        assert!(!is_picked("Malta", "Mexico"));
+        assert!(!is_picked("Mexicoland", "Mexico"));
+        assert!(!is_picked("Mexico", "  "));
+    }
+
+    #[test]
+    fn a_combo_box_is_editable_and_a_password_value_is_never_kept() {
+        let reading = read(
+            &page(vec![
+                element("ComboBox", Some("Country"), Some("Spain"), 10.0),
+                element("PopUpButton", Some("Size"), Some("Large"), 50.0),
+                element("SecureTextField", Some("Password"), Some("hunter2"), 90.0),
+            ]),
+            |frame: Frame| Some([0, frame.y as i64, 100, frame.y as i64 + 20]),
+        );
+        let refs = &reading.refs;
+        assert_eq!(refs.len(), 3, "{refs:?}");
+        assert!(refs[0].is_editable);
+        assert_eq!(refs[0].value.as_deref(), Some("Spain"));
+        assert!(!refs[1].is_editable);
+        assert_eq!(refs[1].value.as_deref(), Some("Large"));
+        assert_eq!(refs[2].value, None);
+    }
+
+    #[test]
+    fn an_item_is_chosen_by_its_words_or_a_single_longer_title() {
+        let titles: Vec<String> =
+            ["United Arab Emirates", "United Kingdom", "Mexico (MX)", "Malta"].map(str::to_owned).to_vec();
+        assert_eq!(choose_item(&titles, "united kingdom"), Some(1));
+        assert_eq!(choose_item(&titles, "Mexico"), Some(2));
+        assert_eq!(choose_item(&titles, "United"), None, "two items could be meant");
+        assert_eq!(choose_item(&titles, "Spain"), None);
+        assert_eq!(choose_item(&titles, " "), None);
+    }
+
+    #[test]
+    fn focus_is_on_a_control_when_either_middle_lies_in_the_other() {
+        let field = Frame { x: 100.0, y: 100.0, width: 200.0, height: 30.0 };
+        let inner = Frame { x: 105.0, y: 105.0, width: 150.0, height: 20.0 };
+        let elsewhere = Frame { x: 100.0, y: 300.0, width: 200.0, height: 30.0 };
+        let page = Frame { x: 0.0, y: 0.0, width: 1200.0, height: 800.0 };
+        let with_border = Frame { x: 97.0, y: 97.0, width: 206.0, height: 36.0 };
+        assert!(is_focus_on(&field, Some(&inner)));
+        assert!(is_focus_on(&field, Some(&with_border)));
+        assert!(!is_focus_on(&field, Some(&page)), "the page holding the focus is not the field");
+        assert!(!is_focus_on(&field, Some(&elsewhere)));
+        assert!(!is_focus_on(&field, None));
+    }
+
+    #[test]
+    fn only_a_menu_over_the_control_can_be_its_list() {
+        let control = Frame { x: 100.0, y: 400.0, width: 120.0, height: 24.0 };
+        let list = Frame { x: 95.0, y: 350.0, width: 160.0, height: 200.0 };
+        let below = Frame { x: 95.0, y: 430.0, width: 160.0, height: 200.0 };
+        let aside = Frame { x: 600.0, y: 400.0, width: 160.0, height: 300.0 };
+        let far_below = Frame { x: 95.0, y: 900.0, width: 160.0, height: 200.0 };
+        assert!(is_menu_by(Some(&list), &control));
+        assert!(is_menu_by(Some(&below), &control));
+        assert!(!is_menu_by(Some(&aside), &control));
+        assert!(!is_menu_by(Some(&far_below), &control));
+        assert!(!is_menu_by(None, &control));
+    }
+
+    #[test]
+    fn the_same_button_in_another_row_is_not_found_again() {
+        let rows = |first: &str, second: &str| {
+            read(
+                &page(vec![
+                    element("StaticText", None, Some(first), 10.0),
+                    element("Button", Some("Delete"), None, 30.0),
+                    element("StaticText", None, Some(second), 60.0),
+                    element("Button", Some("Delete"), None, 80.0),
+                ]),
+                half,
+            )
+            .refs
+        };
+        let before = rows("Invoice", "Holiday photos");
+        assert_eq!(before[0].context.as_deref(), Some("Invoice"));
+        // A new message came in at the top, and every row moved down by one.
+        let after = rows("New message", "Invoice");
+        assert!(find_again(&before[0], &after).is_none());
+    }
+
+    #[test]
+    fn a_control_alone_with_its_name_survives_changed_text_before_it() {
+        let form = |counter: &str| {
+            read(
+                &page(vec![
+                    element("TextField", Some("Post"), None, 10.0),
+                    element("StaticText", None, Some(counter), 40.0),
+                    element("Button", Some("Send"), None, 70.0),
+                ]),
+                half,
+            )
+            .refs
+        };
+        let before = form("0/280");
+        let after = form("2/280");
+        assert_eq!(find_again(&before[1], &after).map(|found| found.number), Some(2));
+    }
+
+    #[test]
+    fn a_menu_is_found_at_its_place_after_its_name_changed() {
+        let old =
+            Ref { name: Some("Large".to_owned()), ..reference("menu", Some("Large"), 0.0, 0.0, 100.0, 20.0) };
+        let fresh = vec![reference("menu", Some("Small"), 1.0, 0.0, 100.0, 20.0)];
+        assert!(find_again(&old, &fresh).is_none());
+        assert_eq!(find_at(&old, &fresh).and_then(|found| found.name.as_deref()), Some("Small"));
+        let button = vec![reference("button", Some("Small"), 0.0, 0.0, 100.0, 20.0)];
+        assert!(find_at(&old, &button).is_none(), "only the same kind");
+    }
+
+    #[test]
+    fn focus_on_a_long_text_area_is_judged_by_its_whole_box() {
+        let whole = Frame { x: 0.0, y: -600.0, width: 500.0, height: 2000.0 };
+        let shown = Frame { x: 0.0, y: 0.0, width: 500.0, height: 400.0 };
+        assert!(is_focus_on(&whole, Some(&whole)));
+        assert!(!is_focus_on(&shown, Some(&whole)));
+    }
+
+    #[test]
+    fn a_name_shared_before_needs_the_same_text_even_when_alone_now() {
+        let rows = |texts: &[&str]| {
+            let mut children = Vec::new();
+            for (index, text) in texts.iter().enumerate() {
+                let y = 10.0 + 50.0 * index as f64;
+                children.push(element("StaticText", None, Some(text), y));
+                children.push(element("Button", Some("Delete"), None, y + 20.0));
+            }
+            read(&page(children), half).refs
+        };
+        let before = rows(&["Invoice", "Holiday photos"]);
+        assert!(before[0].is_name_shared);
+        // The Invoice row went, and the Holiday row moved up into its place.
+        let after = rows(&["Holiday photos"]);
+        assert!(!after[0].is_name_shared);
+        assert!(find_again(&before[0], &after).is_none());
+    }
+
+    fn reference(kind: &'static str, name: Option<&str>, x: f64, y: f64, width: f64, height: f64) -> Ref {
+        Ref {
+            number: 1,
+            frame: Frame { x, y, width, height },
+            whole: Frame { x, y, width, height },
+            kind,
+            name: name.map(str::to_owned),
+            value: None,
+            is_editable: false,
+            context: None,
+            is_name_shared: false,
+        }
+    }
+
+    fn link_at(x: f64) -> Ref {
+        reference("link", Some("Home"), x, 0.0, 100.0, 20.0)
+    }
+
+    #[test]
+    fn a_control_that_has_not_moved_is_found_again() {
+        let old = link_at(0.0);
+        let fresh = [link_at(0.0)];
+        assert_eq!(find_again(&old, &fresh), Some(&fresh[0]));
+    }
+
+    #[test]
+    fn a_control_that_moved_less_than_twelve_points_is_found_again() {
+        let old = link_at(0.0);
+        let fresh = [link_at(11.9)];
+        assert_eq!(find_again(&old, &fresh), Some(&fresh[0]));
+    }
+
+    #[test]
+    fn a_control_that_moved_exactly_twelve_points_is_found_again() {
+        let old = link_at(0.0);
+        let fresh = [link_at(12.0)];
+        assert_eq!(find_again(&old, &fresh), Some(&fresh[0]));
+    }
+
+    #[test]
+    fn a_control_that_moved_more_than_twelve_points_is_lost() {
+        assert_eq!(find_again(&link_at(0.0), &[link_at(12.1)]), None);
+    }
+
+    #[test]
+    fn a_control_that_moved_diagonally_is_measured_by_straight_distance() {
+        let old = link_at(0.0);
+        // 9 across and 9 down is about 12.7 points away, though each step is under 12.
+        let fresh = [reference("link", Some("Home"), 9.0, 9.0, 100.0, 20.0)];
+        assert_eq!(find_again(&old, &fresh), None);
+    }
+
+    #[test]
+    fn a_control_with_another_name_is_not_the_same_control() {
+        let fresh = [reference("link", Some("About"), 0.0, 0.0, 100.0, 20.0)];
+        assert_eq!(find_again(&link_at(0.0), &fresh), None);
+    }
+
+    #[test]
+    fn a_control_with_another_kind_is_not_the_same_control() {
+        let fresh = [reference("button", Some("Home"), 0.0, 0.0, 100.0, 20.0)];
+        assert_eq!(find_again(&link_at(0.0), &fresh), None);
+    }
+
+    #[test]
+    fn a_control_without_a_name_matches_only_one_without_a_name() {
+        let old = reference("button", None, 0.0, 0.0, 100.0, 20.0);
+        let named = [reference("button", Some("Home"), 0.0, 0.0, 100.0, 20.0)];
+        assert_eq!(find_again(&old, &named), None);
+        let unnamed = [reference("button", None, 0.0, 0.0, 100.0, 20.0)];
+        assert_eq!(find_again(&old, &unnamed), Some(&unnamed[0]));
+        let named_old = reference("button", Some("Home"), 0.0, 0.0, 100.0, 20.0);
+        assert_eq!(find_again(&named_old, &unnamed), None);
+    }
+
+    #[test]
+    fn the_nearest_of_two_matching_controls_wins() {
+        let old = link_at(0.0);
+        let fresh = [link_at(10.0), link_at(-3.0)];
+        assert_eq!(find_again(&old, &fresh), Some(&fresh[1]));
+        let reversed = [link_at(-3.0), link_at(10.0)];
+        assert_eq!(find_again(&old, &reversed), Some(&reversed[0]));
+    }
+
+    #[test]
+    fn nothing_is_found_in_an_empty_page() {
+        assert_eq!(find_again(&link_at(0.0), &[]), None);
+    }
+
+    #[test]
+    fn a_control_whose_frame_grew_around_the_same_middle_is_found_again() {
+        let old = reference("link", Some("Home"), 100.0, 100.0, 50.0, 20.0);
+        // Middle stays at 125,110.
+        let fresh = [reference("link", Some("Home"), 75.0, 90.0, 100.0, 40.0)];
+        assert_eq!(find_again(&old, &fresh), Some(&fresh[0]));
+    }
+
+    #[test]
+    fn a_control_whose_frame_grew_so_its_middle_moved_far_is_lost() {
+        let old = reference("link", Some("Home"), 100.0, 100.0, 50.0, 20.0);
+        // Same left edge, but the middle moved 50 points right.
+        let fresh = [reference("link", Some("Home"), 100.0, 100.0, 150.0, 20.0)];
+        assert_eq!(find_again(&old, &fresh), None);
+    }
+
+    #[test]
+    fn each_ref_carries_the_kind_and_name_shown_on_its_line() {
+        let reading = read(
+            &page(vec![
+                element("TextField", Some("Search"), Some("ml"), 40.0),
+                element("Link", Some("Machine Learning"), None, 80.0),
+                element("CheckBox", Some("Safe search"), Some("1"), 120.0),
+                element("PopUpButton", Some("Country"), None, 160.0),
+            ]),
+            half,
+        );
+        let found: Vec<(usize, &str, Option<&str>)> =
+            reading.refs.iter().map(|r| (r.number, r.kind, r.name.as_deref())).collect();
+        assert_eq!(
+            found,
+            vec![
+                (1, "field", Some("Search")),
+                (2, "link", Some("Machine Learning")),
+                (3, "checkbox", Some("Safe search")),
+                (4, "menu", Some("Country")),
+            ]
+        );
+        assert!(reading.text.contains("#2 link \"Machine Learning\""), "{}", reading.text);
+    }
+
+    #[test]
+    fn a_long_name_is_shortened_the_same_way_in_the_ref_and_the_line() {
+        let long = format!("{}\"{}", "a".repeat(100), "b".repeat(100));
+        let reading = read(&page(vec![element("Link", Some(&long), None, 10.0)]), half);
+        let name = reading.refs[0].name.clone().unwrap_or_default();
+        assert_eq!(name.chars().count(), MAX_NAME_CHARS + 1);
+        assert!(name.ends_with('…'));
+        assert!(!name.contains('"'));
+        assert!(reading.text.contains(&format!("#1 link \"{name}\"")), "{}", reading.text);
+    }
+
+    #[test]
+    fn a_control_without_a_title_has_no_name_in_its_ref() {
+        let reading = read(
+            &page(vec![element("Button", None, None, 10.0), element("Button", Some("   "), None, 40.0)]),
+            half,
+        );
+        assert_eq!(reading.refs.len(), 2);
+        assert!(reading.refs.iter().all(|r| r.kind == "button" && r.name.is_none()), "{:?}", reading.refs);
     }
 }

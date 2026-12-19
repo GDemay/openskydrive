@@ -312,6 +312,9 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         overlay,
         shared: Arc::clone(&shared),
         picture_width: options.picture_width,
+        refs: std::cell::RefCell::default(),
+        are_refs_pending: std::cell::Cell::new(false),
+        readings_taken: std::cell::Cell::new(0),
         locator,
     };
     std::thread::spawn(move || worker.run(work_queue));
@@ -551,6 +554,12 @@ fn spawn_cursor_mood(overlay: OverlayHandle, shared: Arc<Shared>, playback: Opti
         }
     });
 }
+
+/// How long `fill #N` waits for the clicked field to report the typing focus.
+const FOCUS_WAIT: Duration = Duration::from_millis(600);
+
+/// How long `pick #N` waits for a menu's list to open.
+const PICK_OPEN_WAIT: Duration = Duration::from_secs(1);
 
 /// Asks the worker at regular intervals to check whether the screen changed. One check at
 /// most waits in the queue, so a busy worker is never flooded.
@@ -1055,6 +1064,14 @@ struct Worker {
     overlay: OverlayHandle,
     shared: Arc<Shared>,
     picture_width: u32,
+    /// The controls the last `read` numbered, for `press #N`, `fill #N` and `pick #N`, and
+    /// the process id of the app they belong to.
+    refs: std::cell::RefCell<(runner::ReadFrom, Vec<osd_inspect::read::Ref>)>,
+    /// True from a `read` until its call's result has gone to the model: its numbers are
+    /// not usable before, by any call.
+    are_refs_pending: std::cell::Cell<bool>,
+    /// How many readings have been taken: the last one's number is that of the stored refs.
+    readings_taken: std::cell::Cell<u64>,
 }
 
 impl Worker {
@@ -1114,14 +1131,23 @@ impl Worker {
                 }
                 Work::Reset => {
                     calls.clear();
+                    self.forget_refs();
                     release(&self.executor);
                 }
                 Work::Abort { call_id } => {
                     calls.remove(&call_id);
+                    // A `read` in the dropped call may have replaced the numbers, and the
+                    // model never saw that reading.
+                    self.forget_refs();
                     release(&self.executor);
                 }
                 Work::Finish { call_id, turn, is_complete } => {
                     let mut log = calls.remove(&call_id).unwrap_or_default();
+                    // Its reading goes to the model with this result; a later one from another
+                    // call stays held.
+                    if log.last_read() == Some(self.readings_taken.get()) {
+                        self.are_refs_pending.set(false);
+                    }
                     if !is_complete {
                         log.fail(batch::CUT_OFF);
                     }
@@ -1413,6 +1439,197 @@ impl Worker {
         }
     }
 
+    /// Carries out `press #N`, `fill #N` or `pick #N` on control N of the last `read`. The
+    /// front window is read again first, and the control must still be there in the same
+    /// window, of the same kind and name, after the same text, and at about the same place.
+    /// Clicks and typing are then done with ordinary lines, so every rule for them applies.
+    fn act_on_element(
+        &self,
+        number: usize,
+        action: &osd_command::ElementAction,
+        turn: u64,
+        log: &mut CallLog,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Result<(), String> {
+        use osd_command::ElementAction;
+        let (read_from, old) = {
+            let refs = self.refs.borrow();
+            (refs.0.clone(), refs.1.iter().find(|known| known.number == number).cloned())
+        };
+        let Some(old) = old else {
+            return Err(format!(
+                "there is no #{number} in the last read; use `read` first and take a number from it"
+            ));
+        };
+        // Reading again takes up to two seconds; nothing may stay held down that long.
+        if lock(&self.executor).is_holding() {
+            return Err(format!("release what is held before acting on #{number}"));
+        }
+        // Earlier lines of this call may have changed the screen: let it settle, as `aim` does.
+        if !log.is_untouched() {
+            std::thread::sleep(SETTLE);
+        }
+        let (fresh, now_from) = runner::reading(self.geometry).map_err(|error| error.to_string())?;
+        // A sound during the reading pauses the assistant as it does between lines. A long
+        // pause leaves time for the window to change under the place just read.
+        let paused_for = self.wait_while_held(turn);
+        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return Err(batch::INTERRUPTED.to_owned());
+        }
+        if paused_for > batch::MAX_AIM_PAUSE {
+            return Err(format!("paused while looking for #{number}; send the line again"));
+        }
+        if !now_from.is_same_window(&read_from) {
+            return Err(format!(
+                "#{number} came from a read of another window or page than the one now in front; use `read` again"
+            ));
+        }
+        let Some(now) = osd_inspect::read::find_again(&old, &fresh.refs).cloned() else {
+            return Err(format!(
+                "#{number} is no longer there as it was in the last read (the window changed); use `read` again"
+            ));
+        };
+        // The model's numbers stay those of the `read` it saw: the fresh reading may number
+        // the controls differently, so it only serves to find this one again.
+        match action {
+            ElementAction::Fill(_) if now.kind != "field" && !now.is_editable => {
+                return Err(format!("#{number} is a {}, not a field to fill", now.kind));
+            }
+            ElementAction::Pick(_) if now.kind != "menu" => {
+                return Err(format!("#{number} is a {}, not a menu to pick from", now.kind));
+            }
+            // Typing in a combo box chooses nothing by itself, and its suggestions are not
+            // a menu that can be read.
+            ElementAction::Pick(_) if now.is_editable => {
+                return Err(format!(
+                    "#{number} is a box to type in: use `fill #{number} TEXT`, then click the suggestion you want in the picture"
+                ));
+            }
+            _ => {}
+        }
+        // The middle of the part on the picture, where `read` said it is.
+        let Some(middle) = runner::picture_middle(self.geometry, now.frame) else {
+            return Err(format!("#{number} is no longer on the screen; use `read` again"));
+        };
+        let click = Command::Click { button: osd_command::MouseButton::Left, count: 1, at: Some(middle) };
+        self.execute(&click, turn, log, capturer)?;
+        let key = |name: &str| parse_line(&format!("press {name}")).map_err(|error| error.to_string());
+        // Between steps, as between lines: a person speaking pauses the action. A long pause
+        // leaves time for the focus checked after the click to move.
+        let mut step = |command: &Command| {
+            if self.wait_while_held(turn) > batch::MAX_AIM_PAUSE {
+                return Err(format!(
+                    "paused while acting on #{number}; check the picture before trying again"
+                ));
+            }
+            self.execute(command, turn, log, capturer)
+        };
+        match action {
+            ElementAction::Press => Ok(()),
+            ElementAction::Fill(text) => {
+                self.check_focus(number, &now)?;
+                step(&key("cmd+a")?)?;
+                step(&Command::Text(text.clone()))
+            }
+            // The item is chosen through Accessibility, never by typing, which in a menu can
+            // choose the wrong item and send the rest of the words to the page.
+            ElementAction::Pick(option) => {
+                let result = self.choose_from_list(number, &now, option, turn);
+                // A list left open would take the next click or key; close it on any failure.
+                if result.is_err() && osd_inspect::macos::is_menu_open_by(&now.frame) {
+                    step(&key("escape")?)?;
+                }
+                result
+            }
+        }
+    }
+
+    /// The rest of `pick` once its menu was clicked: waits for the list, presses the item
+    /// named `option` through Accessibility, and checks that the menu then shows it.
+    fn choose_from_list(
+        &self,
+        number: usize,
+        menu: &osd_inspect::read::Ref,
+        option: &str,
+        turn: u64,
+    ) -> Result<(), String> {
+        use osd_inspect::macos::MenuChoice;
+        let deadline = Instant::now() + PICK_OPEN_WAIT;
+        let choice = loop {
+            // The same checks as before any line: a stop, the person, a protected app.
+            self.wait_while_held(turn);
+            self.check_waiting(turn)?;
+            runner::refuse_protected_app().map_err(|error| error.to_string())?;
+            let choice = osd_inspect::macos::choose_menu_item(&menu.frame, &|titles| {
+                osd_inspect::read::choose_item(titles, option)
+            })
+            .map_err(|error| error.to_string())?;
+            if choice != MenuChoice::NoMenu || Instant::now() >= deadline {
+                break choice;
+            }
+            std::thread::sleep(SETTLE_POLL);
+        };
+        match choice {
+            MenuChoice::Pressed => self.check_picked(number, menu, option),
+            MenuChoice::NotListed => Err(format!(
+                "#{number}'s list has no single option by that name, so nothing was chosen; `read` the list or check the picture"
+            )),
+            MenuChoice::NoMenu => {
+                Err(format!("#{number} did not open a list that could be read; check the picture"))
+            }
+        }
+    }
+
+    /// Drops the numbers of the last `read`: `#N` lines then fail until the next one.
+    fn forget_refs(&self) {
+        self.refs.borrow_mut().1.clear();
+        self.are_refs_pending.set(false);
+    }
+
+    /// Fails unless the control at `target` now has the keyboard focus, so that nothing is
+    /// typed into another field or sent to the page as shortcuts (a disabled field takes no
+    /// focus when clicked).
+    fn check_focus(&self, number: usize, target: &osd_inspect::read::Ref) -> Result<(), String> {
+        // Browsers report a new focus a moment after the click.
+        let deadline = Instant::now() + FOCUS_WAIT;
+        loop {
+            std::thread::sleep(SETTLE_POLL);
+            let focused = osd_inspect::macos::focused_frame().map_err(|error| error.to_string())?;
+            if osd_inspect::read::is_focus_on(&target.whole, focused.as_ref()) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "#{number} did not take the typing focus when clicked (it may be disabled), so nothing was typed"
+                ));
+            }
+        }
+    }
+
+    /// After `pick`, reads the menu again and fails unless it now shows the option asked
+    /// for. The option is left out of the message, which may be logged.
+    fn check_picked(&self, number: usize, menu: &osd_inspect::read::Ref, option: &str) -> Result<(), String> {
+        std::thread::sleep(SETTLE);
+        let (fresh, _) = runner::reading(self.geometry).map_err(|error| error.to_string())?;
+        // Found by place, not name: a menu named after its choice changes name with it.
+        let Some(found) = osd_inspect::read::find_at(menu, &fresh.refs) else {
+            return Err(format!(
+                "could not tell what #{number} shows after picking; check the picture or `read` again"
+            ));
+        };
+        let shows_option = [found.value.as_deref(), found.name.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|shown| osd_inspect::read::is_picked(shown, option));
+        if shows_option {
+            Ok(())
+        } else {
+            Err(format!(
+                "#{number} does not show the option asked for after picking; check the picture or `read` it"
+            ))
+        }
+    }
+
     /// Ends the session if the main display is no longer the one the session was set up for.
     /// Coordinates, the model's instructions and the picture size all depend on it, and
     /// carrying on would put clicks in the wrong place.
@@ -1448,9 +1665,14 @@ impl Worker {
         // A line that describes something right after typed text is most likely the rest of
         // that text, broken over two lines: it is private, and must not be logged, sent to
         // the lookup model or acted on.
+        // A `#N` line names a number from a reading, which prose does not.
         let is_stray_text =
             log.follows_text() && matches!(parsed, Ok(Command::Aimed { .. } | Command::Find(_)));
-        log.set_follows_text(matches!(parsed, Ok(Command::Text(_))));
+        // Text typed by `fill` can run onto the next line too (`pick` ends with Return).
+        log.set_follows_text(matches!(
+            parsed,
+            Ok(Command::Text(_) | Command::Element { action: osd_command::ElementAction::Fill(_), .. })
+        ));
         let shown = if is_stray_text { batch::hidden(line) } else { batch::loggable(line) };
         tracing::info!(command = %shown, "command");
         session_log::record("command", &shown);
@@ -1458,6 +1680,13 @@ impl Worker {
             release(&self.executor);
             session_log::record("failed", batch::AIMED_AFTER_TEXT);
             return log.fail(batch::AIMED_AFTER_TEXT);
+        }
+        // Numbers from a `read` whose result the model has not had yet, in this call or in
+        // another running beside it, are not the ones it means.
+        if (log.has_read() || self.are_refs_pending.get()) && matches!(parsed, Ok(Command::Element { .. })) {
+            release(&self.executor);
+            session_log::record("failed", batch::ELEMENT_AFTER_READ);
+            return log.fail(batch::ELEMENT_AFTER_READ);
         }
         let command = match parsed {
             Ok(command) => command,
@@ -1527,10 +1756,26 @@ impl Worker {
             return Ok(());
         }
         if matches!(command, Command::Read) {
-            let text = runner::read_text(self.geometry).map_err(|error| error.to_string())?;
+            // A failed read leaves no numbers behind that the model might take as current.
+            self.refs.borrow_mut().1.clear();
+            let (reading, read_from) = runner::reading(self.geometry).map_err(|error| error.to_string())?;
             // First, so that no words of the page can stand before it.
-            log.add_note(&format!("\n{READING_NOTICE}\n{text}"));
+            let note = format!("\n{READING_NOTICE}\n{}", reading.text);
+            let kept = log.add_note(&note);
+            let reading_number = self.readings_taken.get() + 1;
+            self.readings_taken.set(reading_number);
+            log.mark_read(reading_number);
+            // Only numbers whose lines reached the model may be used; a long call can cut
+            // the reading short.
+            let seen: String = note.chars().take(kept).collect();
+            let mut refs = reading.refs;
+            refs.retain(|item| seen.contains(&format!("\n#{} ", item.number)));
+            *self.refs.borrow_mut() = (read_from, refs);
+            self.are_refs_pending.set(true);
             return Ok(());
+        }
+        if let Command::Element { number, action } = command {
+            return self.act_on_element(*number, action, turn, log, capturer);
         }
         if let Command::Find(text) = command {
             if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
