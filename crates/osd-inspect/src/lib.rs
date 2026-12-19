@@ -156,7 +156,10 @@ fn collect(
         if let Some(title) = title {
             let _ = write!(line, " \"{}\"", shorten(title, max_text));
         }
-        if let Some(value) = value {
+        // A password field's value is never shown, whatever reached the tree.
+        if element.role == "SecureTextField" {
+            line.push_str(" = hidden");
+        } else if let Some(value) = value {
             let _ = write!(line, " = \"{}\"", shorten(value, max_text));
         }
         if let Some([left, top, right, bottom]) = element.frame.and_then(to_picture) {
@@ -232,6 +235,19 @@ mod tests {
             ..Element::default()
         };
         assert_eq!(shown_text(&root), "Results\nSearch\nTop keyboards of 2026\n42 results");
+    }
+
+    #[test]
+    fn the_outline_never_shows_a_password_value() {
+        let root = Element {
+            role: "Window".to_owned(),
+            children: vec![leaf("SecureTextField", Some("Password"), Some("hunter2"))],
+            ..Element::default()
+        };
+        let snapshot = Snapshot { app_name: "Safari".to_owned(), bundle_id: None, process_id: 1, root };
+        let outline = render(&snapshot, |_| None, RenderLimits { max_lines: 50, max_text: 80 });
+        assert!(outline.contains("SecureTextField \"Password\" = hidden"), "{outline}");
+        assert!(!outline.contains("hunter2"));
     }
 
     #[test]
