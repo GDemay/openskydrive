@@ -6,13 +6,14 @@
 use crate::cursor::{self, Mood, WING_ASPECT};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
+use objc2_app_kit::NSWorkspace;
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGMutablePath};
-use objc2_foundation::{NSNumber, NSString, ns_string};
+use objc2_foundation::{NSArray, NSNumber, NSObjectNSKeyValueCoding, NSString, ns_string};
 use objc2_quartz_core::{
-    CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CAMediaTimingFunctionName, CAShapeLayer,
-    CATransaction, kCALineCapRound, kCAMediaTimingFunctionEaseIn, kCAMediaTimingFunctionEaseInEaseOut,
-    kCAMediaTimingFunctionEaseOut, kCAMediaTimingFunctionLinear,
+    CABasicAnimation, CAKeyframeAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction,
+    CAMediaTimingFunctionName, CAShapeLayer, CATransaction, kCALineCapRound, kCAMediaTimingFunctionEaseIn,
+    kCAMediaTimingFunctionEaseInEaseOut, kCAMediaTimingFunctionEaseOut, kCAMediaTimingFunctionLinear,
 };
 use std::f64::consts::{PI, TAU};
 
@@ -29,20 +30,38 @@ const CURSOR_DEPTH: CGFloat = 1000.0;
 const WAVE_SECONDS: f64 = 0.34;
 /// The animation key every mood's looping animations are stored under.
 const MOOD_KEY: &str = "mood";
+/// The keys for a mood's second and third looping animation on the same layer.
+const MOOD_SCALE_KEY: &str = "mood-scale";
+const MOOD_DRIFT_KEY: &str = "mood-drift";
 
 /// The cursor's layers. Lives on the main thread with the overlay window.
 pub struct CursorLayer {
     /// Positioned by its top right corner, the tip of the wing.
     container: Retained<CALayer>,
     wing: Retained<CALayer>,
+    /// Three layers around the wing that stretch it along the direction of a flight:
+    /// `aim` turns to the heading, `stretch` scales along its own x axis, `unaim` turns back.
+    aim: Retained<CALayer>,
+    stretch: Retained<CALayer>,
+    unaim: Retained<CALayer>,
     halo: Retained<CAShapeLayer>,
     orbit: Retained<CALayer>,
     radar: Retained<CAShapeLayer>,
     waves: [Retained<CAShapeLayer>; 3],
     ripple: Retained<CAShapeLayer>,
-    /// The line a flight leaves behind. It belongs to the overlay's root layer.
+    /// A wider, fainter ring that follows the ripple out.
+    echo: Retained<CAShapeLayer>,
+    /// The line a flight leaves behind, with a soft glow under it. Both sit in
+    /// `trail_group`, which belongs to the overlay's root layer.
     trail: Retained<CAShapeLayer>,
+    trail_glow: Retained<CAShapeLayer>,
+    /// Holds the glow and, above it, the trail.
+    trail_group: Retained<CALayer>,
+    /// Scales the whole wing for a click, apart from the flight's stretch inside it.
+    press: Retained<CALayer>,
     mood: Mood,
+    /// The macOS setting "Reduce motion": no idle drift, no stretch, no squash, no trail.
+    is_motion_reduced: bool,
     /// Where the tip is, in overlay points; `None` until the cursor has been placed.
     position: Option<CGPoint>,
     is_enabled: bool,
@@ -78,6 +97,8 @@ impl CursorLayer {
         let waves = WAVE_RADII.map(|radius| wave(radius, centre, bounds));
         let ripple = ring(RIPPLE_RADIUS, tip, 2.5, WHITE);
         ripple.setOpacity(0.0);
+        let echo = ring(RIPPLE_RADIUS, tip, 1.5, SHORT_FACET);
+        echo.setOpacity(0.0);
 
         let wing = CALayer::new();
         wing.setBounds(bounds);
@@ -92,6 +113,18 @@ impl CursorLayer {
         wing.setShadowOpacity(0.45);
         wing.setShadowRadius(2.5);
         wing.setShadowOffset(CGSize::new(0.0, -1.0));
+        let around_tip = || {
+            let layer = CALayer::new();
+            layer.setBounds(bounds);
+            layer.setAnchorPoint(CGPoint::new(1.0, 1.0));
+            layer.setPosition(tip);
+            layer
+        };
+        let (press, aim, stretch, unaim) = (around_tip(), around_tip(), around_tip(), around_tip());
+        unaim.addSublayer(&wing);
+        stretch.addSublayer(&unaim);
+        aim.addSublayer(&stretch);
+        press.addSublayer(&aim);
 
         for sign in [&halo, &radar] {
             sign.setHidden(true);
@@ -103,28 +136,38 @@ impl CursorLayer {
             wave.setHidden(true);
             container.addSublayer(wave);
         }
+        container.addSublayer(&echo);
         container.addSublayer(&ripple);
-        container.addSublayer(&wing);
+        container.addSublayer(&press);
 
-        let trail = CAShapeLayer::new();
-        trail.setFillColor(None);
-        trail.setStrokeColor(Some(&color(SHORT_FACET, 1.0)));
-        trail.setLineWidth(3.0);
-        // SAFETY: a constant string exported by QuartzCore.
-        unsafe { trail.setLineCap(kCALineCapRound) };
-        trail.setOpacity(0.0);
-        trail.setZPosition(CURSOR_DEPTH - 1.0);
+        let trail = trail_line(3.0, SHORT_FACET, 1.0);
+        // A wide, faint line under the trail makes it read as a comet rather than a stroke.
+        let trail_glow = trail_line(9.0, LONG_FACET, 0.28);
+        let trail_group = CALayer::new();
+        trail_group.setZPosition(CURSOR_DEPTH - 1.0);
+        trail_group.addSublayer(&trail_glow);
+        trail_group.addSublayer(&trail);
+        // SAFETY: reading a system setting has no preconditions.
+        let is_motion_reduced = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
 
         Self {
             container,
             wing,
+            aim,
+            stretch,
+            unaim,
             halo,
             orbit,
             radar,
             waves,
             ripple,
+            echo,
             trail,
+            trail_glow,
+            trail_group,
+            press,
             mood: Mood::Idle,
+            is_motion_reduced,
             position: None,
             is_enabled: true,
         }
@@ -137,41 +180,90 @@ impl CursorLayer {
 
     /// The trail of the last flight, to be kept below the cursor.
     pub fn trail(&self) -> &CALayer {
-        &self.trail
+        &self.trail_group
     }
 
     /// Glides the tip to `target`, in overlay points. A long move is a flight: the wing turns
     /// to lead with its tip and leaves a fading trail.
     pub fn move_to(&mut self, target: CGPoint) {
-        let Some(from) = self.position.replace(target) else {
-            self.place(target);
-            return;
-        };
-        if !self.is_enabled {
+        if self.position.replace(target).is_none() || !self.is_enabled {
             return self.place(target);
         }
-        let (dx, dy) = (target.x - from.x, target.y - from.y);
-        let seconds = cursor::glide_seconds(dx.hypot(dy));
-        CATransaction::begin();
-        CATransaction::setAnimationDuration(seconds);
-        CATransaction::setAnimationTimingFunction(Some(&timing(Ease::InOut)));
-        self.container.setPosition(target);
-        CATransaction::commit();
-        if let Some(turn) = cursor::flight_turn(dx, dy) {
+        // Where the wing is on screen, which is not the last target while a flight runs.
+        let from = self.shown_position();
+        self.stop_flight();
+        let trip = cursor::flight((from.x, from.y), (target.x, target.y), self.is_motion_reduced);
+        let seconds = trip.seconds;
+        if trip.keyframes.len() <= 2 {
+            CATransaction::begin();
+            CATransaction::setAnimationDuration(seconds);
+            CATransaction::setAnimationTimingFunction(Some(&timing(Ease::InOut)));
+            self.container.setPosition(target);
+            CATransaction::commit();
+        } else {
+            without_actions(|| self.container.setPosition(target));
+            let times: Vec<f64> = trip.keyframes.iter().map(|frame| frame.at).collect();
+            // Take off, cross, overshoot, settle.
+            let eases = [Ease::Out, Ease::InOut, Ease::Out, Ease::InOut];
+            let xs: Vec<f64> = trip.keyframes.iter().map(|frame| frame.x).collect();
+            let ys: Vec<f64> = trip.keyframes.iter().map(|frame| frame.y).collect();
+            keyframes(&self.container, "position.x", &times, &xs, &eases, seconds);
+            keyframes(&self.container, "position.y", &times, &ys, &eases, seconds);
+        }
+        if let Some(turn) = trip.turn {
             // Most of the turn back happens at the end, as the wing arrives.
             animate(&self.wing, "transform.rotation.z", turn, 0.0, seconds * 1.4, Ease::In, Repeat::Once);
+            self.stretch_along(trip.heading, trip.stretch, seconds);
             self.leave_trail(from, target, seconds);
         }
     }
 
+    /// Stretches the wing along `heading` at the middle of a flight, and back by its end.
+    fn stretch_along(&self, heading: f64, stretch: f64, seconds: f64) {
+        let (turn, turn_back) = (NSNumber::new_f64(heading), NSNumber::new_f64(-heading));
+        let (turn, turn_back): (&AnyObject, &AnyObject) = (&turn, &turn_back);
+        without_actions(|| {
+            // SAFETY: `transform.rotation.z` is a numeric key path of every layer, and the
+            // values are NSNumbers.
+            unsafe {
+                self.aim.setValue_forKeyPath(Some(turn), ns_string!("transform.rotation.z"));
+                self.unaim.setValue_forKeyPath(Some(turn_back), ns_string!("transform.rotation.z"));
+            }
+        });
+        let half = seconds / 2.0;
+        animate(&self.stretch, "transform.scale.x", 1.0, stretch, half, Ease::InOut, Repeat::BackOnce);
+        animate(&self.stretch, "transform.scale.y", 1.0, 1.0 / stretch, half, Ease::InOut, Repeat::BackOnce);
+    }
+
     /// Shows a click at the tip: a ring spreads out and the wing dips.
     pub fn click(&self) {
-        if !self.is_enabled || self.position.is_none() {
+        let Some(target) = self.position.filter(|_| self.is_enabled) else {
             return;
+        };
+        // The real pointer moves faster than the drawn flight, so by the time of a click
+        // the flight may still be in the air: settle it on the target at once, so the
+        // ripple shows where the click really is.
+        // SAFETY: looking up an animation by key has no preconditions; the result is only
+        // checked for being there.
+        let is_flying = unsafe { self.container.animationForKey(ns_string!("position.x")) }.is_some();
+        if is_flying {
+            self.stop_flight();
+            without_actions(|| self.container.setPosition(target));
         }
         animate(&self.ripple, "transform.scale", 0.2, 1.7, 0.42, Ease::Out, Repeat::Once);
         animate(&self.ripple, "opacity", 0.95, 0.0, 0.42, Ease::Out, Repeat::Once);
-        animate(&self.wing, "transform.scale", 1.0, 0.78, 0.09, Ease::InOut, Repeat::BackOnce);
+        if self.is_motion_reduced {
+            return;
+        }
+        // A second, fainter ring follows the first out a moment later.
+        let echo_times = [0.0, 0.18, 0.35, 1.0];
+        let eases = [Ease::Linear, Ease::Out, Ease::Out];
+        keyframes(&self.echo, "transform.scale", &echo_times, &[0.3, 0.3, 1.2, 2.4], &eases, 0.6);
+        keyframes(&self.echo, "opacity", &echo_times, &[0.0, 0.0, 0.7, 0.0], &eases, 0.6);
+        // The wing is pressed flat, then springs back a little past its size.
+        let (times, scales): (Vec<f64>, Vec<f64>) = cursor::CLICK_SQUASH.iter().copied().unzip();
+        let eases = [Ease::In, Ease::Out, Ease::InOut, Ease::InOut];
+        keyframes(&self.press, "transform.scale", &times, &scales, &eases, cursor::CLICK_SECONDS);
     }
 
     /// Shows what the assistant is doing.
@@ -197,7 +289,23 @@ impl CursorLayer {
         without_actions(|| self.container.setHidden(true));
     }
 
+    /// Where the tip is drawn right now, part way through any move.
+    fn shown_position(&self) -> CGPoint {
+        // SAFETY: asking a layer in the window's tree for its presentation copy has no
+        // preconditions; it is `None` before the layer is first drawn.
+        let shown = unsafe { self.container.presentationLayer() };
+        shown.map_or_else(|| self.container.position(), |layer| layer.position())
+    }
+
+    /// Ends any move under way, leaving the wing where it is drawn now.
+    fn stop_flight(&self) {
+        for key in [ns_string!("position"), ns_string!("position.x"), ns_string!("position.y")] {
+            self.container.removeAnimationForKey(key);
+        }
+    }
+
     fn place(&mut self, target: CGPoint) {
+        self.stop_flight();
         without_actions(|| {
             self.container.setPosition(target);
             self.container.setHidden(!self.is_enabled);
@@ -213,20 +321,28 @@ impl CursorLayer {
             CGMutablePath::move_to_point(Some(&path), std::ptr::null(), from.x, from.y);
             CGMutablePath::add_line_to_point(Some(&path), std::ptr::null(), to.x, to.y);
         }
-        without_actions(|| self.trail.setPath(Some(&path)));
+        without_actions(|| {
+            self.trail.setPath(Some(&path));
+            self.trail_glow.setPath(Some(&path));
+        });
         let fade = seconds * 1.8 + 0.15;
-        // The tail catches up with the wing while the whole line fades.
+        // The tail catches up with the wing while the whole line fades. The glow's tail is
+        // a little slower, so the comet has a soft end.
         animate(&self.trail, "strokeStart", 0.0, 1.0, fade, Ease::In, Repeat::Once);
         animate(&self.trail, "opacity", 0.8, 0.0, fade, Ease::In, Repeat::Once);
+        animate(&self.trail_glow, "strokeStart", 0.0, 1.0, fade * 1.15, Ease::In, Repeat::Once);
+        animate(&self.trail_glow, "opacity", 1.0, 0.0, fade * 1.15, Ease::In, Repeat::Once);
     }
 
     /// Replaces the signs and looping animations of the previous mood with this one's.
     fn show_mood(&self) {
         let key = NSString::from_str(MOOD_KEY);
-        let scale_key = NSString::from_str(&format!("{MOOD_KEY}-scale"));
+        let scale_key = NSString::from_str(MOOD_SCALE_KEY);
+        let drift_key = NSString::from_str(MOOD_DRIFT_KEY);
         for layer in self.signs().into_iter().chain([&*self.wing]) {
             layer.removeAnimationForKey(&key);
             layer.removeAnimationForKey(&scale_key);
+            layer.removeAnimationForKey(&drift_key);
         }
         let shown = if self.is_enabled { self.mood } else { Mood::Acting };
         without_actions(|| {
@@ -238,8 +354,46 @@ impl CursorLayer {
             }
         });
         match shown {
+            Mood::Idle if self.is_motion_reduced => {}
             Mood::Idle => {
-                looping(&self.wing, "transform.translation.y", 0.0, 2.5, 1.6, Ease::InOut, true, 0.0);
+                // Hovering, breathing and drifting at three different paces, so the wing
+                // looks alive without ever repeating the same small loop.
+                let (rise, rise_seconds) = cursor::HOVER;
+                let (growth, breath_seconds) = cursor::BREATH;
+                let (drift, drift_seconds) = cursor::DRIFT;
+                looping(
+                    &self.wing,
+                    "transform.translation.y",
+                    0.0,
+                    rise,
+                    rise_seconds,
+                    Ease::InOut,
+                    true,
+                    0.0,
+                );
+                let scale = 1.0 + growth;
+                looping_as(
+                    &self.wing,
+                    &scale_key,
+                    "transform.scale",
+                    1.0,
+                    scale,
+                    breath_seconds,
+                    Ease::InOut,
+                    true,
+                    0.4,
+                );
+                looping_as(
+                    &self.wing,
+                    &drift_key,
+                    "transform.translation.x",
+                    -drift,
+                    drift,
+                    drift_seconds,
+                    Ease::InOut,
+                    true,
+                    0.0,
+                );
             }
             Mood::Listening => {
                 // The ring closes in on the wing, like sound being taken in.
@@ -349,6 +503,18 @@ fn dot(centre: CGPoint, radius: CGFloat, alpha: CGFloat) -> Retained<CAShapeLaye
     layer
 }
 
+/// A line for the trail, faded out until a flight draws it.
+fn trail_line(width: CGFloat, stroke: (u8, u8, u8), alpha: CGFloat) -> Retained<CAShapeLayer> {
+    let line = CAShapeLayer::new();
+    line.setFillColor(None);
+    line.setStrokeColor(Some(&color(stroke, alpha)));
+    line.setLineWidth(width);
+    // SAFETY: a constant string exported by QuartzCore.
+    unsafe { line.setLineCap(kCALineCapRound) };
+    line.setOpacity(0.0);
+    line
+}
+
 /// One voice wave: a piece of a circle behind the wing's tail, opposite the tip.
 fn wave(radius: CGFloat, centre: CGPoint, bounds: CGRect) -> Retained<CAShapeLayer> {
     let behind = cursor::REST_HEADING + PI;
@@ -453,6 +619,23 @@ fn animation(
 /// Plays a one-off animation. The layer's own value is what shows once it ends.
 fn animate(layer: &CALayer, key_path: &str, from: f64, to: f64, seconds: f64, ease: Ease, repeat: Repeat) {
     let animation = animation(key_path, from, to, seconds, ease, repeat);
+    layer.addAnimation_forKey(&animation, Some(&NSString::from_str(key_path)));
+}
+
+/// Plays a one-off animation through several values: `values[i]` at moment `times[i]`
+/// (from 0 to 1 over `seconds`), eased between neighbours by `eases[i]`.
+fn keyframes(layer: &CALayer, key_path: &str, times: &[f64], values: &[f64], eases: &[Ease], seconds: f64) {
+    let animation = CAKeyframeAnimation::animationWithKeyPath(Some(&NSString::from_str(key_path)));
+    let numbers: Vec<Retained<NSNumber>> = values.iter().map(|value| NSNumber::new_f64(*value)).collect();
+    let objects: Vec<&AnyObject> = numbers.iter().map(|number| -> &AnyObject { number }).collect();
+    let times: Vec<Retained<NSNumber>> = times.iter().map(|time| NSNumber::new_f64(*time)).collect();
+    let functions: Vec<Retained<CAMediaTimingFunction>> = eases.iter().map(|ease| timing(*ease)).collect();
+    // SAFETY: every key path used with this function names a numeric property, and every
+    // value is an NSNumber.
+    unsafe { animation.setValues(Some(&NSArray::from_slice(&objects))) };
+    animation.setKeyTimes(Some(&NSArray::from_retained_slice(&times)));
+    animation.setTimingFunctions(Some(&NSArray::from_retained_slice(&functions)));
+    animation.setDuration(seconds);
     layer.addAnimation_forKey(&animation, Some(&NSString::from_str(key_path)));
 }
 
