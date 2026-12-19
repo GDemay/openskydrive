@@ -1,0 +1,17 @@
+name: Pull request
+
+# Only a signal for labeler.yml: a workflow started by a pull request from a fork gets a
+# read-only token, so the labelling itself runs from the base branch, on workflow_run.
+# Nothing here runs code from the pull request.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+jobs:
+  noted:
+    name: Noted
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Pull request ${{ github.event.pull_request.number }} changed."

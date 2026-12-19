@@ -105,3 +105,6 @@ Nothing has been released yet. This is what the first release, 0.1.0, will conta
 - **Automatic labels:** pull requests are labelled by area and branch (#22).
 - **The wake-word thread** no longer keeps its listener alive for good, and stops once it
   is gone (#37, thanks @GDemay).
+- **Automatic labels now work:** GitHub blocks the trigger the first labeler used on public
+  repositories, so it never ran. Pull requests, from forks too, are now labelled after a
+  small signal workflow, by changed files and by the type in the title (#49).
