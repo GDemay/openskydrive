@@ -18,6 +18,10 @@ const UPDATE_ITEM_TAG: isize = 1;
 /// Marks the menu lines for the task.
 const TASK_TOGGLE_TAG: isize = 2;
 const TASK_STOP_TAG: isize = 3;
+/// Marks the first line of the menu, which tells of the task while one is open.
+const HEADER_TAG: isize = 4;
+/// The first line of the menu while no task is open.
+const HEADER: &str = "OpenSkyDrive is listening";
 
 /// What the menu shows of the task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +68,8 @@ pub struct Actions {
     /// Told when the menu opens (true) and closes (false): a click that opened it is not the
     /// person taking over a task.
     pub on_menu_shown: Box<dyn Fn(bool)>,
+    /// The task's line, read each time the menu opens; `None` while no task is open.
+    pub task_line: Box<dyn Fn() -> Option<String>>,
     /// How the task stands, read each time the menu opens.
     pub task_shown: Box<dyn Fn() -> TaskShown>,
     /// The newer version, once it is known. Filled in from another thread; the menu reads
@@ -137,6 +143,10 @@ define_class!(
 
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
+            if let Some(header) = menu.itemWithTag(HEADER_TAG) {
+                let line = (self.ivars().task_line)();
+                header.setTitle(&NSString::from_str(line.as_deref().unwrap_or(HEADER)));
+            }
             let shown = (self.ivars().task_shown)();
             self.ivars().task_shown_at_open.set(shown);
             let title = task_toggle_title(shown);
@@ -187,8 +197,9 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     }
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
-    let header = menu_item(mtm, ns_string!("OpenSkyDrive is listening"), None, &target);
+    let header = menu_item(mtm, &NSString::from_str(HEADER), None, &target);
     header.setEnabled(false);
+    header.setTag(HEADER_TAG);
     menu.addItem(&header);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&menu_item(mtm, ns_string!("Stop (Esc Esc)"), Some(sel!(stop:)), &target));
