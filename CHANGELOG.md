@@ -57,6 +57,21 @@ Nothing has been released yet. This is what the first release, 0.1.0, will conta
 - **Install and release scripts:** the installer no longer skips the permission reset after an
   update, release signatures carry the secure timestamp notarisation needs, and the release
   workflow's checkout is pinned to a commit (#30).
+- **A cancelled click or drag** no longer presses the mouse button down (#38, thanks @GDemay).
+- **No unwanted reply after an error:** a reply owed to the person is cleared once an error
+  sends it, so a later cancel does not start another one (#39, thanks @GDemay).
+- **Safer updates:** the installer copies the new app in full before replacing the old one,
+  and puts the old one back if the swap fails (#40, thanks @GDemay).
+- **No crash on odd screen sizes:** the screen-change check guards its size arithmetic
+  against overflow (#41, thanks @GDemay).
+- **Window commands cannot hang on a frozen app:** they use the same Accessibility timeout
+  as `inspect` (#42, thanks @GDemay).
+- **Wake word restarts:** callbacks from the recognition being replaced are ignored, so
+  they cannot pass for the new one (#43, thanks @GDemay).
+- **Microphone check before audio is connected:** a missing or invalid microphone rate is
+  caught before the voice output is wired up (#44, thanks @GDemay).
+- **Emoji in typed text:** a broken surrogate before an emoji no longer loses the emoji
+  (#45, thanks @GDemay).
 
 ### Security
 - **No typed text in `run` failure logs:** the text of a failed command is no longer
@@ -68,3 +83,5 @@ Nothing has been released yet. This is what the first release, 0.1.0, will conta
   recognition (#20), and the asleep and awake states (#21).
 - **Readme demo:** GIFs and a demo video (#5, #9).
 - **Automatic labels:** pull requests are labelled by area and branch (#22).
+- **The wake-word thread** no longer keeps its listener alive for good, and stops once it
+  is gone (#37, thanks @GDemay).
