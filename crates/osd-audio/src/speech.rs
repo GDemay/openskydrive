@@ -268,7 +268,14 @@ fn heard_words(result: &SFSpeechRecognitionResult, began: Duration) -> Vec<Heard
 
 /// How much audio `samples` samples at `rate` are.
 fn audio_time(samples: u64, rate: u32) -> Duration {
-    Duration::from_secs_f64(samples as f64 / f64::from(rate.max(1)))
+    let rate = u64::from(rate.max(1));
+    let (secs, rem) = (samples / rate, u128::from(samples % rate));
+    let nanos = (rem * 1_000_000_000 + u128::from(rate) / 2) / u128::from(rate);
+    if nanos >= 1_000_000_000 {
+        Duration::new(secs.saturating_add(1), 0)
+    } else {
+        Duration::new(secs, nanos as u32)
+    }
 }
 
 /// When a word was said on the recogniser's clock: `began` is when its recognition started,
@@ -288,6 +295,14 @@ mod tests {
         assert_eq!(audio_time(24_000, 24_000), Duration::from_secs(1));
         assert_eq!(audio_time(36_000, 24_000), Duration::from_millis(1500));
         assert_eq!(audio_time(10, 0), Duration::from_secs(10), "a zero rate must not divide by zero");
+    }
+
+    #[test]
+    fn audio_time_does_not_overflow_at_low_rates_and_maximum_count() {
+        assert_eq!(audio_time(u64::MAX, 0), Duration::from_secs(u64::MAX));
+        assert_eq!(audio_time(u64::MAX, 1), Duration::from_secs(u64::MAX));
+        assert_eq!(audio_time(2, 3), Duration::new(0, 666_666_667));
+        assert_eq!(audio_time(1_999_999_999, 2_000_000_000), Duration::from_secs(1));
     }
 
     #[test]
