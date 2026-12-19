@@ -116,12 +116,16 @@ fn read_element(element: &AXUIElement, depth: usize, budget: &mut Budget) -> Ele
         .or_else(|| read("AXDescription", budget));
     // A password field is a text field with its own subrole. Its value is never read, and it
     // is shown under its own role so nothing downstream mistakes it for a plain field.
-    let subrole = read("AXSubrole", budget);
-    // A text field whose subrole could not be read may be a password field: its value is
-    // left unread too, rather than risk it.
-    let is_secure =
-        subrole.as_deref() == Some("AXSecureTextField") || (role == "AXTextField" && subrole.is_none());
-    let value = if is_secure { None } else { read("AXValue", budget) };
+    // A text field whose subrole could not be read (the app did not answer) may be a
+    // password field: its value is left unread too, rather than risk it. Most plain fields
+    // have no subrole at all, and that is an answer.
+    let subrole = if budget.is_spent() { Subrole::Unread } else { subrole(element) };
+    let is_secure = role == "AXSecureTextField"
+        || matches!(&subrole, Subrole::Named(name) if name == "AXSecureTextField");
+    // A role that was not read either ("AXUnknown") could be a text field too.
+    let is_unanswered =
+        matches!(role.as_str(), "AXTextField" | "AXUnknown") && matches!(subrole, Subrole::Unread);
+    let value = if is_secure || is_unanswered { None } else { read("AXValue", budget) };
     let role = if is_secure { "AXSecureTextField".to_owned() } else { role };
     let frame = if budget.is_spent() { None } else { frame(element) };
     let children = if depth >= MAX_DEPTH || budget.is_spent() {
@@ -215,6 +219,36 @@ fn attribute(element: &AXUIElement, name: &str) -> Option<CFRetained<CFType>> {
     }
     // SAFETY: on success the pointer is either null or an owned (+1) CoreFoundation object.
     NonNull::new(value.cast_mut()).map(|value| unsafe { CFRetained::from_raw(value) })
+}
+
+/// What an element answered when asked for its subrole.
+enum Subrole {
+    /// It has this subrole.
+    Named(String),
+    /// It has none, or does not support subroles.
+    Absent,
+    /// It did not answer: a time-out or another error.
+    Unread,
+}
+
+fn subrole(element: &AXUIElement) -> Subrole {
+    let name = CFString::from_str("AXSubrole");
+    let mut value: *const CFType = std::ptr::null();
+    // SAFETY: `value` is a valid place for one pointer; on success the function stores an
+    // object this code then owns.
+    let status = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
+    if status == AXError::NoValue || status == AXError::AttributeUnsupported {
+        return Subrole::Absent;
+    }
+    if status != AXError::Success {
+        return Subrole::Unread;
+    }
+    // SAFETY: on success the pointer is either null or an owned (+1) CoreFoundation object.
+    let value = NonNull::new(value.cast_mut()).map(|value| unsafe { CFRetained::<CFType>::from_raw(value) });
+    match value.as_ref().and_then(|value| value.downcast_ref::<CFString>()) {
+        Some(text) => Subrole::Named(text.to_string()),
+        None => Subrole::Absent,
+    }
 }
 
 /// An attribute rendered as text: strings as they are, numbers and booleans in plain form.

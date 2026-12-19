@@ -1529,7 +1529,7 @@ impl Worker {
         if matches!(command, Command::Read) {
             let text = runner::read_text(self.geometry).map_err(|error| error.to_string())?;
             // First, so that no words of the page can stand before it.
-            log.add_note(&format!("{READING_NOTICE}\n{text}"));
+            log.add_note(&format!("\n{READING_NOTICE}\n{text}"));
             return Ok(());
         }
         if let Command::Find(text) = command {
