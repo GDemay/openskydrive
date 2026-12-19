@@ -143,7 +143,11 @@ const PROTECTED_APPS: &[&str] = &[
 
 /// True when the frontmost app must not be controlled.
 pub fn is_protected_app(bundle_id: Option<&str>) -> bool {
-    bundle_id.is_some_and(|id| PROTECTED_APPS.iter().any(|prefix| id.starts_with(prefix)))
+    bundle_id.is_some_and(|id| {
+        PROTECTED_APPS.iter().any(|prefix| {
+            id.as_bytes().get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+        })
+    })
 }
 
 /// The places on screen that `command` touches with the pointer: where it presses a
@@ -194,7 +198,7 @@ pub const OWN_BUNDLE_ID: &str = "dev.openskydrive.app";
 /// secrets, and this app itself, so the model never sees its own drawings even when the
 /// overlay is made visible to screen recordings.
 pub fn is_hidden_from_pictures(bundle_id: &str) -> bool {
-    bundle_id == OWN_BUNDLE_ID || is_protected_bundle(bundle_id)
+    bundle_id.eq_ignore_ascii_case(OWN_BUNDLE_ID) || is_protected_bundle(bundle_id)
 }
 
 /// The check for an app that holds secrets, known only by its bundle identifier.
@@ -1112,5 +1116,14 @@ mod tests {
         assert_eq!(without_quotes("no quotes here"), "no quotes here");
         assert_eq!(without_quotes("cut \"off here"), "cut <8 characters>");
         assert_eq!(without_quotes(""), "");
+    }
+
+    #[test]
+    fn protected_and_own_bundle_ids_ignore_ascii_case() {
+        assert!(is_protected_app(Some("COM.APPLE.Passwords")));
+        assert!(is_protected_bundle("Com.1Password.Mac"));
+        assert!(is_hidden_from_pictures("DEV.OPENSKYDRIVE.APP"));
+        assert!(!is_protected_app(Some("é")));
+        assert!(!is_hidden_from_pictures("é"));
     }
 }
