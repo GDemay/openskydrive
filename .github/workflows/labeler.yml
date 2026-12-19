@@ -1,21 +1,66 @@
 name: Label pull requests
 
-# pull_request_target so pull requests from forks can be labelled too. It is safe here
-# because nothing from the pull request is checked out or run: the action only reads the
-# list of changed files and the branch name, and the rules come from the base branch.
+# Runs from the base branch after pull-request.yml, so pull requests from forks can be
+# labelled too. GitHub blocks pull_request_target on public repositories by default; this is
+# the safe alternative. Nothing from the pull request is checked out or run: the changed files
+# and the title are read through the API and used only as data.
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows: [Pull request]
+    types: [completed]
 
 permissions:
   contents: read
   pull-requests: write
+  issues: write
 
 jobs:
   label:
     name: Label
     runs-on: ubuntu-latest
+    if: github.event.workflow_run.event == 'pull_request'
     steps:
-      - uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
+      - name: Find the pull request
+        id: pull
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # A pull request from a fork is not listed in the event, so look it up by its commit.
+          number="$(gh api "repos/$REPOSITORY/pulls?state=open&per_page=100" \
+            --jq ".[] | select(.head.sha == \"$HEAD_SHA\") | .number" | head -n 1)"
+          if [ -z "$number" ]; then
+            echo "No open pull request has commit $HEAD_SHA; nothing to label."
+          fi
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+      - name: Label by changed files
+        if: steps.pull.outputs.number != ''
+        uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
         with:
+          pr-number: ${{ steps.pull.outputs.number }}
           sync-labels: false
+
+      - name: Label by the kind of change in the title
+        if: steps.pull.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          NUMBER: ${{ steps.pull.outputs.number }}
+        run: |
+          # The title is data written by the author: it is only compared, never run.
+          title="$(gh api "repos/$REPOSITORY/pulls/$NUMBER" --jq .title)"
+          kind="${title%%[(:!]*}"
+          case "$kind" in
+            feat) label=enhancement ;;
+            fix) label=bug ;;
+            perf) label=performance ;;
+            refactor) label=refactor ;;
+            test) label=tests ;;
+            docs) label=documentation ;;
+            build | chore | ci | style | revert) label=chore ;;
+            *) echo "The title does not start with a Conventional Commit type."; exit 0 ;;
+          esac
+          gh api --method POST "repos/$REPOSITORY/issues/$NUMBER/labels" -f "labels[]=$label" > /dev/null
+          echo "Added $label."
