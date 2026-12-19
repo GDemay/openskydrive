@@ -15,7 +15,7 @@ the version and date.
   combinations, first show an Allow / Don't chip at the top of the screen. The same goes
   for Return or Space on such a focused button (or Return on a dialog whose default button
   is one), a drag on one, keys pressed while Command is held, and a click whose target
-  could not be read, Return in a chat app's message box, and a plain Delete in a list. Holding the mouse button down on such a control is refused. Only a click
+  could not be read, Return in a chat app's message box, and a plain Delete outside a text box. Holding the mouse button down on such a control is refused. Only a click
   on Allow lets it through; no answer in 15 s, a stop, or Don't means no. `run` refuses
   these steps, since it has no one to ask.
 - **Named grids:** `grid board X1,Y1 X2,Y2 8x8 [flipped]` names a chess board or tile

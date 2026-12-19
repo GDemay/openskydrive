@@ -119,9 +119,11 @@ pub fn is_plain_delete(chord: &KeyChord, held: Modifiers) -> bool {
         && matches!(chord.key, Some(Key::Named(NamedKey::Delete | NamedKey::ForwardDelete)))
 }
 
-/// True for the role of a list whose selected items a plain Delete removes.
-pub fn is_list_role(role: &str) -> bool {
-    matches!(role, "AXTable" | "AXOutline" | "AXList" | "AXRow" | "AXCell" | "AXBrowser")
+/// True when a plain Delete with the focus on `role` may remove something selected: anywhere
+/// but a text box, where it only deletes a character. Lists (Mail, Finder), grids (Photos)
+/// and a selected item (a Calendar event) all report different roles.
+pub fn is_deleting_focus(role: &str) -> bool {
+    !matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSecureTextField" | "AXSearchField")
 }
 
 /// True for a price such as "$4.99" or "£20": a button showing one usually buys.
@@ -625,8 +627,8 @@ mod tests {
         assert!(is_plain_delete(&chord("forwarddelete"), none));
         assert!(!is_plain_delete(&chord("cmd+delete"), none));
         assert!(!is_plain_delete(&chord("return"), none));
-        assert!(is_list_role("AXTable") && is_list_role("AXOutline"));
-        assert!(!is_list_role("AXTextField"));
+        assert!(is_deleting_focus("AXTable") && is_deleting_focus("AXGrid") && is_deleting_focus("AXGroup"));
+        assert!(!is_deleting_focus("AXTextField") && !is_deleting_focus("AXTextArea"));
         assert!(is_messaging_app("org.whispersystems.signal-desktop"));
     }
 }
