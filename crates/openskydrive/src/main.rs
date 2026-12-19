@@ -79,6 +79,12 @@ enum CliCommand {
     Start(StartOptions),
     /// Ask for the API key again and check the permissions, then start a session.
     Setup,
+    /// Shows why a session opened from Finder ended; started by that session as it ends.
+    #[command(hide = true)]
+    FailureDialog {
+        /// Why the session ended.
+        reason: String,
+    },
     /// What opening the app from Finder does, with the options of `start`.
     #[command(hide = true)]
     Open(Box<OpenOptions>),
@@ -227,6 +233,7 @@ fn main() -> anyhow::Result<()> {
     match command {
         CliCommand::Setup => setup::launch(default_open_options(true)),
         CliCommand::Open(options) => setup::launch(*options),
+        CliCommand::FailureDialog { reason } => setup::show_failure_dialog(&reason),
         CliCommand::Doctor { request } => doctor::report(request),
         CliCommand::Inspect => {
             print_stdout(&runner::inspect_text(runner::default_geometry(None))?);
@@ -466,6 +473,24 @@ mod tests {
         };
         assert!(options.talk_key);
         assert!(parse_cli(&["start", "--talk-key"]).is_err());
+    }
+
+    #[test]
+    fn the_failure_dialog_takes_its_reason_as_one_argument() {
+        let Ok(Cli { command: Some(CliCommand::FailureDialog { reason }), .. }) =
+            parse_cli(&["failure-dialog", "the service closed the connection"])
+        else {
+            panic!("failure-dialog should parse");
+        };
+        assert_eq!(reason, "the service closed the connection");
+        assert!(parse_cli(&["failure-dialog"]).is_err());
+        // Passed after `--`, a reason that looks like an option is still the reason.
+        let Ok(Cli { command: Some(CliCommand::FailureDialog { reason }), .. }) =
+            parse_cli(&["failure-dialog", "--", "--odd reason"])
+        else {
+            panic!("a reason after -- should parse");
+        };
+        assert_eq!(reason, "--odd reason");
     }
 
     #[test]
