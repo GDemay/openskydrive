@@ -161,7 +161,7 @@ where
     };
     let hard_limit = async {
         match max_session {
-            Some(limit) => tokio::time::sleep(limit + RENEWAL_GRACE).await,
+            Some(limit) => tokio::time::sleep(limit.saturating_add(RENEWAL_GRACE)).await,
             None => std::future::pending().await,
         }
     };
@@ -373,5 +373,25 @@ mod tests {
         let sent = sent.lock().expect("sent lock");
         assert_eq!(sent.len(), 1);
         assert!(matches!(&sent[0], Message::Text(text) if text.contains("session.update")));
+    }
+
+    #[tokio::test]
+    async fn max_session_near_duration_max_does_not_overflow_renewal_grace() {
+        let (socket, _) = FakeSocket::new(vec![]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut on_event = |_| true;
+        let timeouts = Timeouts {
+            ready: Duration::from_secs(5),
+            send: Duration::from_secs(5),
+            close: Duration::from_secs(5),
+        };
+        let drive = drive_session(socket, settings(), Some(Duration::MAX), timeouts, &mut rx, &mut on_event);
+        let close_after_first_poll = async {
+            // Yield once so `drive_session` polls every `select!` branch, including `hard_limit`.
+            tokio::task::yield_now().await;
+            drop(tx);
+        };
+        let (end, ()) = tokio::join!(drive, close_after_first_poll);
+        assert_eq!(end.ok(), Some(SessionEnd::InputsClosed));
     }
 }
