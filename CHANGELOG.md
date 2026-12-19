@@ -61,9 +61,6 @@ Nothing has been released yet. This is what the first release, 0.1.0, will conta
 ### Security
 - **No typed text in `run` failure logs:** the text of a failed command is no longer
   logged (#29, thanks @GDemay).
-- **`run` checks for a protected app before every key of a row,** as `start` does, so a
-  password manager that comes to the front partway through gets none of the remaining
-  keys (#36).
 
 ### Internal
 - **Groundwork for the wake word, not switched on yet:** a sound-alike phrase matcher
