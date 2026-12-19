@@ -1007,8 +1007,11 @@ impl Conductor {
                     tracing::info!("ready");
                     session_log::record("ready", "");
                     if std::mem::replace(&mut self.has_started, true) {
-                        // A renewed session: give it the recent conversation, then the screen.
-                        if let Some(context) = self.transcript.as_context() {
+                        // A renewed session: give it the recent conversation and the open task's
+                        // card, then the screen.
+                        let card = self.shared.task().card_for_renewal(self.shared.now());
+                        if let Some(context) = batch::renewal_context(self.transcript.as_context(), card) {
+                            session_log::record("renewal", "handed the conversation and the task");
                             self.shared.send(EngineInput::Context(context));
                         }
                         // A running task lost the reply it was waiting for: look at it again.
