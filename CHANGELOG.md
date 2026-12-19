@@ -10,6 +10,10 @@ the version and date.
 ## [Unreleased]
 
 ### Added
+- **`read`:** the front window or web page as a short page of text: headings, text, and
+  its links, buttons, fields, boxes to tick and menus numbered with the point to click.
+  Only what is on the screen is listed, at most about 4000 characters, and a password
+  field's value is never read.
 - **Waiting for the screen:** `wait until still`, `wait until changed` (all of it, or one
   part) and `wait for "TEXT"` let a chain of steps go on as soon as a page has loaded or a
   text shows, instead of a fixed `sleep` and a new call. A change or a text that does not

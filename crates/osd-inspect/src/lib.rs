@@ -5,6 +5,7 @@
 
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod read;
 
 use std::fmt::Write;
 
@@ -183,7 +184,7 @@ fn shorten(text: &str, max: usize) -> String {
 }
 
 /// Roles whose value is what the person or the assistant typed, not what the app shows.
-const EDITABLE_ROLES: [&str; 3] = ["TextField", "TextArea", "ComboBox"];
+const EDITABLE_ROLES: [&str; 5] = ["TextField", "TextArea", "ComboBox", "SecureTextField", "SearchField"];
 
 /// The text the interface shows: every title and value, one per line, in tree order. The
 /// values of editable fields are left out, so text just typed into a search field is not
