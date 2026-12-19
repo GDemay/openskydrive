@@ -10,6 +10,9 @@ the version and date.
 ## [Unreleased]
 
 ### Added
+- **`open https://…`:** opens a web page in the default browser in one line and waits for
+  it to come forward and settle, instead of clicking the address bar and typing. Only http
+  and https addresses with a plain host are accepted, and logs keep only the host.
 - **Named grids:** `grid board X1,Y1 X2,Y2 8x8 [flipped]` names a chess board or tile
   game once; its cells are then positions (`drag board:e2 board:e4`) and
   `wait until changed board` watches it, so a game needs no lookup per move.

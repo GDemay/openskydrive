@@ -19,6 +19,7 @@ mod draw;
 pub mod grid;
 mod key;
 mod parse;
+pub mod web_address;
 
 pub use color::Color;
 pub use draw::{Shape, ShapeKind, Style};
@@ -205,6 +206,8 @@ pub enum Command {
     },
     /// Bring an app to the front by name, starting it if it is not running.
     Open(String),
+    /// Open a web page (http or https only) in the default browser.
+    OpenAddress(String),
     /// Arrange the frontmost window.
     Window(WindowAction),
     /// Ask where things are in the picture: descriptions separated by `;`.
