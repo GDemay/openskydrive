@@ -279,12 +279,31 @@ fn accept_key(text: &str) -> Result<ApiKey, String> {
     Ok(key)
 }
 
+/// The arguments for the copy started by Reopen: the ones this copy was given, so the start
+/// options are kept, marked as coming back from setup. A request to ask for the key again
+/// is dropped: the key was just given. Global options before `open`, such as the ones
+/// `scripts/osd` adds, are kept with it.
+pub fn reopen_arguments(given: &[String]) -> Vec<String> {
+    let mut arguments: Vec<String> =
+        given.iter().filter(|argument| argument.as_str() != "--ask-for-key").cloned().collect();
+    // A bare launch from Finder, or `setup`, has no `open` to carry the options.
+    if !arguments.iter().any(|argument| argument == "open") {
+        arguments = vec!["open".to_owned()];
+    }
+    if !arguments.iter().any(|argument| argument == "--after-setup") {
+        arguments.push("--after-setup".to_owned());
+    }
+    arguments
+}
+
 /// Starts a new copy of this app and ends this one. Screen Recording, once granted, applies
 /// only to a newly started process.
 fn reopen() -> ! {
     let path = NSBundle::mainBundle().bundlePath().to_string();
+    let given: Vec<String> = std::env::args().skip(1).collect();
     let opened = std::process::Command::new("/usr/bin/open")
-        .args(["-n", "-a", &path, "--args", "open", "--after-setup"])
+        .args(["-n", "-a", &path, "--args"])
+        .args(reopen_arguments(&given))
         .spawn();
     if let Err(error) = opened {
         tracing::error!(%error, "could not reopen the app");
@@ -372,6 +391,7 @@ pub fn launch(options: OpenOptions) -> anyhow::Result<()> {
     }
     step_back(&app);
 
+    crate::live::show_failures_with(show_session_failure);
     if let Err(error) = crate::live::run_with_key(start, api_key) {
         tracing::error!(error = format!("{error:#}"), "the session could not start");
         come_forward(mtm, &app);
@@ -380,9 +400,101 @@ pub fn launch(options: OpenOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What the person reads when a running session ends with a failure.
+pub fn failure_text(reason: &str) -> String {
+    format!(
+        "The session ended: {reason}.\n\nCheck the internet connection and that the API key may use the Realtime API, then open OpenSkyDrive again. The log is in ~/Library/Logs/OpenSkyDrive."
+    )
+}
+
+/// Has a separate copy of this app show why the session ended. The failing process then
+/// ends at once, as it would from a terminal, so nothing keeps listening or acting behind
+/// the dialog. The reason goes as an argument: no shell is involved.
+fn show_session_failure(reason: String) {
+    let started = std::env::current_exe()
+        .and_then(|app| std::process::Command::new(app).args(["failure-dialog", "--", &reason]).spawn());
+    if let Err(error) = started {
+        tracing::error!(%error, "could not show why the session ended");
+    }
+}
+
+/// Shows why a session ended, until the person clicks Quit. Run by the copy that
+/// [`show_session_failure`] starts.
+///
+/// # Errors
+/// Returns an error when not on the main thread.
+pub fn show_failure_dialog(reason: &str) -> anyhow::Result<()> {
+    let mtm = MainThreadMarker::new().context("the dialog must be shown on the main thread")?;
+    let app = NSApplication::sharedApplication(mtm);
+    come_forward(mtm, &app);
+    alert(mtm, "OpenSkyDrive stopped", &failure_text(reason), &["Quit"]).runModal();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn strings(arguments: &[&str]) -> Vec<String> {
+        arguments.iter().map(|argument| (*argument).to_owned()).collect()
+    }
+
+    #[test]
+    fn reopen_keeps_the_start_options() {
+        let given =
+            strings(&["open", "--keychain-service", "com.example.key", "--voice", "cedar", "--no-cursor"]);
+        assert_eq!(
+            reopen_arguments(&given),
+            strings(&[
+                "open",
+                "--keychain-service",
+                "com.example.key",
+                "--voice",
+                "cedar",
+                "--no-cursor",
+                "--after-setup"
+            ])
+        );
+    }
+
+    #[test]
+    fn reopen_from_a_bare_launch_or_setup_opens_with_defaults() {
+        assert_eq!(reopen_arguments(&[]), strings(&["open", "--after-setup"]));
+        assert_eq!(reopen_arguments(&strings(&["setup"])), strings(&["open", "--after-setup"]));
+        // Finder can pass a process serial number argument on older systems.
+        assert_eq!(reopen_arguments(&strings(&["-psn_0_12345"])), strings(&["open", "--after-setup"]));
+    }
+
+    #[test]
+    fn reopen_keeps_the_options_scripts_osd_puts_before_open() {
+        let given = strings(&["--working-dir", "/p", "--launch-id", "abc", "open", "--voice", "cedar"]);
+        assert_eq!(
+            reopen_arguments(&given),
+            strings(&[
+                "--working-dir",
+                "/p",
+                "--launch-id",
+                "abc",
+                "open",
+                "--voice",
+                "cedar",
+                "--after-setup"
+            ])
+        );
+    }
+
+    #[test]
+    fn reopen_marks_once_and_does_not_ask_for_the_key_again() {
+        let given = strings(&["open", "--ask-for-key", "--after-setup", "--model", "m"]);
+        assert_eq!(reopen_arguments(&given), strings(&["open", "--after-setup", "--model", "m"]));
+    }
+
+    #[test]
+    fn the_failure_text_names_the_reason_and_the_log() {
+        let text = failure_text("the service closed the connection");
+        assert!(text.contains("the service closed the connection."));
+        assert!(text.contains("Logs/OpenSkyDrive"));
+    }
 
     const READY: Readiness =
         Readiness { can_control: true, can_capture: true, microphone: MicrophoneAccess::Granted };
