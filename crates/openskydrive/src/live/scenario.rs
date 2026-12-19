@@ -80,6 +80,8 @@ impl Harness {
             cancel: Arc::new(AtomicBool::new(false)),
             task: std::sync::Mutex::new(osd_engine::task_desk::TaskDesk::default()),
             started: std::time::Instant::now(),
+            is_menu_open: AtomicBool::new(false),
+            menu_seen: AtomicU64::new(0),
         });
         let (work, work_queue) = mpsc::channel();
         let (signals, signal_queue) = mpsc::channel();
@@ -203,6 +205,7 @@ pub(super) fn interruption() -> Vec<Step> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status_item::TaskShown;
 
     fn command(call_id: &str, text: &str) -> Step {
         event(EngineEvent::CommandLine { call_id: call_id.to_owned(), line: text.to_owned() })
@@ -711,7 +714,7 @@ mod tests {
     }
 
     fn is_nudge_that_it_is_paused(work: &Work) -> bool {
-        matches!(work, Work::Nudge(text) if text.contains("paused"))
+        matches!(work, Work::Tell { text, .. } if text.contains("paused"))
     }
 
     /// A ready session in which the model planned a task with two steps, and its reply ended.
@@ -1073,5 +1076,378 @@ mod tests {
             Step::Send(Signal::TaskCheck),
             Step::Quiet,
         ]);
+    }
+
+    fn is_tell_that_it_is_stopped(work: &Work) -> bool {
+        matches!(work, Work::Tell { text, .. } if text.contains("stopped the task"))
+    }
+
+    fn is_tell_that_the_person_took_over(work: &Work) -> bool {
+        matches!(work, Work::Tell { text, .. } if text.contains("you have the Mac"))
+    }
+
+    /// The person takes over a running task: the assistant is interrupted, told why, and
+    /// says so in a reply that asks for nothing.
+    fn taken_over() -> Vec<Step> {
+        let mut steps = then(
+            vec![Step::Send(Signal::TakenOver { at: Duration::ZERO })],
+            then(
+                interruption(),
+                vec![Step::WorkWhere("the text about the takeover", is_tell_that_the_person_took_over)],
+            ),
+        );
+        steps.extend(idle_reply());
+        steps
+    }
+
+    fn is_tell_that_it_is_paused_by_word(work: &Work) -> bool {
+        matches!(work, Work::Tell { text, .. } if text.contains("Paused"))
+    }
+
+    fn user_text(item_id: &str, text: &str) -> Step {
+        event(EngineEvent::UserText { item_id: item_id.to_owned(), text: text.to_owned() })
+    }
+
+    /// The person says `text` while the model is busy with a reply: the sound pauses it first.
+    fn said_while_busy(text: &str) -> Vec<Step> {
+        vec![
+            event(EngineEvent::ResponseStarted { is_cancelled: false }),
+            event(EngineEvent::SpeechStarted),
+            Step::Check("paused", |shared| shared.is_held.load(Ordering::SeqCst)),
+            event(EngineEvent::SpeechStopped { item_id: "i1".to_owned() }),
+            user_text("i1", text),
+        ]
+    }
+
+    /// The model asks the person a question and waits: nothing is expected and nothing runs.
+    fn question_to_the_person() -> Vec<Step> {
+        vec![
+            event(EngineEvent::ResponseStarted { is_cancelled: false }),
+            event(EngineEvent::AssistantText("Which one do you mean?".to_owned())),
+            reply_done("completed"),
+            Step::Check("no reply is awaited", |shared| !shared.is_reply_expected.load(Ordering::SeqCst)),
+            Step::Quiet,
+        ]
+    }
+
+    /// The person says `text` while the model is idle: the gate looks at the screen and asks
+    /// for a reply as soon as the sound stops.
+    fn said_while_idle(text: &str) -> Vec<Step> {
+        vec![
+            event(EngineEvent::SpeechStarted),
+            Step::Work(Work::Picture),
+            event(EngineEvent::SpeechStopped { item_id: "i1".to_owned() }),
+            Step::Work(Work::Reply),
+            user_text("i1", text),
+        ]
+    }
+
+    /// What a task word does to the model: the reply is cancelled, held input is let go, a
+    /// fresh picture is taken, and the model is told what happened.
+    fn then_told(check: fn(&Work) -> bool, what: &'static str) -> Vec<Step> {
+        then(
+            vec![Step::Input(EngineInput::Cancel), Step::LetGo, Step::Work(Work::Picture)],
+            vec![Step::WorkWhere(what, check)],
+        )
+    }
+
+    #[test]
+    fn stop_while_busy_ends_the_task_cancels_the_reply_and_tells_the_model() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        harness.play(said_while_busy("Stop."));
+        harness.play(then_told(is_tell_that_it_is_stopped, "the text that says the task was stopped"));
+        harness.play(vec![
+            Step::Check("the task has ended", |shared| !shared.task().is_open()),
+            Step::Check("a reply is awaited", |shared| shared.is_reply_expected.load(Ordering::SeqCst)),
+            Step::Check("nothing is held", |shared| !shared.is_held.load(Ordering::SeqCst)),
+            Step::Quiet,
+        ]);
+        // The model's confirmation is an idle reply: nothing nudges a task that ended.
+        harness.play(then(idle_reply(), vec![Step::Quiet]));
+    }
+
+    #[test]
+    fn stop_while_idle_ends_a_paused_task_cancels_the_reply_and_tells_the_model() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        // The person took over the keyboard, which interrupted the assistant: it is idle.
+        harness.play(taken_over());
+        harness.play(said_while_idle("Stop."));
+        harness.play(then_told(is_tell_that_it_is_stopped, "the text that says the task was stopped"));
+        harness.play(vec![Step::Check("the task has ended", |shared| !shared.task().is_open()), Step::Quiet]);
+        harness.play(then(idle_reply(), vec![Step::Quiet]));
+    }
+
+    #[test]
+    fn a_word_after_a_question_of_the_model_goes_to_the_model_not_to_the_shortcut() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        harness.play(question_to_the_person());
+        harness.play(said_while_idle("Cancel."));
+        harness.play(vec![
+            Step::Check("the task is still open, waiting for the answer", |shared| {
+                shared.task().is_open() && shared.task().is_paused()
+            }),
+            Step::Quiet,
+        ]);
+    }
+
+    #[test]
+    fn a_stopped_task_word_is_matched_with_polite_words_around_it() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        harness.play(said_while_busy("Okay, please stop the task now."));
+        harness.play(then_told(is_tell_that_it_is_stopped, "the text that says the task was stopped"));
+        harness.play(vec![Step::Check("the task has ended", |shared| !shared.task().is_open())]);
+    }
+
+    #[test]
+    fn pause_holds_the_task_and_tells_the_model_to_say_paused() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        harness.play(said_while_busy("Pause."));
+        harness.play(then_told(is_tell_that_it_is_paused_by_word, "the text that says to say Paused"));
+        harness.play(vec![
+            Step::Check("the task is paused and still open", |shared| {
+                let desk = shared.task();
+                desk.is_open() && desk.is_paused() && !desk.is_running()
+            }),
+            Step::Quiet,
+        ]);
+        // The model says "Paused": a spoken reply that is not a question does not nudge.
+        harness.play(vec![
+            event(EngineEvent::ResponseStarted { is_cancelled: false }),
+            event(EngineEvent::AssistantText("Paused.".to_owned())),
+            reply_done("completed"),
+            Step::Quiet,
+        ]);
+    }
+
+    #[test]
+    fn continue_after_pause_resumes_and_reminds_the_model_when_no_reply_is_on_its_way() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        harness.play(said_while_busy("Pause."));
+        harness.play(then_told(is_tell_that_it_is_paused_by_word, "the text that says to say Paused"));
+        harness.play(then(idle_reply(), vec![Step::Quiet]));
+        // The words arrive with no sound before them, so no reply was asked for.
+        harness.play(vec![user_text("i2", "Continue.")]);
+        harness.play(vec![
+            // The word was for the app: it leaves the conversation.
+            Step::Input(EngineInput::Discard("i2".to_owned())),
+            Step::WorkWhere("a reminder to carry on", is_nudge_to_carry_on),
+            Step::Check("the task runs again", |shared| shared.task().is_running()),
+            Step::Check("a reply is awaited", |shared| shared.is_reply_expected.load(Ordering::SeqCst)),
+            Step::Quiet,
+        ]);
+    }
+
+    #[test]
+    fn continue_while_a_reply_is_active_resumes_without_a_reminder() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        harness.play(said_while_busy("Pause."));
+        harness.play(then_told(is_tell_that_it_is_paused_by_word, "the text that says to say Paused"));
+        harness.play(vec![
+            event(EngineEvent::ResponseStarted { is_cancelled: false }),
+            user_text("i2", "Continue."),
+            // Said over a reply: it is answered once that reply ends.
+            Step::Input(EngineInput::Reply),
+            Step::Check("the task runs again", |shared| shared.task().is_running()),
+            Step::Quiet,
+        ]);
+    }
+
+    #[test]
+    fn a_click_on_the_menu_bar_menu_is_not_taking_over() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        harness.play(vec![
+            Step::Check("the menu opens", |shared| {
+                shared.on_menu_shown(true);
+                true
+            }),
+            Step::Send(Signal::TakenOver { at: Duration::ZERO }),
+            Step::Quiet,
+            Step::Check("the task still runs", |shared| shared.task().is_running()),
+        ]);
+    }
+
+    #[test]
+    fn a_task_word_inside_a_longer_request_goes_through_the_normal_gate() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        harness.play(said_while_busy("Stop the music and open Spotify."));
+        harness.play(then(interruption(), vec![Step::Work(Work::Reply)]));
+        harness.play(vec![
+            Step::Check("the task was not stopped", |shared| shared.task().is_open()),
+            Step::Quiet,
+        ]);
+    }
+
+    #[test]
+    fn a_task_word_with_no_open_task_is_an_ordinary_request() {
+        let mut harness = Harness::start(&[]);
+        harness.play(busy_session());
+        harness.play(vec![
+            event(EngineEvent::SpeechStarted),
+            event(EngineEvent::SpeechStopped { item_id: "i1".to_owned() }),
+            user_text("i1", "Stop."),
+        ]);
+        harness.play(then(interruption(), vec![Step::Work(Work::Reply)]));
+        harness.play(vec![Step::Quiet]);
+    }
+
+    #[test]
+    fn a_task_word_after_the_task_ended_is_an_ordinary_request() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        harness
+            .play(then(vec![Step::Send(Signal::TaskStop)], then_told(is_tell_that_it_is_stopped, "stopped")));
+        harness.play(then(idle_reply(), vec![Step::Quiet]));
+        // Idle, so the word is a plain request: a reply was asked for and no news is told.
+        harness.play(said_while_idle("Stop."));
+        harness.play(vec![Step::Quiet]);
+    }
+
+    #[test]
+    fn taking_over_pauses_a_running_task_so_no_idle_reply_nudges_it() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        // Taking over also interrupts the assistant, which says why it went quiet.
+        harness.play(taken_over());
+        harness.play(vec![Step::Check("the task is paused and still open", |shared| {
+            let desk = shared.task();
+            desk.is_open() && desk.is_paused()
+        })]);
+        harness.play(then(idle_reply(), vec![Step::Quiet]));
+    }
+
+    #[test]
+    fn taking_over_with_no_task_does_nothing() {
+        Harness::start(&[]).play(vec![
+            event(EngineEvent::Ready),
+            Step::Work(Work::Picture),
+            Step::Send(Signal::TakenOver { at: Duration::ZERO }),
+            Step::Quiet,
+        ]);
+    }
+
+    #[test]
+    fn a_step_call_does_not_resume_a_task_the_person_took_over_but_continue_does() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        harness.play(taken_over());
+        harness.play(vec![Step::Check("paused", |shared| shared.task().is_paused())]);
+        harness.play(vec![
+            event(EngineEvent::ResponseStarted { is_cancelled: false }),
+            task_call("t2", "step", Some(r#"{"number":1,"state":"doing"}"#)),
+            Step::InputWhere("step answered, and told to wait", |input| {
+                matches!(input, EngineInput::CallResult { report, .. }
+                    if report.starts_with("Step 1 is doing") && report.contains("do nothing for it"))
+            }),
+            Step::Check("the task still waits", |shared| shared.task().is_paused()),
+            reply_done("completed"),
+        ]);
+        harness.play(then(idle_reply(), vec![Step::Quiet]));
+        harness.play(vec![
+            user_text("i2", "Continue."),
+            Step::WorkWhere("a reminder to carry on", |work| matches!(work, Work::Nudge(_))),
+            Step::Check("the task runs again", |shared| shared.task().is_running()),
+        ]);
+    }
+
+    #[test]
+    fn the_menu_toggle_pauses_a_running_task_then_resumes_it() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        harness.play(vec![Step::Send(Signal::TaskToggle(TaskShown::Running))]);
+        harness.play(then_told(is_tell_that_it_is_paused_by_word, "the text that says to say Paused"));
+        harness.play(vec![Step::Check("the task is paused", |shared| shared.task().is_paused())]);
+        // The model answers the news, then the person picks Resume.
+        harness.play(then(idle_reply(), vec![Step::Quiet]));
+        harness.play(vec![
+            Step::Send(Signal::TaskToggle(TaskShown::Paused)),
+            Step::WorkWhere("a reminder to carry on", is_nudge_to_carry_on),
+            Step::Check("the task runs again", |shared| shared.task().is_running()),
+        ]);
+    }
+
+    #[test]
+    fn the_menu_toggle_on_a_running_label_holds_a_task_the_person_took_over() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        harness.play(taken_over());
+        harness.play(vec![
+            Step::Check("paused", |shared| shared.task().is_paused()),
+            Step::Send(Signal::TaskToggle(TaskShown::Running)),
+        ]);
+        harness.play(then_told(is_tell_that_it_is_paused_by_word, "the text that says to say Paused"));
+        harness.play(vec![
+            Step::Check("the task is held, not resumed", |shared| {
+                let desk = shared.task();
+                desk.is_paused() && !desk.is_running()
+            }),
+            Step::Quiet,
+        ]);
+    }
+
+    #[test]
+    fn the_menu_toggle_with_no_task_does_nothing() {
+        Harness::start(&[]).play(vec![
+            event(EngineEvent::Ready),
+            Step::Work(Work::Picture),
+            Step::Send(Signal::TaskToggle(TaskShown::None)),
+            Step::Quiet,
+        ]);
+    }
+
+    #[test]
+    fn the_menu_stop_ends_an_open_task_and_tells_the_model() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        harness.play(vec![Step::Send(Signal::TaskStop)]);
+        harness.play(then_told(is_tell_that_it_is_stopped, "the text that says the task was stopped"));
+        harness.play(vec![Step::Check("the task has ended", |shared| !shared.task().is_open())]);
+    }
+
+    #[test]
+    fn the_menu_stop_also_ends_a_paused_task() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        harness.play(taken_over());
+        harness.play(vec![Step::Check("paused", |s| s.task().is_paused()), Step::Send(Signal::TaskStop)]);
+        harness.play(then_told(is_tell_that_it_is_stopped, "the text that says the task was stopped"));
+        harness.play(vec![Step::Check("the task has ended", |shared| !shared.task().is_open())]);
+    }
+
+    #[test]
+    fn the_menu_stop_with_no_open_task_does_nothing() {
+        Harness::start(&[]).play(vec![
+            event(EngineEvent::Ready),
+            Step::Work(Work::Picture),
+            Step::Send(Signal::TaskStop),
+            Step::Quiet,
+        ]);
+    }
+
+    #[test]
+    fn the_tell_for_a_stuck_pause_is_queued_for_the_worker_not_dropped() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        for _ in 0..2 {
+            harness.play(then(
+                idle_reply(),
+                vec![Step::WorkWhere("a reminder to carry on", is_nudge_to_carry_on)],
+            ));
+        }
+        harness.play(then(
+            idle_reply(),
+            vec![
+                Step::WorkWhere("the news that the task is paused", is_nudge_that_it_is_paused),
+                Step::Check("a reply is awaited", |shared| shared.is_reply_expected.load(Ordering::SeqCst)),
+            ],
+        ));
     }
 }

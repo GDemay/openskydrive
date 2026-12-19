@@ -15,6 +15,10 @@ the version and date.
   gets up to two reminders, then the task pauses. A repeating task waits for its next
   round on the Mac. Esc Esc, sleep and the person's own words stop or pause it, and a
   task lasts at most two hours by the clock (#88).
+- Stop, pause and carry on with a long task by voice ("stop", "pause", "continue"), at once and
+  without waiting for the model, or from the menu bar (Pause Task, Resume Task, Stop Task).
+  Typing or clicking while the assistant acts takes the Mac back and pauses the task; a task the
+  person paused is resumed only by them.
 
 ### Changed
 - **A livelier cursor:** at rest the wing hovers, breathes and drifts a little. A long
