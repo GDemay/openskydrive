@@ -202,7 +202,8 @@ pub enum ServerEvent {
 /// Reads one message from the service. Returns `None` when it is not valid JSON.
 pub fn parse_server_event(text: &str) -> Option<ServerEvent> {
     let value: Value = serde_json::from_str(text).ok()?;
-    let string = |pointer: &str| value.pointer(pointer).and_then(Value::as_str).map(str::to_owned);
+    let str_at = |pointer: &str| value.pointer(pointer).and_then(Value::as_str);
+    let string = |pointer: &str| str_at(pointer).map(str::to_owned);
     let event = match value.get("type").and_then(Value::as_str)? {
         "session.created" => ServerEvent::SessionCreated,
         "session.updated" => ServerEvent::SessionUpdated,
@@ -215,14 +216,14 @@ pub fn parse_server_event(text: &str) -> Option<ServerEvent> {
             text: string("/transcript").unwrap_or_default(),
         },
         "response.created" => ServerEvent::ResponseCreated,
-        "response.output_audio.delta" => match string("/delta").and_then(|delta| decode_audio(&delta)) {
+        "response.output_audio.delta" => match str_at("/delta").and_then(decode_audio) {
             Some(samples) => ServerEvent::AudioDelta(samples),
             None => ServerEvent::Other,
         },
         "response.output_audio_transcript.delta" => {
             ServerEvent::TranscriptDelta(string("/delta").unwrap_or_default())
         }
-        "response.output_item.added" if string("/item/type").as_deref() == Some("function_call") => {
+        "response.output_item.added" if str_at("/item/type") == Some("function_call") => {
             match (string("/item/id"), string("/item/call_id")) {
                 (Some(item_id), Some(call_id)) => ServerEvent::CallStarted {
                     item_id,
@@ -344,5 +345,13 @@ mod tests {
             parse_server_event(done),
             Some(ServerEvent::ResponseDone { status: "cancelled".to_owned() })
         );
+    }
+
+    #[test]
+    fn non_function_output_items_and_missing_audio_deltas_are_other() {
+        let item = r#"{"type":"response.output_item.added","item":{"type":"message","id":"i1"}}"#;
+        assert_eq!(parse_server_event(item), Some(ServerEvent::Other));
+        let delta = r#"{"type":"response.output_audio.delta","delta":null}"#;
+        assert_eq!(parse_server_event(delta), Some(ServerEvent::Other));
     }
 }
