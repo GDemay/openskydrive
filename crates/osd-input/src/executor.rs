@@ -145,7 +145,7 @@ impl<S: EventSink> Executor<S> {
             Command::Hotkey(name) => self.hotkey(name),
             Command::Sleep { milliseconds } => {
                 self.pause(Duration::from_millis(*milliseconds));
-                Ok(())
+                self.check_cancelled()
             }
             Command::Open(_)
             | Command::Window(_)
@@ -1426,5 +1426,13 @@ mod tests {
                 "{command}: unexpected button press after cancel"
             );
         }
+    }
+
+    #[test]
+    fn cancelling_during_sleep_returns_cancelled_early() {
+        let mut executor = cancelling_executor(0);
+        let result = executor.execute(&parse_line("sleep 200").expect("valid"));
+        assert_eq!(result, Err(InputError::Cancelled));
+        assert_eq!(executor.sink().inner.paused, PAUSE_SLICE);
     }
 }
