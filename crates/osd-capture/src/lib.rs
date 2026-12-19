@@ -174,6 +174,8 @@ pub const ZOOM_FACTOR: f64 = 3.0;
 /// The part of a `width` x `height` picture shown when zooming in on `(x, y)`: one
 /// [`ZOOM_FACTOR`]th of each side, centred on the point and moved to stay inside the picture.
 pub fn zoom_region(x: f64, y: f64, width: f64, height: f64) -> Region {
+    let width = if width.is_finite() { width.max(0.0) } else { 0.0 };
+    let height = if height.is_finite() { height.max(0.0) } else { 0.0 };
     let (region_width, region_height) = (width / ZOOM_FACTOR, height / ZOOM_FACTOR);
     // A point that is not a number is read as the picture's centre; an infinite one is
     // clamped to the nearest edge like any other point outside the picture.
@@ -684,6 +686,17 @@ mod tests {
         let region = zoom_region(0.0, 0.0, -30.0, -30.0);
         assert_eq!(region.left, 0.0);
         assert_eq!(region.top, 0.0);
+    }
+
+    #[test]
+    fn negative_and_non_finite_picture_sizes_produce_valid_zero_regions() {
+        let zero = Region { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 };
+        for (width, height) in [(-30.0, -30.0), (f64::NAN, f64::INFINITY), (f64::NEG_INFINITY, f64::NAN)] {
+            assert_eq!(zoom_region(10.0, 20.0, width, height), zero);
+        }
+        let partial = zoom_region(100.0, 150.0, -10.0, 300.0);
+        assert_eq!((partial.left, partial.right), (0.0, 0.0));
+        assert!(partial.top >= 0.0 && partial.bottom <= 300.0 && partial.top <= partial.bottom);
     }
 
     #[test]
