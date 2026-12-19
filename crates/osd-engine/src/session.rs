@@ -245,7 +245,7 @@ impl Session {
                 }
                 None => (Vec::new(), Vec::new()),
             },
-            ServerEvent::ResponseDone { status } => {
+            ServerEvent::ResponseDone { status, usage } => {
                 self.is_response_active = false;
                 // Calls cut off by a cancelled reply will never complete; tell the app so it can
                 // release anything their commands were holding.
@@ -261,6 +261,9 @@ impl Session {
                 let is_owed =
                     std::mem::take(&mut self.is_reply_owed) && (status != "cancelled" || is_owed_to_person);
                 let messages = if is_owed { self.request_reply() } else { Vec::new() };
+                if let Some(usage) = usage {
+                    events.push(EngineEvent::Usage(usage));
+                }
                 events.push(EngineEvent::ResponseDone {
                     status,
                     is_followup_requested: self.is_reply_requested,
@@ -334,7 +337,11 @@ mod tests {
     }
 
     fn fresh_session() -> Session {
-        Session::new(SessionSettings { instructions: "x".to_owned(), voice: "marin".to_owned() })
+        Session::new(SessionSettings {
+            instructions: "x".to_owned(),
+            voice: "marin".to_owned(),
+            is_text_only: false,
+        })
     }
 
     fn types(messages: &[Value]) -> Vec<&str> {
@@ -657,7 +664,11 @@ mod reply_tests {
     }
 
     fn fresh_session() -> Session {
-        Session::new(SessionSettings { instructions: "x".to_owned(), voice: "marin".to_owned() })
+        Session::new(SessionSettings {
+            instructions: "x".to_owned(),
+            voice: "marin".to_owned(),
+            is_text_only: false,
+        })
     }
 
     fn types(messages: &[Value]) -> Vec<&str> {
@@ -1330,5 +1341,37 @@ mod reply_tests {
         let messages = session.outgoing(EngineInput::Remind("again".to_owned()));
         assert_eq!(types(&messages), vec!["conversation.item.create"]);
         assert!(session.is_reply_owed && !session.is_reply_owed_to_person);
+    }
+
+    #[test]
+    fn token_usage_is_reported_just_before_the_reply_is_done() {
+        let mut session = fresh_session();
+        let done = r#"{"type":"response.done","response":{"status":"completed","usage":{"input_tokens":120,"output_tokens":30}}}"#;
+        let (_, events) = session.incoming(done);
+        assert_eq!(
+            events,
+            vec![
+                EngineEvent::Usage(protocol::Usage { input: 120, output: 30 }),
+                EngineEvent::ResponseDone { status: "completed".to_owned(), is_followup_requested: false },
+            ]
+        );
+    }
+
+    #[test]
+    fn no_usage_event_is_sent_when_the_reply_carries_none_or_part_of_it() {
+        for done in [
+            r#"{"type":"response.done","response":{"status":"completed"}}"#,
+            r#"{"type":"response.done","response":{"status":"completed","usage":{"input_tokens":5}}}"#,
+        ] {
+            let mut session = fresh_session();
+            let (_, events) = session.incoming(done);
+            assert_eq!(
+                events,
+                vec![EngineEvent::ResponseDone {
+                    status: "completed".to_owned(),
+                    is_followup_requested: false
+                }]
+            );
+        }
     }
 }

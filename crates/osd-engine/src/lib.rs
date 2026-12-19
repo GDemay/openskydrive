@@ -141,6 +141,8 @@ pub enum EngineEvent {
     },
     /// The service reported a problem. The session continues.
     Error(String),
+    /// The tokens a reply used, just before its [`EngineEvent::ResponseDone`].
+    Usage(protocol::Usage),
 }
 
 /// Why a session ended abnormally.
