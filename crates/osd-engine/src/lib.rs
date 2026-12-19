@@ -11,6 +11,7 @@ pub mod locate;
 pub mod protocol;
 pub mod realtime;
 pub mod session;
+pub mod task;
 pub mod update;
 pub mod wake;
 pub mod wake_cache;
