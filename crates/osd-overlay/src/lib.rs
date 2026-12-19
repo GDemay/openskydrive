@@ -88,6 +88,19 @@ mod handle {
             Self::on_main(move |overlay| overlay.set_cursor_mood(mood));
         }
 
+        /// Shows how loud the person (while listening) or the assistant (while speaking)
+        /// is, from 0 to 1. Meant to be called about 30 times a second.
+        pub fn set_cursor_level(&self, level: f64) {
+            Self::on_main(move |overlay| overlay.set_cursor_level(level));
+        }
+
+        /// Shows an arc around the agent cursor that fills as `done` of `total` steps are
+        /// finished; `None`, or no steps, takes it away.
+        pub fn set_cursor_progress(&self, steps: Option<(u32, u32)>) {
+            let done = steps.and_then(|(done, total)| crate::cursor::progress_fraction(done, total));
+            Self::on_main(move |overlay| overlay.set_cursor_progress(done));
+        }
+
         /// Turns the agent cursor on or off. Drawings are not affected.
         pub fn set_cursor_enabled(&self, is_enabled: bool) {
             Self::on_main(move |overlay| overlay.set_cursor_enabled(is_enabled));

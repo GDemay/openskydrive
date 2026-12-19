@@ -15,6 +15,10 @@ the version and date.
   the target and settles on it, leaving a glowing trail. A click presses the wing flat
   and lets it spring back, with a second ring following the first. With "Reduce motion"
   turned on in macOS, all of this is left out (#83).
+- **Cursor moods that follow the voice:** one mood's signs now fade into the next. While
+  listening the ring and the wing swell with the person's voice, and while speaking the
+  waves swell with the assistant's. The thinking orbit has a comet tail, and an arc around
+  the wing can show how many steps of a task are done (#84).
 
 ### Fixed
 - **Audio:** a speaker that reports a rate of 0 no longer loses queued speech, the

@@ -112,6 +112,8 @@ struct Shared {
     is_replying: AtomicBool,
     /// True from the start of a sound in the microphone until it ends. Kept for the cursor.
     is_person_speaking: AtomicBool,
+    /// How loud the microphone last was, from 0 to 1, as the bits of an `f32`.
+    microphone_level: AtomicU32,
     /// True while a position is being looked up. Kept for the cursor.
     is_looking: AtomicBool,
     /// True while the assistant waits for its name (`--wake-word`): nothing from the
@@ -247,6 +249,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         is_reply_expected: AtomicBool::new(false),
         is_replying: AtomicBool::new(false),
         is_person_speaking: AtomicBool::new(false),
+        microphone_level: AtomicU32::new(0),
         is_looking: AtomicBool::new(false),
         is_asleep: AtomicBool::new(false),
         inputs,
@@ -434,7 +437,10 @@ fn start_audio(
     let mute_slot: Arc<Mutex<Option<osd_audio::Playback>>> = Arc::new(Mutex::new(None));
     let slot = Arc::clone(&mute_slot);
     let inputs = shared.inputs.clone();
+    let levels = Arc::clone(shared);
     let audio = osd_audio::start(SAMPLE_RATE, should_cancel_echo, move |samples| {
+        let level = osd_audio::loudness_pcm16(&samples);
+        levels.microphone_level.store(level.to_bits(), Ordering::Relaxed);
         let is_speaking = slot.lock().ok().and_then(|slot| slot.as_ref().map(osd_audio::Playback::is_active));
         let samples = if is_speaking == Some(true) { vec![0; samples.len()] } else { samples };
         if let Some(route) = &wake_listener {
@@ -500,14 +506,18 @@ fn start_key_monitor(
     }
 }
 
-/// How often the cursor's mood is brought up to date.
-const MOOD_INTERVAL: Duration = Duration::from_millis(60);
+/// How often the cursor's mood and voice level are brought up to date: about 30 times a
+/// second, so the level moves with the syllables.
+const MOOD_INTERVAL: Duration = Duration::from_millis(33);
+/// The smallest change of level worth sending to the overlay.
+const LEVEL_STEP: f64 = 0.02;
 
 /// Keeps the cursor showing what the assistant is doing: listening as soon as the person is
 /// heard, otherwise looking, acting, speaking, thinking or idle.
 fn spawn_cursor_mood(overlay: OverlayHandle, shared: Arc<Shared>, playback: Option<osd_audio::Playback>) {
     std::thread::spawn(move || {
         let mut shown = Mood::default();
+        let (mut level, mut sent_level) = (0.0, 0.0);
         loop {
             std::thread::sleep(MOOD_INTERVAL);
             let mood = Mood::from_signals(MoodSignals {
@@ -522,6 +532,16 @@ fn spawn_cursor_mood(overlay: OverlayHandle, shared: Arc<Shared>, playback: Opti
             if mood != shown {
                 shown = mood;
                 overlay.set_cursor_mood(mood);
+            }
+            let heard = match mood {
+                Mood::Listening => f32::from_bits(shared.microphone_level.load(Ordering::Relaxed)),
+                Mood::Speaking => playback.as_ref().map_or(0.0, osd_audio::Playback::level),
+                _ => 0.0,
+            };
+            level = osd_overlay::cursor::follow_level(level, f64::from(heard));
+            if (level - sent_level).abs() >= LEVEL_STEP || (level == 0.0 && sent_level != 0.0) {
+                sent_level = level;
+                overlay.set_cursor_level(level);
             }
         }
     });
