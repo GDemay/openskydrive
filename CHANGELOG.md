@@ -10,6 +10,7 @@ the version and date.
 ## [Unreleased]
 
 ### Added
+- Added apps through MCP (opt-in): `start --mcp-config FILE` starts the MCP servers a JSON file names, such as a Playwright browser that runs on its own, and offers the model only the tools the file lists. A call whose words read as risky, or to a tool the file marks `ask_first`, waits for a click on the confirmation chip. What a tool returns is marked as content, never instructions. Example: `examples/mcp-playwright.json`.
 - **Approval before risky steps:** a click on a control that pays, buys, orders, enrolls,
   subscribes, sends, deletes, transfers or donates, and the send and delete key
   combinations, first show an Allow / Don't chip at the top of the screen. The same goes

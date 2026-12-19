@@ -20,7 +20,13 @@ struct OpenCall {
     call_id: String,
     is_ours: bool,
     lines: LineStream,
+    /// For an added tool, its name and the arguments so far; `None` for `act` or a tool
+    /// nobody offered.
+    added: Option<(String, String)>,
 }
+
+/// Longest arguments kept for an added tool's call; past this the call is refused.
+const MAX_ADDED_ARGUMENTS: usize = 64 * 1024;
 
 /// Protocol state for one connection.
 #[derive(Debug)]
@@ -155,14 +161,29 @@ impl Session {
             ServerEvent::AudioDelta(samples) => (Vec::new(), vec![EngineEvent::Audio(samples)]),
             ServerEvent::TranscriptDelta(text) => (Vec::new(), vec![EngineEvent::AssistantText(text)]),
             ServerEvent::CallStarted { item_id, call_id, name } => {
-                let call = OpenCall { call_id, is_ours: name == TOOL_NAME, lines: LineStream::default() };
+                let is_added = self.settings.tools.iter().any(|tool| tool.name == name);
+                let call = OpenCall {
+                    call_id,
+                    is_ours: name == TOOL_NAME,
+                    lines: LineStream::default(),
+                    added: is_added.then(|| (name, String::new())),
+                };
                 self.open_calls.insert(item_id, call);
                 (Vec::new(), Vec::new())
             }
             ServerEvent::CallArgumentsDelta { item_id, delta } => {
-                let Some(call) = self.open_calls.get_mut(&item_id).filter(|call| call.is_ours) else {
+                let Some(call) = self.open_calls.get_mut(&item_id) else {
                     return (Vec::new(), Vec::new());
                 };
+                if let Some((_, arguments)) = call.added.as_mut() {
+                    // Too long to be real arguments; one character past the cap marks it.
+                    let room = (MAX_ADDED_ARGUMENTS + 1).saturating_sub(arguments.len());
+                    arguments.extend(delta.chars().take(room));
+                    return (Vec::new(), Vec::new());
+                }
+                if !call.is_ours {
+                    return (Vec::new(), Vec::new());
+                }
                 let call_id = call.call_id.clone();
                 let events = call
                     .lines
@@ -177,6 +198,16 @@ impl Session {
                     let is_complete = call.lines.is_done();
                     self.awaiting_results.insert(call.call_id.clone());
                     (Vec::new(), vec![EngineEvent::CallFinished { call_id: call.call_id, is_complete }])
+                }
+                Some(OpenCall { call_id, added: Some((name, arguments)), .. }) => {
+                    if arguments.len() > MAX_ADDED_ARGUMENTS {
+                        let mut messages =
+                            vec![protocol::call_output(&call_id, "The arguments were too long.")];
+                        messages.extend(self.request_reply());
+                        return (messages, Vec::new());
+                    }
+                    self.awaiting_results.insert(call_id.clone());
+                    (Vec::new(), vec![EngineEvent::ToolCall { call_id, name, arguments }])
                 }
                 Some(call) => {
                     // An unknown tool still needs an answer, or the model waits forever.
@@ -275,7 +306,11 @@ mod tests {
     }
 
     fn fresh_session() -> Session {
-        Session::new(SessionSettings { instructions: "x".to_owned(), voice: "marin".to_owned() })
+        Session::new(SessionSettings {
+            instructions: "x".to_owned(),
+            voice: "marin".to_owned(),
+            tools: Vec::new(),
+        })
     }
 
     fn types(messages: &[Value]) -> Vec<&str> {
@@ -464,6 +499,142 @@ mod tests {
         assert!(events.is_empty());
     }
 
+    fn session_with_added_tool() -> Session {
+        let tool = protocol::ToolSpec {
+            name: "web__open".to_owned(),
+            description: "Opens a page".to_owned(),
+            parameters: serde_json::json!({"type": "object"}),
+        };
+        Session::new(SessionSettings {
+            instructions: "x".to_owned(),
+            voice: "marin".to_owned(),
+            tools: vec![tool],
+        })
+    }
+
+    #[test]
+    fn an_added_tools_call_is_handed_to_the_app_whole_and_awaits_its_result() {
+        let mut session = session_with_added_tool();
+        session.incoming(r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"i7","call_id":"c7","name":"web__open"}}"#);
+        for part in ["{\"url\":", "\"https://example.com\"}"] {
+            assert!(session.incoming(&delta("i7", part)).1.is_empty());
+        }
+        let (messages, events) =
+            session.incoming(r#"{"type":"response.function_call_arguments.done","item_id":"i7"}"#);
+        assert!(messages.is_empty());
+        assert_eq!(
+            events,
+            vec![EngineEvent::ToolCall {
+                call_id: "c7".to_owned(),
+                name: "web__open".to_owned(),
+                arguments: r#"{"url":"https://example.com"}"#.to_owned(),
+            }]
+        );
+        assert!(session.is_busy(), "the call awaits its result");
+        let result = EngineInput::CallResult {
+            call_id: "c7".to_owned(),
+            report: "done".to_owned(),
+            picture: None,
+            zoom: None,
+            should_reply: true,
+        };
+        assert_eq!(types(&session.outgoing(result)), vec!["conversation.item.create", "response.create"]);
+    }
+
+    #[test]
+    fn overlong_arguments_for_an_added_tool_are_refused_without_the_app() {
+        let mut session = session_with_added_tool();
+        session.incoming(r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"i7","call_id":"c7","name":"web__open"}}"#);
+        session.incoming(&delta("i7", &"x".repeat(MAX_ADDED_ARGUMENTS + 10)));
+        let (messages, events) =
+            session.incoming(r#"{"type":"response.function_call_arguments.done","item_id":"i7"}"#);
+        assert!(events.is_empty());
+        assert_eq!(types(&messages), vec!["conversation.item.create", "response.create"]);
+    }
+
+    const ADDED_CALL_STARTED: &str = r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"i7","call_id":"c7","name":"web__open"}}"#;
+
+    #[test]
+    fn a_cancelled_reply_drops_an_added_tools_unfinished_call_without_aborting_it() {
+        let mut session = session_with_added_tool();
+        session.incoming(r#"{"type":"response.created"}"#);
+        session.incoming(ADDED_CALL_STARTED);
+        session.incoming(&delta("i7", "{\"url\":"));
+        let (_, events) = session.incoming(r#"{"type":"response.done","response":{"status":"cancelled"}}"#);
+        assert_eq!(
+            events,
+            vec![EngineEvent::ResponseDone { status: "cancelled".to_owned(), is_followup_requested: false }]
+        );
+        // The late end of its arguments must not start the tool.
+        let (messages, events) = session.incoming(&done("i7"));
+        assert!(messages.is_empty() && events.is_empty());
+        assert!(!session.is_busy());
+    }
+
+    #[test]
+    fn an_added_tool_call_with_no_arguments_is_handed_over_with_empty_text() {
+        let mut session = session_with_added_tool();
+        session.incoming(ADDED_CALL_STARTED);
+        let (_, events) = session.incoming(&done("i7"));
+        assert_eq!(
+            events,
+            vec![EngineEvent::ToolCall {
+                call_id: "c7".to_owned(),
+                name: "web__open".to_owned(),
+                arguments: String::new()
+            }]
+        );
+    }
+
+    #[test]
+    fn arguments_exactly_at_the_cap_are_accepted_and_one_more_is_refused() {
+        let mut session = session_with_added_tool();
+        session.incoming(ADDED_CALL_STARTED);
+        session.incoming(&delta("i7", &"x".repeat(MAX_ADDED_ARGUMENTS)));
+        let (_, events) = session.incoming(&done("i7"));
+        assert!(
+            matches!(&events[..], [EngineEvent::ToolCall { arguments, .. }] if arguments.len() == MAX_ADDED_ARGUMENTS)
+        );
+        session.incoming(r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"i8","call_id":"c8","name":"web__open"}}"#);
+        session.incoming(&delta("i8", &"x".repeat(MAX_ADDED_ARGUMENTS + 1)));
+        let (messages, events) = session.incoming(&done("i8"));
+        assert!(events.is_empty());
+        assert_eq!(types(&messages), vec!["conversation.item.create", "response.create"]);
+    }
+
+    #[test]
+    fn the_cap_counts_characters_across_many_small_deltas() {
+        let mut session = session_with_added_tool();
+        session.incoming(ADDED_CALL_STARTED);
+        for _ in 0..(MAX_ADDED_ARGUMENTS / 1024 + 5) {
+            session.incoming(&delta("i7", &"y".repeat(1024)));
+        }
+        let (messages, events) = session.incoming(&done("i7"));
+        assert!(events.is_empty());
+        assert_eq!(types(&messages), vec!["conversation.item.create", "response.create"]);
+    }
+
+    #[test]
+    fn a_tool_named_like_an_added_one_but_not_offered_is_never_handed_to_the_app() {
+        let mut session = session_with_added_tool();
+        session.incoming(r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"i5","call_id":"c5","name":"web__delete"}}"#);
+        session.incoming(&delta("i5", "{}"));
+        let (messages, events) = session.incoming(&done("i5"));
+        assert!(events.is_empty());
+        assert_eq!(types(&messages), vec!["conversation.item.create", "response.create"]);
+    }
+
+    #[test]
+    fn an_added_call_and_an_act_call_cut_off_together_only_abort_the_act_call() {
+        let mut session = session_with_added_tool();
+        session.incoming(r#"{"type":"response.created"}"#);
+        session.incoming(CALL_STARTED);
+        session.incoming(ADDED_CALL_STARTED);
+        let (_, events) = session.incoming(r#"{"type":"response.done","response":{"status":"cancelled"}}"#);
+        assert_eq!(events.len(), 2);
+        assert!(events.contains(&EngineEvent::CallAborted { call_id: "c1".to_owned() }));
+    }
+
     #[test]
     fn errors_and_noise_do_not_break_the_session() {
         let mut session = session();
@@ -598,7 +769,11 @@ mod reply_tests {
     }
 
     fn fresh_session() -> Session {
-        Session::new(SessionSettings { instructions: "x".to_owned(), voice: "marin".to_owned() })
+        Session::new(SessionSettings {
+            instructions: "x".to_owned(),
+            voice: "marin".to_owned(),
+            tools: Vec::new(),
+        })
     }
 
     fn types(messages: &[Value]) -> Vec<&str> {

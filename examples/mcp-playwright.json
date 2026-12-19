@@ -1,0 +1,20 @@
+{
+  "servers": [
+    {
+      "name": "playwright",
+      "command": "/opt/homebrew/bin/npx",
+      "args": ["-y", "@playwright/mcp@0.0.88", "--isolated", "--headless"],
+      "tools": [
+        "browser_navigate",
+        "browser_navigate_back",
+        "browser_snapshot",
+        "browser_click",
+        "browser_type",
+        "browser_press_key",
+        "browser_wait_for",
+        "browser_close"
+      ],
+      "ask_first": ["browser_type"]
+    }
+  ]
+}

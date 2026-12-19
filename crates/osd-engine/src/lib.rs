@@ -121,6 +121,16 @@ pub enum EngineEvent {
     },
     /// The service reported a problem. The session continues.
     Error(String),
+    /// The model called a tool an added app offers (see `SessionSettings::tools`). Answer
+    /// with [`EngineInput::CallResult`] for `call_id`.
+    ToolCall {
+        /// The call's id.
+        call_id: String,
+        /// The tool's name, as offered.
+        name: String,
+        /// Its arguments, a JSON text as the model wrote it.
+        arguments: String,
+    },
 }
 
 /// Why a session ended abnormally.
