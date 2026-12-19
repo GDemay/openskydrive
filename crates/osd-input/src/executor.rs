@@ -148,6 +148,7 @@ impl<S: EventSink> Executor<S> {
                 self.check_cancelled()
             }
             Command::Open(_)
+            | Command::Wait { .. }
             | Command::Window(_)
             | Command::Find(_)
             | Command::Aimed { .. }

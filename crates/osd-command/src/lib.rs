@@ -37,7 +37,21 @@ pub enum WindowAction {
     Close,
 }
 
-pub use parse::{MAX_KEY_PRESSES, MAX_TARGETS, ParseError, parse_batch, parse_line};
+pub use parse::{MAX_KEY_PRESSES, MAX_TARGETS, MAX_WAIT_TEXT_CHARS, ParseError, parse_batch, parse_line};
+
+/// What a `wait` line waits for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WaitCondition {
+    /// Until the picture changes, or only the part between two corners when given.
+    Changed {
+        /// Top-left and bottom-right corners, in picture pixels; `None` watches all of it.
+        region: Option<(Point, Point)>,
+    },
+    /// Until the picture stops changing.
+    Still,
+    /// Until this text shows in the front window, as Accessibility reads it.
+    Text(String),
+}
 
 /// A point in picture pixels, origin top-left.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -179,6 +193,14 @@ pub enum Command {
     Sleep {
         /// Pause length in milliseconds.
         milliseconds: u64,
+    },
+    /// Wait until something happens on the screen, at most `up_to_milliseconds`. Not
+    /// happening in that time fails the line, so the rest of the batch does not run.
+    Wait {
+        /// What is waited for.
+        condition: WaitCondition,
+        /// The longest wait in milliseconds.
+        up_to_milliseconds: u64,
     },
     /// Bring an app to the front by name, starting it if it is not running.
     Open(String),

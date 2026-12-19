@@ -251,6 +251,17 @@ pub fn refuse_protected_window(places: &[ScreenPoint]) -> Result<(), InputError>
     Ok(())
 }
 
+/// The text the front window shows (titles and values, typed fields left out), for `wait
+/// for`. Refuses protected apps like [`inspect_text`].
+pub fn shown_text() -> anyhow::Result<String> {
+    refuse_protected_app()?;
+    let snapshot = osd_inspect::macos::snapshot_frontmost()?;
+    if crate::batch::is_protected_app(snapshot.bundle_id.as_deref()) {
+        return Err(InputError::ProtectedApp(snapshot.app_name).into());
+    }
+    Ok(osd_inspect::shown_text(&snapshot.root))
+}
+
 /// The frontmost app's interface as a text outline, with frames in picture pixels.
 ///
 /// # Errors
@@ -341,6 +352,11 @@ impl Worker {
         if matches!(command, Command::Find(_) | Command::Aimed { .. }) {
             return Err(InputError::Other(
                 "finding things by description needs a live session; it is not available in run".to_owned(),
+            ));
+        }
+        if matches!(command, Command::Wait { .. }) {
+            return Err(InputError::Other(
+                "waiting for the screen needs a live session; it is not available in run".to_owned(),
             ));
         }
         self.show_cursor_target(command);
