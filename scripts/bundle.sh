@@ -13,7 +13,15 @@
 set -euo pipefail
 
 profile="${1:-debug}"
+case "$profile" in
+    debug|release) ;;
+    *)
+        echo "Usage: scripts/bundle.sh [debug|release]" >&2
+        exit 1
+        ;;
+esac
 root="$(cd "$(dirname "$0")/.." && pwd)"
+target_dir="${CARGO_TARGET_DIR:-$root/target}"
 app="$root/target/OpenSkyDrive.app"
 
 binary="${OSD_BINARY:-}"
@@ -23,7 +31,7 @@ if [ -z "$binary" ]; then
     else
         cargo build --manifest-path "$root/Cargo.toml" -p openskydrive
     fi
-    binary="$root/target/$profile/openskydrive"
+    binary="${target_dir%/}/$profile/openskydrive"
 fi
 
 # Start clean, so nothing from an earlier build stays inside the signed bundle.
