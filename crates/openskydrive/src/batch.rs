@@ -16,6 +16,12 @@ pub const PERSON_TYPED: &str = "the user pressed a key, so the remaining command
 pub const CUT_OFF: &str =
     "the commands text was cut off or contained an invalid escape, so the lines after this point were lost";
 
+/// True when a failure reason says the person or the session stopped the line, rather than
+/// the line itself going wrong.
+pub fn is_interruption(reason: &str) -> bool {
+    [MOUSE_MOVED, INTERRUPTED, PERSON_TYPED].contains(&reason)
+}
+
 /// A command line as it may appear in logs: typed text is replaced by its length, because
 /// it can be something private the person dictated.
 pub fn loggable(line: &str) -> String {
@@ -36,6 +42,10 @@ pub fn loggable(line: &str) -> String {
                 format!("wait for <{} characters> up to {up_to_milliseconds}", text.chars().count())
             }
             Ok(Command::Aimed { .. }) => without_description(trimmed),
+            // The path and query of an address can be private.
+            Ok(Command::OpenAddress(address)) => {
+                format!("open {}", osd_command::web_address::loggable_address(&address))
+            }
             Ok(_) => trimmed.to_owned(),
         },
     }
@@ -331,6 +341,43 @@ pub fn is_app_in_front(wanted_bundle_id: &str, front_bundle_id: Option<&str>) ->
         && front_bundle_id.is_some_and(|front| front.eq_ignore_ascii_case(wanted_bundle_id))
 }
 
+/// Web browsers by bundle identifier: one of them in front shows the page it was just given,
+/// even when a link router is the default handler.
+const KNOWN_BROWSERS: [&str; 13] = [
+    "com.apple.Safari",
+    "com.apple.SafariTechnologyPreview",
+    "com.google.Chrome",
+    "com.google.Chrome.canary",
+    "org.chromium.Chromium",
+    "org.mozilla.firefox",
+    "company.thebrowser.Browser",
+    "com.brave.Browser",
+    "com.microsoft.edgemac",
+    "com.operasoftware.Opera",
+    "com.vivaldi.Vivaldi",
+    "app.zen-browser.zen",
+    "com.kagi.kagimacOS",
+];
+
+/// True when a web page just opened is in front: the browser that handles it, or any known
+/// browser, is frontmost, or another app than the one in front before has come forward (a
+/// link router hands the page on to a browser that is not the default handler). With none
+/// of these, the app in front may still be the old one, and lines after the open would
+/// land in it.
+pub fn is_page_in_front(browser: Option<&str>, before: Option<&str>, front: Option<&str>) -> bool {
+    let is_known_browser = |id: Option<&str>| KNOWN_BROWSERS.iter().any(|known| is_app_in_front(known, id));
+    // Any browser counts only when the handler is not a browser itself (it is not known, or
+    // it is a link router): otherwise another browser in front is not where the page went.
+    let is_browser = browser.is_some_and(|browser| is_app_in_front(browser, front))
+        || (!is_known_browser(browser) && is_known_browser(front));
+    let has_changed = match (before, front) {
+        (Some(before), Some(front)) => !before.eq_ignore_ascii_case(front),
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    is_browser || has_changed
+}
+
 /// True when the pointer is no longer where the previous command left it.
 pub fn has_pointer_drifted(expected: Option<Point>, actual: Point) -> bool {
     expected.is_some_and(|expected| (expected.x - actual.x).hypot(expected.y - actual.y) > DRIFT_TOLERANCE)
@@ -541,6 +588,49 @@ impl CallLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_is_in_front_once_its_browser_or_any_new_app_is() {
+        let safari = Some("com.apple.Safari");
+        // The browser was already in front: the page opens in place.
+        assert!(is_page_in_front(safari, safari, safari));
+        // Bundle identifiers are compared without case.
+        assert!(is_page_in_front(
+            Some("com.google.Chrome"),
+            Some("com.apple.Notes"),
+            Some("com.google.chrome")
+        ));
+        // A link router is the handler, and the browser it picks comes forward.
+        assert!(is_page_in_front(Some("net.kassett.finicky"), Some("com.apple.Notes"), safari));
+        // The handler is not known: any app coming forward will do.
+        assert!(is_page_in_front(None, Some("com.apple.Notes"), safari));
+        // A link router picked a browser that was already in front.
+        assert!(is_page_in_front(Some("net.kassett.finicky"), safari, safari));
+        assert!(is_page_in_front(None, Some("com.brave.Browser"), Some("com.brave.Browser")));
+        // The default browser is another one: Safari in front is not where the page went.
+        assert!(!is_page_in_front(Some("com.google.Chrome"), safari, safari));
+        // Nothing came forward yet.
+        assert!(!is_page_in_front(safari, Some("com.apple.Notes"), Some("com.apple.notes")));
+        assert!(!is_page_in_front(
+            Some("net.kassett.finicky"),
+            Some("com.apple.Notes"),
+            Some("com.apple.Notes")
+        ));
+        assert!(!is_page_in_front(None, Some("com.apple.Notes"), Some("com.apple.Notes")));
+        assert!(!is_page_in_front(safari, Some("com.apple.Notes"), None));
+    }
+
+    #[test]
+    fn only_the_person_or_the_session_stopping_a_line_is_an_interruption() {
+        for reason in [MOUSE_MOVED, INTERRUPTED, PERSON_TYPED] {
+            assert!(is_interruption(reason), "{reason}");
+        }
+        for reason in
+            ["no picture of the screen could be taken in 5.0 s", "the region is outside the picture", ""]
+        {
+            assert!(!is_interruption(reason), "{reason}");
+        }
+    }
 
     /// A picture half the size of a display that starts at 100,50.
     fn half_size_picture() -> PictureGeometry {
@@ -1178,5 +1268,21 @@ mod tests {
         assert!(is_hidden_from_pictures("DEV.OPENSKYDRIVE.APP"));
         assert!(!is_protected_app(Some("é")));
         assert!(!is_hidden_from_pictures("é"));
+    }
+
+    #[test]
+    fn logs_for_an_open_address_keep_only_the_scheme_and_host() {
+        let logged = loggable("open https://mail.example.com/inbox?id=1");
+        assert!(!logged.contains("inbox"), "{logged}");
+        assert!(!logged.contains("id=1"), "{logged}");
+        assert!(logged.starts_with("open https://mail.example.com"), "{logged}");
+        assert_eq!(loggable("OPEN HTTP://A.com#secret"), "open http://A.com/<7 characters>");
+    }
+
+    #[test]
+    fn logs_for_a_refused_address_do_not_quote_it() {
+        let logged = loggable("open https://user:hunter2@example.com/private");
+        assert!(!logged.contains("hunter2"), "{logged}");
+        assert!(!logged.contains("private"), "{logged}");
     }
 }

@@ -52,6 +52,15 @@ pub fn running_app(process_id: i32) -> Option<FrontmostApp> {
     })
 }
 
+/// The bundle identifier of the app that opens `address`: the default browser for its scheme
+/// (http and https can each have their own).
+pub fn default_browser_id(address: &str) -> Option<String> {
+    let page = objc2_foundation::NSURL::URLWithString(&objc2_foundation::NSString::from_str(address))?;
+    let app = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&page)?;
+    let bundle = objc2_foundation::NSBundle::bundleWithURL(&app)?;
+    bundle.bundleIdentifier().map(|id| id.to_string())
+}
+
 /// The bundle identifier of the app at `path`, read from the bundle itself.
 pub fn bundle_id_at(path: &std::path::Path) -> Option<String> {
     let path = objc2_foundation::NSString::from_str(path.to_str()?);

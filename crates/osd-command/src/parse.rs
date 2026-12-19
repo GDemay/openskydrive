@@ -2,7 +2,7 @@
 
 use crate::{
     AimedAction, Color, Command, HoldTarget, KeyChord, MouseButton, MoveTarget, Point, Shape, ShapeKind,
-    Style, WaitCondition, WindowAction, grid,
+    Style, WaitCondition, WindowAction, grid, web_address,
 };
 
 /// Longest wait a single `wait` may ask for.
@@ -399,12 +399,24 @@ const MAX_FIND_CHARS: usize = 400;
 /// Parses `open APP NAME`. Only a plain name is accepted: nothing that could be read as an
 /// option or a path, so the command can only ever name an installed app.
 fn parse_open(rest: &str) -> Result<Command, ParseError> {
+    let lowered = rest.get(..8).unwrap_or(rest).to_ascii_lowercase();
+    if lowered.starts_with("http://") || lowered.starts_with("https://") {
+        return web_address::web_address(rest).map(Command::OpenAddress).ok_or_else(|| {
+            usage(
+                "open",
+                "open https://ADDRESS opens a web page in the default browser: http or https only, no spaces, nothing before the host such as name@",
+            )
+        });
+    }
     let is_name = !rest.is_empty()
         && rest.chars().count() <= MAX_APP_NAME_CHARS
         && !rest.starts_with(['-', '.', '~'])
         && rest.chars().all(|character| !character.is_control() && !matches!(character, '/' | ':' | '\\'));
     if !is_name {
-        return Err(usage("open", "open APP NAME, for example open Safari"));
+        return Err(usage(
+            "open",
+            "open APP NAME, for example open Safari, or open https://ADDRESS for a web page",
+        ));
     }
     Ok(Command::Open(rest.to_owned()))
 }
@@ -1850,5 +1862,69 @@ mod tests {
             parse("grid abcdefghijklmnop 100,50 900,850 8x8"),
             grid_command("abcdefghijklmnop", 8, 8, false)
         );
+    }
+
+    #[test]
+    fn open_with_an_address_gives_an_open_address_command() {
+        assert_eq!(
+            parse("open https://duckduckgo.com"),
+            Command::OpenAddress("https://duckduckgo.com".to_owned())
+        );
+        assert_eq!(parse("open http://a.com/x?y=1"), Command::OpenAddress("http://a.com/x?y=1".to_owned()));
+    }
+
+    #[test]
+    fn open_address_ignores_the_case_of_the_verb_and_scheme() {
+        assert_eq!(parse("OPEN HTTPS://X.COM"), Command::OpenAddress("https://X.COM".to_owned()));
+        assert_eq!(parse("  open   hTTp://x.com  "), Command::OpenAddress("http://x.com".to_owned()));
+    }
+
+    #[test]
+    fn open_with_a_bad_address_is_a_usage_error_that_mentions_https() {
+        for line in [
+            "open https://bad host",
+            "open https://",
+            "open http://user@x.com",
+            "open https://x.com\\y",
+            "open HTTP://[::1]/",
+        ] {
+            match parse_line(line) {
+                Err(ParseError::Usage { command: "open", usage }) => {
+                    assert!(usage.contains("https"), "{line}: {usage}");
+                }
+                other => panic!("`{line}` should be an open usage error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn open_with_an_app_name_is_still_an_app() {
+        assert_eq!(parse("open Safari"), Command::Open("Safari".to_owned()));
+        assert_eq!(parse("open httpserver"), Command::Open("httpserver".to_owned()));
+        assert_eq!(parse("open http"), Command::Open("http".to_owned()));
+        assert_eq!(parse("open https"), Command::Open("https".to_owned()));
+        assert_eq!(parse("open Http Client"), Command::Open("Http Client".to_owned()));
+    }
+
+    #[test]
+    fn open_with_a_scheme_but_no_slashes_is_a_usage_error() {
+        // The name rules refuse a colon, so a short `http:` is not an app.
+        for line in ["open http:", "open https:", "open https:/x.com", "open https:x.com"] {
+            assert!(is_usage_error(line, "open"), "{line}");
+        }
+    }
+
+    #[test]
+    fn open_does_not_split_a_multibyte_character_while_looking_for_a_scheme() {
+        assert_eq!(
+            parse("open \u{c9}\u{c9}\u{c9}\u{c9}\u{c9}"),
+            Command::Open("\u{c9}\u{c9}\u{c9}\u{c9}\u{c9}".to_owned())
+        );
+        assert!(is_usage_error("open https://\u{e9}.com", "open"));
+    }
+
+    #[test]
+    fn open_with_no_argument_is_a_usage_error() {
+        assert!(is_usage_error("open", "open"));
     }
 }
