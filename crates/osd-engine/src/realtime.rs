@@ -111,7 +111,9 @@ pub async fn run_session(
     inputs: &mut UnboundedReceiver<EngineInput>,
     on_event: &mut (dyn FnMut(EngineEvent) -> bool + Send),
 ) -> Result<SessionEnd, EngineError> {
-    if !config.model.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')) {
+    if config.model.is_empty()
+        || !config.model.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+    {
         return Err(EngineError::Connection("the model name has unexpected characters".to_owned()));
     }
     let mut request = format!("{ENDPOINT}?model={}", config.model)
@@ -393,5 +395,18 @@ mod tests {
         };
         let (end, ()) = tokio::join!(drive, close_after_first_poll);
         assert_eq!(end.ok(), Some(SessionEnd::InputsClosed));
+    }
+
+    #[tokio::test]
+    async fn empty_model_is_rejected_before_connecting() {
+        let config = RealtimeConfig {
+            api_key: ApiKey::new("sk-test"),
+            model: String::new(),
+            settings: settings(),
+            max_session: None,
+        };
+        let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = run_session(config, &mut rx, &mut |_| true).await;
+        assert!(matches!(outcome, Err(EngineError::Connection(ref msg)) if msg.contains("model")));
     }
 }
