@@ -169,12 +169,14 @@ impl LocalSpeech {
     /// it at a pause, and after [`SpeechEvent::Final`] or [`SpeechEvent::Ended`].
     pub fn restart(&self) -> u64 {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let generation = Arc::clone(&self.generation);
+        // Advance the generation before ending the old recognition, matching `Drop`, so a
+        // callback fired while the old task stops is ignored instead of looking live.
+        let mine = generation.fetch_add(1, Ordering::SeqCst) + 1;
         // The old recognition is ended before the new one begins.
         inner.session = None;
         let began = audio_time(self.fed.load(Ordering::SeqCst), self.rate);
         let on_event = Arc::clone(&self.on_event);
-        let generation = Arc::clone(&self.generation);
-        let mine = generation.fetch_add(1, Ordering::SeqCst) + 1;
         let handler = RcBlock::new(move |result: *mut SFSpeechRecognitionResult, error: *mut NSError| {
             if generation.load(Ordering::SeqCst) != mine {
                 return;
