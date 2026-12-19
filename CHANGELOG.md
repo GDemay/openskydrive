@@ -57,10 +57,43 @@ Nothing has been released yet. This is what the first release, 0.1.0, will conta
 - **Install and release scripts:** the installer no longer skips the permission reset after an
   update, release signatures carry the secure timestamp notarisation needs, and the release
   workflow's checkout is pinned to a commit (#30).
+- **A cancelled click or drag** no longer presses the mouse button down (#38, thanks @GDemay).
+- **No unwanted reply after an error:** a reply owed to the person is cleared once an error
+  sends it, so a later cancel does not start another one (#39, thanks @GDemay).
+- **Safer updates:** the installer copies the new app in full before replacing the old one,
+  and puts the old one back if the swap fails (#40, thanks @GDemay).
+- **No crash on odd screen sizes:** the screen-change check guards its size arithmetic
+  against overflow (#41, thanks @GDemay).
+- **Window commands cannot hang on a frozen app:** they use the same Accessibility timeout
+  as `inspect` (#42, thanks @GDemay).
+- **Wake word restarts:** callbacks from the recognition being replaced are ignored, so
+  they cannot pass for the new one (#43, thanks @GDemay).
+- **Microphone check before audio is connected:** a missing or invalid microphone rate is
+  caught before the voice output is wired up (#44, thanks @GDemay).
+- **Emoji in typed text:** a broken surrogate before an emoji no longer loses the emoji
+  (#45, thanks @GDemay).
+- **Restricted API keys:** a key that may not list models is no longer called wrong at
+  setup; only an answer naming the key as invalid refuses it (#32).
+- **Commands that meant something else:** `press down 3` is refused instead of pressing
+  down and then the 3 key (the count needs its x: `press down x3`), and `click on 640,400`
+  is refused instead of sending the picture away to look for the text "640,400" (#33).
+- **Aiming by description:** a click after a `find` in the same call is refused instead of
+  landing on a guess (drawings may still follow it); a pause of more than half a second
+  after a lookup drops the positions it found; refusals turn lookups off only when they
+  come in a row; and a picture is not sent once the person has spoken (#34).
+- **Opened from Finder, the app no longer vanishes when the session fails:** a dialog says
+  why (no connection, a key without Realtime access, the display changed), and Reopen in
+  the permissions dialog keeps the start options (#35).
 
 ### Security
 - **No typed text in `run` failure logs:** the text of a failed command is no longer
   logged (#29, thanks @GDemay).
+- **Fewer private details in the session log:** descriptions in `find` and `click on`
+  lines, the lookup results, failure reasons and unknown commands are logged by length,
+  and a refused key is no longer quoted from the lookup service (#34).
+- **`run` checks for a protected app before every key of a row,** as `start` does, so a
+  password manager that comes to the front partway through gets none of the remaining
+  keys (#36).
 
 ### Internal
 - **Groundwork for the wake word, not switched on yet:** a sound-alike phrase matcher
@@ -68,3 +101,5 @@ Nothing has been released yet. This is what the first release, 0.1.0, will conta
   recognition (#20), and the asleep and awake states (#21).
 - **Readme demo:** GIFs and a demo video (#5, #9).
 - **Automatic labels:** pull requests are labelled by area and branch (#22).
+- **The wake-word thread** no longer keeps its listener alive for good, and stops once it
+  is gone (#37, thanks @GDemay).
