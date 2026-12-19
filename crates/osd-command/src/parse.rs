@@ -2,8 +2,15 @@
 
 use crate::{
     AimedAction, Color, Command, HoldTarget, KeyChord, MouseButton, MoveTarget, Point, Shape, ShapeKind,
-    Style, WindowAction,
+    Style, WaitCondition, WindowAction,
 };
+
+/// Longest wait a single `wait` may ask for.
+const MAX_WAIT_MILLISECONDS: u64 = 30_000;
+/// Wait used when `up to` is not given.
+const DEFAULT_WAIT_MILLISECONDS: u64 = 5_000;
+/// Most characters of text a `wait for` may look for.
+pub const MAX_WAIT_TEXT_CHARS: usize = 200;
 
 /// Longest pause a single `sleep` may request, so a bad command cannot stall a session.
 const MAX_SLEEP_MILLISECONDS: u64 = 60_000;
@@ -81,6 +88,7 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
         "release" => no_arguments(rest, Command::Release, "release", "release"),
         "hotkey" => parse_hotkey(rest),
         "sleep" => parse_sleep(rest),
+        "wait" => parse_wait(rest),
         "open" => parse_open(rest),
         "window" => parse_window(rest),
         "find" => parse_find(rest),
@@ -442,6 +450,60 @@ fn parse_sleep(rest: &str) -> Result<Command, ParseError> {
     }
 }
 
+fn parse_wait(rest: &str) -> Result<Command, ParseError> {
+    const USAGE: &str = "wait until changed [X1,Y1,X2,Y2] [up to MS], wait until still [up to MS], or wait for \"TEXT\" [up to MS]; MS is at most 30000 and 5000 when left out";
+    let error = || usage("wait", USAGE);
+    // The text is cut out first, so its own words are never read as options.
+    let (head, text) = match rest.find(['"', '“']) {
+        Some(start) => {
+            let quote_length = rest[start..].chars().next().map_or(1, char::len_utf8);
+            let inside = &rest[start + quote_length..];
+            let end = inside.find(['"', '”']).ok_or_else(error)?;
+            let closing_length = inside[end..].chars().next().map_or(1, char::len_utf8);
+            let tail = &inside[end + closing_length..];
+            (format!("{} {}", &rest[..start], tail), Some(inside[..end].trim()))
+        }
+        None => (rest.to_owned(), None),
+    };
+    let lowered = head.to_ascii_lowercase();
+    let mut tokens: Vec<&str> = lowered.split_whitespace().collect();
+    let up_to_milliseconds = match tokens.as_slice() {
+        [.., "up", "to", amount] => {
+            let amount =
+                amount.parse::<u64>().ok().filter(|amount| (1..=MAX_WAIT_MILLISECONDS).contains(amount));
+            let amount = amount.ok_or_else(error)?;
+            tokens.truncate(tokens.len() - 3);
+            amount
+        }
+        _ => DEFAULT_WAIT_MILLISECONDS,
+    };
+    let condition = match (tokens.as_slice(), text) {
+        (["for"], Some(text)) => {
+            if text.is_empty()
+                || text.chars().count() > MAX_WAIT_TEXT_CHARS
+                || text.chars().any(char::is_control)
+            {
+                return Err(error());
+            }
+            WaitCondition::Text(text.to_owned())
+        }
+        (["until", "changed"], None) => WaitCondition::Changed { region: None },
+        (["until", "changed", corners], None) => match parse_numbers(corners).as_deref() {
+            Some([left, top, right, bottom])
+                if *left >= 0.0 && *top >= 0.0 && right > left && bottom > top =>
+            {
+                WaitCondition::Changed {
+                    region: Some((Point::new(*left, *top), Point::new(*right, *bottom))),
+                }
+            }
+            _ => return Err(error()),
+        },
+        (["until", "still"], None) => WaitCondition::Still,
+        _ => return Err(error()),
+    };
+    Ok(Command::Wait { condition, up_to_milliseconds })
+}
+
 fn parse_clear(rest: &str) -> Result<Command, ParseError> {
     if rest.is_empty() {
         return Ok(Command::Clear { id: None });
@@ -592,6 +654,225 @@ mod tests {
 
     fn is_usage_error(line: &str, command: &str) -> bool {
         matches!(parse_line(line), Err(ParseError::Usage { command: name, .. }) if name == command)
+    }
+
+    fn wait(condition: WaitCondition, up_to_milliseconds: u64) -> Command {
+        Command::Wait { condition, up_to_milliseconds }
+    }
+
+    #[test]
+    fn wait_lines_name_what_they_wait_for_and_for_how_long() {
+        assert_eq!(parse("wait until changed"), wait(WaitCondition::Changed { region: None }, 5000));
+        assert_eq!(
+            parse("wait until changed 10,20,300,400 up to 3000"),
+            wait(
+                WaitCondition::Changed { region: Some((Point::new(10.0, 20.0), Point::new(300.0, 400.0))) },
+                3000
+            )
+        );
+        assert_eq!(parse("Wait Until Still up to 800"), wait(WaitCondition::Still, 800));
+        assert_eq!(parse("wait for \"Results\""), wait(WaitCondition::Text("Results".to_owned()), 5000));
+        assert_eq!(
+            parse("wait for “Up To Date” up to 30000"),
+            wait(WaitCondition::Text("Up To Date".to_owned()), 30000),
+            "words inside the text are not options, and curly quotes work"
+        );
+    }
+
+    #[test]
+    fn wait_lines_that_cannot_be_read_say_how_to_write_them() {
+        for line in [
+            "wait",
+            "wait until",
+            "wait until soon",
+            "wait until still 10,10,20,20",
+            "wait until changed 10,10,5,20",
+            "wait until changed 10,10,20",
+            "wait until changed up to 0",
+            "wait until changed up to 30001",
+            "wait until still up to",
+            "wait for Results",
+            "wait for \"\"",
+            "wait for \"unclosed",
+            "wait until \"Results\"",
+            "wait for \"a\" \"b\" extra",
+        ] {
+            assert!(is_usage_error(line, "wait"), "{line}");
+        }
+        let long = format!("wait for \"{}\"", "a".repeat(MAX_WAIT_TEXT_CHARS + 1));
+        assert!(is_usage_error(&long, "wait"));
+    }
+
+    fn text_wait(text: &str, up_to_milliseconds: u64) -> Command {
+        wait(WaitCondition::Text(text.to_owned()), up_to_milliseconds)
+    }
+
+    #[test]
+    fn wait_lines_ignore_the_case_of_every_word_but_keep_the_case_of_the_text() {
+        assert_eq!(parse("WAIT FOR \"X\" UP TO 10"), text_wait("X", 10));
+        assert_eq!(parse("Wait For \"Mixed Case\" Up To 7"), text_wait("Mixed Case", 7));
+        assert_eq!(
+            parse("WAIT UNTIL CHANGED 1,2,3,4 UP TO 9"),
+            wait(WaitCondition::Changed { region: Some((Point::new(1.0, 2.0), Point::new(3.0, 4.0))) }, 9)
+        );
+    }
+
+    #[test]
+    fn wait_lines_accept_tabs_and_extra_spaces_between_words() {
+        assert_eq!(parse("wait\tfor\t\"X\"\tup\tto\t10"), text_wait("X", 10));
+        assert_eq!(parse("   wait    until    still    up    to    20   "), wait(WaitCondition::Still, 20));
+        assert_eq!(
+            parse("wait  until \t changed  \t 1,2,3,4 \t"),
+            wait(WaitCondition::Changed { region: Some((Point::new(1.0, 2.0), Point::new(3.0, 4.0))) }, 5000)
+        );
+        assert_eq!(parse("wait for \"  padded  \""), text_wait("padded", 5000), "the text is trimmed");
+        assert_eq!(
+            parse("wait for \"two  spaces\""),
+            text_wait("two  spaces", 5000),
+            "inner spacing is kept"
+        );
+    }
+
+    #[test]
+    fn wait_regions_may_have_decimals_but_not_negatives_or_spaces_inside() {
+        assert_eq!(
+            parse("wait until changed 0.5,10.25,100.75,200.5"),
+            wait(
+                WaitCondition::Changed { region: Some((Point::new(0.5, 10.25), Point::new(100.75, 200.5))) },
+                5000
+            )
+        );
+        for line in [
+            "wait until changed -1,0,10,10",
+            "wait until changed 0,-1,10,10",
+            "wait until changed 0,0,-5,10",
+            "wait until changed -10,-10,-5,-5",
+            "wait until changed 1, 2, 3, 4",
+            "wait until changed 10,10,10,20",
+            "wait until changed 10,10,20,10",
+            "wait until changed a,b,c,d",
+            "wait until changed 1,2,3,4,5",
+            "wait until changed NaN,0,10,10",
+            "wait until changed 0,0,inf,10",
+        ] {
+            assert!(is_usage_error(line, "wait"), "{line}");
+        }
+    }
+
+    #[test]
+    fn wait_up_to_comes_last_so_it_before_the_region_is_refused() {
+        assert!(is_usage_error("wait until changed up to 100 10,10,20,20", "wait"));
+        assert!(is_usage_error("wait up to 100 until still", "wait"));
+        assert!(is_usage_error("wait until still up to 100 up to 200", "wait"));
+    }
+
+    #[test]
+    fn wait_amounts_stop_at_one_and_thirty_thousand_milliseconds() {
+        assert_eq!(parse("wait until still up to 1"), wait(WaitCondition::Still, 1));
+        assert_eq!(parse("wait until still up to 30000"), wait(WaitCondition::Still, 30000));
+        assert_eq!(
+            parse("wait until still up to 0030"),
+            wait(WaitCondition::Still, 30),
+            "leading zeros are fine"
+        );
+        for line in [
+            "wait until still up to 0",
+            "wait until still up to 30001",
+            "wait until still up to -5",
+            "wait until still up to 1.5",
+            "wait until still up to 1e3",
+            "wait until still up to soon",
+            "wait until still up to 5s",
+            "wait until still up to 99999999999999999999999",
+            "wait for \"x\" up to many",
+            "wait for \"x\" up to",
+            "wait for \"x\" up",
+            "wait for \"x\" to 10",
+        ] {
+            assert!(is_usage_error(line, "wait"), "{line}");
+        }
+    }
+
+    #[test]
+    fn wait_text_may_hold_options_words_and_apostrophes() {
+        assert_eq!(parse("wait for \"Wait up to 99\" up to 12"), text_wait("Wait up to 99", 12));
+        assert_eq!(parse("wait for \"until still\""), text_wait("until still", 5000));
+        assert_eq!(parse("wait for \"it\u{2019}s done\""), text_wait("it\u{2019}s done", 5000));
+        assert_eq!(parse("wait for \u{201c}it's done\u{201d}"), text_wait("it's done", 5000));
+        assert_eq!(
+            parse("wait for \"caf\u{e9} \u{65e5}\u{672c}\" up to 3"),
+            text_wait("caf\u{e9} \u{65e5}\u{672c}", 3)
+        );
+    }
+
+    #[test]
+    fn wait_text_with_a_quote_inside_ends_at_the_first_closing_quote() {
+        // Curly quotes inside curly quotes: the first closing quote ends the text, and what
+        // follows is left over, so the line is refused rather than read wrongly.
+        assert!(is_usage_error("wait for \u{201c}say \u{201c}hi\u{201d} now\u{201d}", "wait"));
+        // A straight quote inside curly quotes closes it too.
+        assert!(is_usage_error("wait for \u{201c}say \"hi\" now\u{201d}", "wait"));
+        // Mixed styles are paired loosely: opening curly, closing straight.
+        assert_eq!(parse("wait for \u{201c}Done\""), text_wait("Done", 5000));
+        // A different quote kind inside is plain text.
+        assert_eq!(parse("wait for \u{201c}say \u{201d}"), text_wait("say", 5000));
+        assert_eq!(parse("wait for \"a \u{201c} b\""), text_wait("a \u{201c} b", 5000));
+    }
+
+    #[test]
+    fn wait_text_stops_at_two_hundred_characters() {
+        let exactly = "a".repeat(MAX_WAIT_TEXT_CHARS);
+        assert_eq!(MAX_WAIT_TEXT_CHARS, 200);
+        assert_eq!(parse(&format!("wait for \"{exactly}\"")), text_wait(&exactly, 5000));
+        let wide = "\u{e9}".repeat(MAX_WAIT_TEXT_CHARS);
+        assert_eq!(
+            parse(&format!("wait for \"{wide}\" up to 5")),
+            text_wait(&wide, 5),
+            "counted in characters"
+        );
+        assert!(is_usage_error(&format!("wait for \"{exactly}a\""), "wait"));
+        assert!(is_usage_error(&format!("wait for \"{wide}\u{e9}\""), "wait"));
+        let padded = format!("wait for \"  {exactly}  \"");
+        assert_eq!(parse(&padded), text_wait(&exactly, 5000), "padding does not count");
+    }
+
+    #[test]
+    fn wait_text_is_refused_when_blank_or_holding_control_characters() {
+        for line in [
+            "wait for \" \"",
+            "wait for \"     \"",
+            "wait for \"\t\"",
+            "wait for \u{201c} \u{201d}",
+            "wait for \"a\u{7}b\"",
+            "wait for \"a\tb\"",
+            "wait for \"a\rb\"",
+            "wait for \"a\u{0}b\"",
+            "wait for \"a\u{1b}[31mb\"",
+            "wait for \"a\u{85}b\"",
+        ] {
+            assert!(is_usage_error(line, "wait"), "{line:?}");
+        }
+        assert_eq!(
+            parse("wait for \"a\u{a0}b\""),
+            text_wait("a\u{a0}b", 5000),
+            "a no-break space is not a control"
+        );
+    }
+
+    #[test]
+    fn wait_lines_in_a_batch_report_their_line_number() {
+        let commands = parse_batch("click 1,1\n\nwait for \"X\" up to 10\nwait until still\n")
+            .unwrap_or_else(|error| panic!("should parse: {error}"));
+        assert_eq!(commands.len(), 3);
+        assert_eq!(commands[1], text_wait("X", 10));
+        assert_eq!(commands[2], wait(WaitCondition::Still, 5000));
+        let error =
+            parse_batch("wait until still\nwait for \"X\" up to 0").expect_err("a zero time-out is refused");
+        assert!(
+            matches!(&error, ParseError::Batch { line: 2, source } if matches!(**source, ParseError::Usage { .. })),
+            "{error}"
+        );
+        assert!(parse_batch("wait for \"a\nb\"").is_err(), "text cannot span lines");
     }
 
     #[test]

@@ -9,6 +9,12 @@ the version and date.
 
 ## [Unreleased]
 
+### Added
+- **Waiting for the screen:** `wait until still`, `wait until changed` (all of it, or one
+  part) and `wait for "TEXT"` let a chain of steps go on as soon as a page has loaded or a
+  text shows, instead of a fixed `sleep` and a new call. A change or a text that does not
+  come in time stops the rest of the chain.
+
 ### Changed
 - **A livelier cursor:** at rest the wing hovers, breathes and drifts a little. A long
   flight pulls back before it takes off, stretches along its path, flies a touch past

@@ -38,7 +38,8 @@ Search on a web page, in one call:
 click on the search field of the page
 text mechanical keyboards
 press return
-sleep 1500"
+wait until still
+click on the first result's title"
     } else {
         ""
     };
@@ -76,7 +77,12 @@ Keyboard
 Other
 - `open APP NAME` brings an app to the front, for example `open Safari` or `open Visual Studio Code`.
 - `window left`, `window right`, `window maximize`, `window minimize` and `window close` arrange the frontmost window. Use them instead of clicking a window's buttons or dragging its edges.
-- `sleep MS` waits, for example `sleep 500` while something loads.
+- `sleep MS` waits, for example `sleep 500`.
+- `wait until still`, `wait until changed` and `wait for "TEXT"` wait for the screen instead of for a fixed time, at most 5000 ms unless you add `up to MS` (at most 30000).
+  - `wait until still` gives a change a moment to start, then waits until the screen rests. A screen that never rests, such as a video, ends the wait when the time is up, and the result says so.
+  - `wait until changed` waits until the screen differs from your last picture; `wait until changed X1,Y1,X2,Y2` watches only that part, from when the line starts.
+  - `wait for "TEXT"` waits until the front window shows the text; text typed into a field does not count.
+  - If a change or a text does not come in time the line fails and the rest of the call is skipped, so the lines after it can count on it.
 - `zoom X,Y` gives you an enlarged, sharper picture of the area around a point, with the result. {zoom_use} The result explains how to turn a position in the enlarged picture back into full-picture coordinates.{find}
 - `inspect` returns the frontmost app's interface as text, with each element's position. Use it to read small text or find a control exactly.
 
@@ -89,7 +95,7 @@ Drawing (visible to the user, not in your pictures)
 # Aiming
 You misjudge positions when you estimate them from the picture, so never click, drag or type at a position you guessed.
 {aiming}
-- In a browser, `press cmd+l` puts the cursor in the address bar; use it instead of clicking the bar. After a `press return` that loads a page or submits a search, add `sleep 1500` and end the call: a page that is still loading shows the old content and ignores clicks and typing. Do not press return a second time; wait and look again.
+- In a browser, `press cmd+l` puts the cursor in the address bar; use it instead of clicking the bar. After a `press return` that loads a page or submits a search, add `wait until still` (or `wait for "TEXT"` with a word the new page shows): a page that is still loading shows the old content and ignores clicks and typing. Lines that aim by description may follow in the same call, since they look at the screen afresh; otherwise end the call and look. Do not press return a second time; wait and look again.
 - To search a website, use the site's own search field on the page, not the address bar and not `cmd+f`.
 - To type into a field, aim at the text field itself, never at a button or icon beside it such as Search or a microphone.
 - The menu bar is the top 25 pixels of the picture. A window's address bar and toolbar are below it.

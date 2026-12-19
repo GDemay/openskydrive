@@ -258,6 +258,11 @@ impl ChangeDetector {
         is_same_screen(&self.last, &frame.thumbnail)
     }
 
+    /// The thumbnail of the picture the model has; empty before the first one.
+    pub fn last(&self) -> &[u8] {
+        &self.last
+    }
+
     /// Remembers `frame` as the picture the model now has.
     pub fn remember(&mut self, frame: &Frame) {
         self.last.clone_from(&frame.thumbnail);
