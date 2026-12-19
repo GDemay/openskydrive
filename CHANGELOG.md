@@ -9,6 +9,13 @@ the version and date.
 
 ## [Unreleased]
 
+### Added
+- **Tasks of several steps:** the model plans a task (`plan`), records each step
+  (`step`) and ends it (`finish`). Every result carries the task card. A silent stall
+  gets up to two reminders, then the task pauses. A repeating task waits for its next
+  round on the Mac. Esc Esc, sleep and the person's own words stop or pause it, and a
+  task lasts at most two hours by the clock (#88).
+
 ### Changed
 - **A livelier cursor:** at rest the wing hovers, breathes and drifts a little. A long
   flight pulls back before it takes off, stretches along its path, flies a touch past

@@ -2,6 +2,7 @@
 
 use crate::SAMPLE_RATE;
 use crate::instructions::TOOL_NAME;
+use crate::task_desk::{FINISH_TOOL, PLAN_TOOL, STEP_TOOL};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
@@ -18,7 +19,8 @@ pub struct SessionSettings {
 /// How sure speech detection must be before it reports speech, from 0 to 1.
 const SPEECH_THRESHOLD: f64 = 0.65;
 
-/// Configures the session: audio formats, turn detection and the one tool.
+/// Configures the session: audio formats, turn detection, the `act` tool and the task
+/// functions.
 pub fn session_update(settings: &SessionSettings) -> Value {
     let format = json!({ "type": "audio/pcm", "rate": SAMPLE_RATE });
     json!({
@@ -60,9 +62,59 @@ pub fn session_update(settings: &SessionSettings) -> Value {
                     "required": ["commands"],
                     "additionalProperties": false,
                 },
-            }],
+            }, task_tool(
+                PLAN_TOOL,
+                "Start a task of more than one step: the goal and the steps in order. Replaces any \
+                    task already running. For a task that repeats, give `until`, and optionally \
+                    `every_seconds` and `rounds`.",
+                json!({
+                    "goal": { "type": "string", "description": "What the person asked for, in a few words." },
+                    "steps": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "maxItems": crate::task::MAX_STEPS,
+                        "description": "Short steps, in order.",
+                    },
+                    "until": { "type": "string", "description": "For a repeating task: the condition that ends it." },
+                    "every_seconds": { "type": "integer", "minimum": 1, "description": "For a repeating task: the wait between rounds." },
+                    "rounds": { "type": "integer", "minimum": 1, "description": "For a repeating task: the most rounds." },
+                }),
+                &["goal", "steps"],
+            ), task_tool(
+                STEP_TOOL,
+                "Record how a step of the task went, after checking the result.",
+                json!({
+                    "number": { "type": "integer", "minimum": 1, "description": "The step's number, from 1." },
+                    "state": { "type": "string", "enum": ["doing", "done", "failed", "skipped"] },
+                    "note": { "type": "string", "description": "Optional: what was found or what went wrong, briefly." },
+                }),
+                &["number", "state"],
+            ), task_tool(
+                FINISH_TOOL,
+                "End the task once its goal is reached, or when it cannot be reached.",
+                json!({
+                    "summary": { "type": "string", "description": "The result, in a few words." },
+                }),
+                &["summary"],
+            )],
             "tool_choice": "auto",
             "parallel_tool_calls": false,
+        },
+    })
+}
+
+/// The definition of one task function.
+fn task_tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "function",
+        "name": name,
+        "description": description,
+        "parameters": {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
         },
     })
 }
@@ -293,6 +345,24 @@ mod tests {
         assert_eq!(event["session"]["tools"][0]["name"], TOOL_NAME);
         assert_eq!(event["session"]["audio"]["input"]["format"]["rate"], 24_000);
         assert_eq!(event["session"]["audio"]["output"]["voice"], "marin");
+    }
+
+    #[test]
+    fn session_update_lists_act_and_the_three_task_functions_with_closed_parameters() {
+        let settings = SessionSettings { instructions: "hi".to_owned(), voice: "marin".to_owned() };
+        let event = session_update(&settings);
+        let tools = event["session"]["tools"].as_array().expect("tools");
+        let names: Vec<&str> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
+        assert_eq!(names, vec!["act", "plan", "step", "finish"]);
+        for tool in tools {
+            assert_eq!(tool["type"], "function");
+            assert_eq!(tool["parameters"]["additionalProperties"], false, "{}", tool["name"]);
+            let properties = tool["parameters"]["properties"].as_object().expect("properties");
+            for required in tool["parameters"]["required"].as_array().expect("required") {
+                let name = required.as_str().expect("a name");
+                assert!(properties.contains_key(name), "{} requires unknown field {name}", tool["name"]);
+            }
+        }
     }
 
     #[test]
