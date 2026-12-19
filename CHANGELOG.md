@@ -57,9 +57,6 @@ Nothing has been released yet. This is what the first release, 0.1.0, will conta
 - **Install and release scripts:** the installer no longer skips the permission reset after an
   update, release signatures carry the secure timestamp notarisation needs, and the release
   workflow's checkout is pinned to a commit (#30).
-- **Commands that meant something else:** `press down 3` is refused instead of pressing
-  down and then the 3 key (the count needs its x: `press down x3`), and `click on 640,400`
-  is refused instead of sending the picture away to look for the text "640,400" (#33).
 
 ### Security
 - **No typed text in `run` failure logs:** the text of a failed command is no longer
