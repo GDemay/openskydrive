@@ -108,11 +108,13 @@ impl WakePhrase {
         let spelled = &self.spelled[phrase];
         // Two phrase words written as one ("heysky"). Only as spelled: by sound alone the
         // pair is an ordinary word far too often ("husky").
-        if self
-            .spelled
-            .get(phrase + 1)
-            .is_some_and(|next| word.spelled == spelling(&format!("{spelled}{next}")))
-        {
+        if self.spelled.get(phrase + 1).is_some_and(|next| {
+            let tail = match (spelled.chars().last(), next.chars().next()) {
+                (Some(a), Some(b)) if a == b => &next[b.len_utf8()..],
+                _ => next.as_str(),
+            };
+            word.spelled.strip_prefix(spelled.as_str()) == Some(tail)
+        }) {
             return Some(Step { heard: 1, phrase: 2, is_as_spelled: true });
         }
         // The last word with its tail ("skydrive").
@@ -396,6 +398,13 @@ mod tests {
         assert_eq!(phrase.find(&words("heyyou stop")), Some(WakeMatch { start: 0, end: 1 }));
         let phrase = WakePhrase::new("bookkeeper", &[]).expect("long enough");
         assert_eq!(phrase.find(&words("book keeper stop")), Some(WakeMatch { start: 0, end: 2 }));
+    }
+
+    #[test]
+    fn compound_wake_matches_with_and_without_shared_seam_letter() {
+        let phrase = WakePhrase::new("hey you", &[]).expect("long enough");
+        assert_eq!(phrase.find(&words("heyyou")), Some(WakeMatch { start: 0, end: 1 }));
+        assert_eq!(find("heysky"), Some(WakeMatch { start: 0, end: 1 }));
     }
 
     #[test]
