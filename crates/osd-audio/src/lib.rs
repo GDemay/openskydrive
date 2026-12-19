@@ -69,13 +69,17 @@ impl Playback {
 
     /// Queues speech for playback.
     pub fn push(&self, samples: &[i16]) {
-        let mut state = self.lock();
+        if samples.is_empty() {
+            return;
+        }
         let converted: Vec<f32> = samples.iter().map(|sample| f32::from(*sample) / 32_768.0).collect();
+        let mut state = self.lock();
         let resampled = state.resampler.process(&converted);
-        state.queue.extend(resampled);
         let limit = (self.device_rate as usize).saturating_mul(MAX_QUEUED_SECONDS);
-        let excess = state.queue.len().saturating_sub(limit);
+        let keep = &resampled[resampled.len().saturating_sub(limit)..];
+        let excess = state.queue.len().saturating_add(keep.len()).saturating_sub(limit);
         state.queue.drain(..excess);
+        state.queue.extend(keep);
     }
 
     /// Drops everything not yet played, for when the person interrupts.
@@ -373,5 +377,14 @@ mod tests {
         let mut output = [0.0_f32; 2];
         playback.fill(&mut output, 1);
         assert_eq!(output, [0.5, -0.5]);
+    }
+
+    #[test]
+    fn push_skips_empty_and_bounds_queue_at_limit() {
+        let playback = Playback::new(1, 1);
+        playback.push(&(0..200_i16).collect::<Vec<_>>());
+        playback.push(&[]);
+        assert_eq!(playback.lock().queue.len(), MAX_QUEUED_SECONDS);
+        assert_eq!(playback.lock().queue.front().copied(), Some(80.0 / 32_768.0));
     }
 }
