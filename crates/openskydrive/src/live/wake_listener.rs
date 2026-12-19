@@ -15,7 +15,7 @@ use osd_engine::wake_gate::{WakeAction, WakeGate, WakeSettings};
 use osd_engine::{EngineInput, SAMPLE_RATE};
 use osd_input::PersonKey;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 /// How much microphone audio is kept while asleep. The name is recognised a moment after it
@@ -184,8 +184,14 @@ impl WakeListener {
             is_talk_key_on,
         });
         session_log::record("wake", "asleep until the name is heard");
-        let thread_listener = Arc::clone(&listener);
-        std::thread::spawn(move || thread_listener.run(&event_queue));
+        // Hold only a weak reference: `self.speech` owns the sender for `event_queue`, so a strong
+        // reference here would keep the listener and this thread alive forever.
+        let thread_listener = Arc::downgrade(&listener);
+        std::thread::spawn(move || {
+            run_loop(thread_listener, &event_queue, TICK, RESTART_GAP, WakeListener::step, |listener| {
+                listener.speech.restart();
+            });
+        });
         Ok(listener)
     }
 
@@ -221,59 +227,43 @@ impl WakeListener {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn run(&self, events: &mpsc::Receiver<(u64, SpeechEvent)>) {
-        let mut last_restart = Instant::now();
-        loop {
-            let event = match events.recv_timeout(TICK) {
-                // An event of a recognition already replaced says nothing about the current
-                // one; acting on its end would cancel the recognition that replaced it.
-                Ok((recognition, event)) => (recognition == self.speech.recognition()).then_some(event),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            };
-            let mut should_restart = false;
-            let outcome = {
-                let mut state = self.lock();
-                let now = state.ring.heard();
-                if self.is_conversation_going_on() {
-                    state.gate.note_activity(now);
-                }
-                let action = match event {
-                    Some(SpeechEvent::Partial(heard)) => state.gate.heard(timed(heard), false, now),
-                    Some(SpeechEvent::Final(heard)) => {
-                        should_restart = true;
-                        state.gate.heard(timed(heard), true, now)
-                    }
-                    Some(SpeechEvent::Ended(reason)) => {
-                        tracing::debug!(reason, "the recogniser ended");
-                        should_restart = true;
-                        state.gate.new_utterance();
-                        None
-                    }
-                    None => None,
-                };
-                let action = action
-                    .or_else(|| {
-                        let from = state.talk_key_audio;
-                        let is_held = state.talk_key.is_held_long_enough(Instant::now());
-                        is_held
-                            .then(|| state.gate.wake_now(now))
-                            .flatten()
-                            .map(|wake| from_key_down(wake, from))
-                    })
-                    .or_else(|| state.gate.tick(now));
-                self.apply(&mut state, action)
-            };
-            self.after(outcome);
-            if should_restart {
-                let since = last_restart.elapsed();
-                if since < RESTART_GAP {
-                    std::thread::sleep(RESTART_GAP - since);
-                }
-                self.speech.restart();
-                last_restart = Instant::now();
+    fn step(&self, event: Option<(u64, SpeechEvent)>) -> bool {
+        // An event of a recognition already replaced says nothing about the current
+        // one; acting on its end would cancel the recognition that replaced it.
+        let event = event
+            .and_then(|(recognition, event)| (recognition == self.speech.recognition()).then_some(event));
+        let mut should_restart = false;
+        let outcome = {
+            let mut state = self.lock();
+            let now = state.ring.heard();
+            if self.is_conversation_going_on() {
+                state.gate.note_activity(now);
             }
-        }
+            let action = match event {
+                Some(SpeechEvent::Partial(heard)) => state.gate.heard(timed(heard), false, now),
+                Some(SpeechEvent::Final(heard)) => {
+                    should_restart = true;
+                    state.gate.heard(timed(heard), true, now)
+                }
+                Some(SpeechEvent::Ended(reason)) => {
+                    tracing::debug!(reason, "the recogniser ended");
+                    should_restart = true;
+                    state.gate.new_utterance();
+                    None
+                }
+                None => None,
+            };
+            let action = action
+                .or_else(|| {
+                    let from = state.talk_key_audio;
+                    let is_held = state.talk_key.is_held_long_enough(Instant::now());
+                    is_held.then(|| state.gate.wake_now(now)).flatten().map(|wake| from_key_down(wake, from))
+                })
+                .or_else(|| state.gate.tick(now));
+            self.apply(&mut state, action)
+        };
+        self.after(outcome);
+        should_restart
     }
 
     /// True while the assistant is answering or acting, or the person is being heard.
@@ -335,6 +325,37 @@ impl WakeListener {
         };
         if let Some(playback) = &self.playback {
             playback.push(&chime(is_waking, SAMPLE_RATE));
+        }
+    }
+}
+
+/// Drives the wake thread until `events` disconnects or `listener` is dropped.
+fn run_loop<T, E>(
+    listener: Weak<T>,
+    events: &mpsc::Receiver<E>,
+    tick: Duration,
+    restart_gap: Duration,
+    step: impl Fn(&T, Option<E>) -> bool,
+    restart: impl Fn(&T),
+) {
+    let mut last_restart = Instant::now();
+    loop {
+        let event = match events.recv_timeout(tick) {
+            Ok(event) => Some(event),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        let Some(active) = listener.upgrade() else { return };
+        let should_restart = step(&active, event);
+        drop(active);
+        if should_restart {
+            let since = last_restart.elapsed();
+            if since < restart_gap {
+                std::thread::sleep(restart_gap - since);
+            }
+            let Some(active) = listener.upgrade() else { return };
+            restart(&active);
+            last_restart = Instant::now();
         }
     }
 }
@@ -653,5 +674,88 @@ mod tests {
     /// How often the signal changes sign: higher for a higher note.
     fn crossings(samples: &[i16]) -> usize {
         samples.windows(2).filter(|pair| (pair[0] < 0) != (pair[1] < 0)).count()
+    }
+
+    struct OwnedListener {
+        events: mpsc::Sender<()>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for OwnedListener {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn dropping_the_listener_handle_releases_it_and_stops_the_loop() {
+        let (events, event_queue) = mpsc::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let listener = Arc::new(OwnedListener { events, dropped: Arc::clone(&dropped) });
+        let weak = Arc::downgrade(&listener);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        listener.events.send(()).expect("seed event");
+
+        let thread_listener = Arc::downgrade(&listener);
+        std::thread::spawn(move || {
+            run_loop(
+                thread_listener,
+                &event_queue,
+                Duration::from_secs(60),
+                Duration::ZERO,
+                |_, _| {
+                    let _ = started_tx.send(());
+                    false
+                },
+                |_| {},
+            );
+            let _ = done_tx.send(());
+        });
+
+        started_rx.recv_timeout(Duration::from_secs(5)).expect("loop started");
+        drop(listener);
+        assert!(done_rx.recv_timeout(Duration::from_secs(5)).is_ok(), "loop thread leaked");
+        assert!(dropped.load(Ordering::SeqCst), "listener was not dropped");
+        assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn dropping_the_listener_during_a_step_skips_the_pending_restart() {
+        let (events, event_queue) = mpsc::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let restarted = Arc::new(AtomicBool::new(false));
+        let listener = Arc::new(OwnedListener { events, dropped: Arc::clone(&dropped) });
+        let (in_step_tx, in_step_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        listener.events.send(()).expect("seed event");
+
+        let thread_listener = Arc::downgrade(&listener);
+        let restarted_flag = Arc::clone(&restarted);
+        std::thread::spawn(move || {
+            run_loop(
+                thread_listener,
+                &event_queue,
+                Duration::from_secs(60),
+                Duration::ZERO,
+                |_, _| {
+                    let _ = in_step_tx.send(());
+                    let _ = release_rx.recv();
+                    true
+                },
+                move |_| {
+                    restarted_flag.store(true, Ordering::SeqCst);
+                },
+            );
+            let _ = done_tx.send(());
+        });
+
+        in_step_rx.recv_timeout(Duration::from_secs(5)).expect("entered step");
+        drop(listener);
+        release_tx.send(()).expect("release step");
+        assert!(done_rx.recv_timeout(Duration::from_secs(5)).is_ok(), "loop thread did not stop");
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(!restarted.load(Ordering::SeqCst), "restart must not run after drop");
     }
 }
