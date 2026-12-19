@@ -9,7 +9,16 @@ the version and date.
 
 ## [Unreleased]
 
-Nothing has been released yet. This is what the first release, 0.1.0, will contain.
+## [0.1.0] - 2026-12-19
+
+The first release: a voice assistant that shares your Mac. It sees the screen, talks with
+you, and works the mouse and keyboard to do what you ask.
+
+### Thanks
+- **@joeVenner**, for building OpenSkyDrive and bringing it to this first release.
+- **@GDemay**, for fifteen fixes in the first days of the project (#25 to #29, #37 to #46),
+  which made the input, the connection, the audio, the wake word, the installer and the
+  logs sturdier. Thank you for finding them, and for the careful tests with each one.
 
 ### Added
 - **Live voice session** (`start`): talks with you, sees the screen, and works the
@@ -102,9 +111,10 @@ Nothing has been released yet. This is what the first release, 0.1.0, will conta
   (#17), a cache of the words heard around the phrase (#18), on-device speech
   recognition (#20), and the asleep and awake states (#21).
 - **Readme demo:** GIFs and a demo video (#5, #9).
-- **Automatic labels:** pull requests are labelled by area and branch (#22).
+- **Automatic labels:** pull requests are labelled by the area they change and by the kind
+  of change in their title, from forks too (#22, #49).
 - **The wake-word thread** no longer keeps its listener alive for good, and stops once it
   is gone (#37, thanks @GDemay).
-- **Automatic labels now work:** GitHub blocks the trigger the first labeler used on public
-  repositories, so it never ran. Pull requests, from forks too, are now labelled after a
-  small signal workflow, by changed files and by the type in the title (#49).
+
+[Unreleased]: https://github.com/OpenSkyDrive/openskydrive/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/OpenSkyDrive/openskydrive/releases/tag/v0.1.0
