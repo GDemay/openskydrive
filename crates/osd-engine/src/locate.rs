@@ -44,6 +44,20 @@ impl LocateError {
     }
 }
 
+/// The service's explanation of a refusal, as it may be logged. A refused key is answered
+/// with part of the key quoted, so the explanation of a 401 or 403 is not kept.
+pub fn refusal_reason(status: u16, body: Option<&Value>) -> String {
+    match status {
+        401 | 403 => "the key was not accepted".to_owned(),
+        _ => body
+            .and_then(|body| body["error"]["message"].as_str())
+            .unwrap_or("no reason given")
+            .chars()
+            .take(300)
+            .collect(),
+    }
+}
+
 /// Splits `find` text into its targets: parts separated by `;`, trimmed, empty ones dropped.
 /// May return more than [`MAX_TARGETS`]; the caller refuses such a request so that nothing
 /// is dropped without a word.
@@ -191,13 +205,8 @@ impl LocateClient {
             .map_err(|error| LocateError::Network(kind_of(&error)))?;
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
-            // The service's own explanation never holds the key.
-            let reason = response.body_mut().read_json::<Value>().ok();
-            let reason = reason
-                .as_ref()
-                .and_then(|body| body["error"]["message"].as_str())
-                .unwrap_or("no reason given");
-            return Err(LocateError::Refused(status, reason.chars().take(300).collect()));
+            let body = response.body_mut().read_json::<Value>().ok();
+            return Err(LocateError::Refused(status, refusal_reason(status, body.as_ref())));
         }
         let body: Value = response.body_mut().read_json().map_err(|_| LocateError::Unreadable)?;
         parse_response(&body, targets.len(), width, height)
@@ -286,6 +295,20 @@ mod tests {
     fn the_note_lists_found_and_missing_targets() {
         let note = describe(&["a".to_owned(), "b".to_owned()], &[Some((1, 2)), None]);
         assert_eq!(note, "Found \"a\" at 1,2. Not found: \"b\". ");
+    }
+
+    #[test]
+    fn a_refused_key_is_not_quoted_in_the_reason() {
+        let body = json!({ "error": { "message": "Incorrect API key provided: sk-test-*****6789." } });
+        for status in [401, 403] {
+            let reason = refusal_reason(status, Some(&body));
+            assert!(!reason.contains("sk-"), "{status}: {reason}");
+        }
+        let body = json!({ "error": { "message": "Invalid image." } });
+        assert_eq!(refusal_reason(400, Some(&body)), "Invalid image.");
+        assert_eq!(refusal_reason(400, None), "no reason given");
+        let long = json!({ "error": { "message": "é".repeat(500) } });
+        assert_eq!(refusal_reason(400, Some(&long)).chars().count(), 300);
     }
 
     #[test]
