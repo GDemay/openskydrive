@@ -57,6 +57,7 @@ pub struct Playback {
 impl Playback {
     /// Creates a queue that accepts audio at `source_rate` for a device running at `device_rate`.
     pub fn new(source_rate: u32, device_rate: u32) -> Self {
+        let device_rate = device_rate.max(1);
         let state = PlaybackState {
             queue: VecDeque::new(),
             resampler: Resampler::new(source_rate, device_rate),
@@ -72,7 +73,7 @@ impl Playback {
         let converted: Vec<f32> = samples.iter().map(|sample| f32::from(*sample) / 32_768.0).collect();
         let resampled = state.resampler.process(&converted);
         state.queue.extend(resampled);
-        let limit = self.device_rate as usize * MAX_QUEUED_SECONDS;
+        let limit = (self.device_rate as usize).saturating_mul(MAX_QUEUED_SECONDS);
         let excess = state.queue.len().saturating_sub(limit);
         state.queue.drain(..excess);
     }
@@ -363,5 +364,14 @@ mod tests {
         playback.push(&[0; 2400]);
         let queued = playback.lock().queue.len();
         assert!((4790..=4800).contains(&queued), "queued {queued}");
+    }
+
+    #[test]
+    fn a_zero_device_rate_does_not_drop_queued_audio() {
+        let playback = Playback::new(0, 0);
+        playback.push(&[16_384, -16_384]);
+        let mut output = [0.0_f32; 2];
+        playback.fill(&mut output, 1);
+        assert_eq!(output, [0.5, -0.5]);
     }
 }
