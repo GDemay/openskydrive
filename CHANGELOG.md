@@ -53,6 +53,12 @@ the version and date.
   their bundle identifier (#64, thanks @GDemay).
 
 ### Internal
+- **A task record for long tasks:** the app, not the model's memory, keeps each task's
+  goal, plan steps, latest notes, repeat rule, limits (30 minutes active, 300 calls, 3
+  failures in a row) and state, and gives a card of at most 600 characters that always
+  shows the step being worked on. Text from the model is cleaned of control and
+  invisible characters. Not used yet; the plan, step and finish functions come next
+  (#87).
 - **Scenario tests for the live session:** the conductor runs on scripted model events
   and checks what reaches the worker and the model, what is let go and how the session
   ends, with no screen, microphone, network or keyboard. 26 scenarios cover every stop
