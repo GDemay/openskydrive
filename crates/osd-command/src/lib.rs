@@ -16,6 +16,7 @@
 
 mod color;
 mod draw;
+pub mod grid;
 mod key;
 mod parse;
 
@@ -220,6 +221,13 @@ pub enum Command {
     Zoom(Point),
     /// Ask for a text snapshot of the accessibility tree.
     Inspect,
+    /// Name a grid of cells on the screen, so its cells can be used as positions.
+    Grid {
+        /// The grid's name, used as `NAME:e4`.
+        name: String,
+        /// Where it is and how it is cut.
+        grid: grid::Grid,
+    },
     /// End the current turn.
     Stop,
     /// Draw or replace an annotation on the overlay.
