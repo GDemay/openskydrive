@@ -99,10 +99,15 @@ fn write_snapshot(overlay: &OverlayHandle, path: Option<PathBuf>) {
 /// Geometry for a picture that covers the main display at the requested pixel width.
 fn picture_geometry(picture_width: Option<f64>) -> PictureGeometry {
     let bounds = CGDisplay::main().bounds();
-    let width =
-        picture_width.filter(|width| width.is_finite() && *width >= 64.0).unwrap_or(bounds.size.width);
-    let height = width * bounds.size.height / bounds.size.width;
+    let (width, height) = geometry_size(bounds.size.width, bounds.size.height, picture_width);
     main_display_geometry(width, height)
+}
+
+fn geometry_size(display_width: f64, display_height: f64, picture_width: Option<f64>) -> (f64, f64) {
+    let valid = [display_width, display_height].into_iter().all(|v| v.is_finite() && v > 0.0);
+    let (dw, dh) = if valid { (display_width, display_height) } else { (1280.0, 800.0) };
+    let width = picture_width.filter(|w| (64.0..=100_000.0).contains(w)).unwrap_or(dw);
+    (width, width * (dh / dw))
 }
 
 /// How long an opened app may take to come to the front.
@@ -520,5 +525,13 @@ mod tests {
         assert!(ok);
         assert_eq!(ran, 1);
         assert!(logged.is_empty(), "{logged}");
+    }
+
+    #[test]
+    fn geometry_size_rejects_overflowing_width_and_zero_display() {
+        let bad = [1e308, f64::INFINITY, f64::NAN, 10.0];
+        assert!(bad.into_iter().all(|w| geometry_size(1280.0, 800.0, Some(w)) == (1280.0, 800.0)));
+        assert_eq!(geometry_size(0.0, 0.0, Some(640.0)), (640.0, 400.0));
+        assert_eq!(geometry_size(1920.0, 1080.0, Some(960.0)), (960.0, 540.0));
     }
 }
