@@ -4,6 +4,7 @@
 //! click-through window on the main thread and returns an [`OverlayHandle`] that any thread can
 //! use to draw.
 
+pub mod caption;
 pub mod chip_text;
 pub mod cursor;
 mod scene;

@@ -179,6 +179,20 @@ pub fn find_reply(before_own: &Board, own: Move, changes: Changes<'_>, marked: &
             candidates.push(reply);
         }
     }
+    // When several replies fit, as when a reply could land on a square whose mark the move
+    // cleared, the one whose squares changed after the first look is the one seen happening.
+    if candidates.len() > 1 {
+        let seen_moving = |reply: &Move| {
+            squares_of(&after_own, *reply)
+                .iter()
+                .filter(|square| changes.since_first_look.contains(square))
+                .count()
+        };
+        let most = candidates.iter().map(seen_moving).max().unwrap_or_default();
+        if most > 0 {
+            candidates.retain(|reply| seen_moving(reply) == most);
+        }
+    }
     // Promotions to different pieces look alike from here; the queen is nearly always it.
     candidates.dedup_by(|second, first| first.from == second.from && first.to == second.to);
     match candidates.as_slice() {
@@ -398,6 +412,19 @@ mod tests {
         // The move's squares and the cleared marks of 1... e5 leave nothing.
         assert!(beyond_move(&board, own, &squares("g1 f3 e7 e5"), &squares("e7 e5")).is_empty());
         assert_eq!(beyond_move(&board, own, &squares("g1 f3 b8 c6"), &[]), squares("b8 c6"));
+    }
+
+    #[test]
+    fn a_reply_seen_moving_wins_over_one_onto_a_cleared_mark() {
+        // From the live game: 6. Nxf7 Kxf7. d7 had lost the mark of 5... d6, so Kd7 fit the
+        // squares too; only Kxf7's squares changed after the first look.
+        let (before_last, _) = moves(&Board::default(), "e4 e5 Nf3 Nf6 Nxe5 Nxe4 Qe2");
+        let (board, _) = moves(&Board::default(), "e4 e5 Nf3 Nf6 Nxe5 Nxe4 Qe2 d6");
+        let marked = marked_squares(&before_last, mv(&before_last, "d6"), &board);
+        let own = mv(&board, "Nxf7");
+        let (after, _) = moves(&board, "Nxf7");
+        let changes = Changes { since_move: &squares("e5 d7 f7 e8"), since_first_look: &squares("e5 f7 e8") };
+        assert_eq!(find_reply(&board, own, changes, &marked), Reply::Seen(mv(&after, "Kxf7")));
     }
 
     #[test]

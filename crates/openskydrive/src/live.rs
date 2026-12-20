@@ -16,6 +16,7 @@ use crate::StartOptions;
 use crate::batch::{self, CallLog};
 use crate::doctor::{MicrophoneAccess, microphone_access};
 use crate::gate;
+use crate::reply_setting;
 use crate::runner::{self, IS_SHUTTING_DOWN, SharedExecutor, lock};
 use crate::session_log;
 use crate::task_words;
@@ -30,6 +31,7 @@ use osd_command::{AimedAction, Command, MoveTarget, Point, parse_line};
 use osd_engine::locate::LocateClient;
 use osd_engine::protocol::SessionSettings;
 use osd_engine::realtime::{ApiKey, RealtimeConfig, SessionEnd};
+use osd_engine::reply_mode::{self, ReplyMode, SharedReplyMode};
 use osd_engine::task_desk::{Nudge, TaskDesk};
 use osd_engine::{EngineEvent, EngineInput, SAMPLE_RATE, instructions};
 use osd_input::macos::{CgSink, main_display_geometry, monitor_keys};
@@ -52,6 +54,16 @@ const CONFIRM_WAIT: Duration = Duration::from_secs(15);
 const CHESS_LOG_CHARS: usize = 120;
 /// Longest wait for the opponent's reply after a chess move played for the model.
 const CHESS_REPLY_WAIT: Duration = Duration::from_secs(10);
+/// How long the board is watched for the opponent's reply before the model is told: a
+/// person may think a while, and the model reading the move list instead is slow and errs.
+const CHESS_WATCH: Duration = Duration::from_secs(90);
+/// How many times a model that goes quiet in a chess game is told to carry on, before it
+/// is left to the person.
+const CHESS_NUDGES: u32 = 2;
+/// How long one chess call may play on before it hands back to the model: with a last
+/// watch of up to [`CHESS_WATCH`] it still ends well inside the grace a session renewal
+/// gives a call in flight.
+const CHESS_CALL_LIMIT: Duration = Duration::from_secs(120);
 /// How often the board is looked at while waiting for the reply.
 const CHESS_REPLY_POLL: Duration = Duration::from_millis(120);
 /// How long a change no legal reply explains must stay before it is reported.
@@ -172,6 +184,13 @@ struct Shared {
     /// When the chess tool was last called, in milliseconds since the session began, or
     /// [`NO_CHESS_CALL`].
     last_chess_call: AtomicU64,
+    /// How many times the model was told to carry on a chess game since its last move.
+    chess_nudges: AtomicU32,
+    /// The turn of the last chess call: once the person has spoken since, the model is not
+    /// told to carry on.
+    chess_turn: AtomicU64,
+    /// The person stopped: the next chess call forgets the game it was playing.
+    is_chess_stopped: AtomicBool,
     /// Set when the person presses a key; cleared when a new batch begins.
     has_person_typed: AtomicBool,
     /// True while a command is being carried out.
@@ -206,6 +225,9 @@ struct Shared {
     /// When the menu last opened or closed, in milliseconds of session time plus one; zero
     /// when it never has.
     menu_seen: AtomicU64,
+    /// Whether replies are spoken or written, as the menu or the model last set it. Each
+    /// reply request reads it.
+    reply_mode: SharedReplyMode,
 }
 
 impl Shared {
@@ -253,6 +275,26 @@ impl Shared {
     fn note_chess_game(&self) {
         let now = u64::try_from(self.now().as_millis()).unwrap_or(u64::MAX);
         self.last_chess_call.store(now, Ordering::SeqCst);
+    }
+
+    /// Notes that a chess move was made or a reply seen: the game moved on, so a model that
+    /// goes quiet again may be told to carry on again.
+    fn note_chess_progress(&self) {
+        self.note_chess_game();
+        self.chess_nudges.store(0, Ordering::SeqCst);
+    }
+
+    /// The text to give a model that went quiet while a chess game is going on, at most
+    /// [`CHESS_NUDGES`] times in a row.
+    fn chess_nudge(&self) -> Option<String> {
+        // Once the person has spoken since the last chess call, what to do is theirs to say.
+        if !self.is_chess_game_going_on()
+            || self.turn() != self.chess_turn.load(Ordering::SeqCst)
+            || self.chess_nudges.fetch_add(1, Ordering::SeqCst) >= CHESS_NUDGES
+        {
+            return None;
+        }
+        Some("A chess game is going on and it is not over: call `chess_move` again to carry on, without speaking; without `moves`, unless its last result asked you for them.".to_owned())
     }
 
     /// Notes that no chess game is going on any more.
@@ -383,6 +425,9 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         has_person_typed: AtomicBool::new(false),
         is_executing: AtomicBool::new(false),
         last_chess_call: AtomicU64::new(NO_CHESS_CALL),
+        chess_nudges: AtomicU32::new(0),
+        chess_turn: AtomicU64::new(0),
+        is_chess_stopped: AtomicBool::new(false),
         is_watch_queued: AtomicBool::new(false),
         is_held: AtomicBool::new(false),
         is_reply_expected: AtomicBool::new(false),
@@ -398,7 +443,14 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         started: Instant::now(),
         is_menu_open: AtomicBool::new(false),
         menu_seen: AtomicU64::new(0),
+        // Without sound every reply is written, whatever was chosen before.
+        reply_mode: SharedReplyMode::new(if options.no_audio {
+            ReplyMode::Text
+        } else {
+            reply_setting::load()
+        }),
     });
+    session_log::record("reply mode", shared.reply_mode.get().word());
     let (signals, signal_queue) = mpsc::channel();
 
     let is_ready = Arc::new(AtomicBool::new(false));
@@ -417,6 +469,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     let playback = audio.as_ref().map(osd_audio::AudioIo::playback);
     spawn_cursor_mood(overlay, Arc::clone(&shared), audio.as_ref().map(osd_audio::AudioIo::playback));
     spawn_task_hud(overlay, Arc::clone(&shared));
+    let captions = spawn_reply_captions(overlay, f64::from(width), f64::from(height));
 
     let locator = (!options.locator_model.trim().is_empty()).then(|| Locator {
         api_key: api_key.clone(),
@@ -460,6 +513,8 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         model_instructions.push_str(&osd_chess::instructions_note(opponents));
         std::cell::RefCell::new(osd_chess::ChessTool::with_stockfish())
     });
+    // After the added tools' note: this is the app's own tool.
+    tools.push(reply_mode::tool_spec());
     let config = RealtimeConfig {
         api_key,
         model: options.model.clone(),
@@ -474,6 +529,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     };
     spawn_network(
         config,
+        shared.reply_mode.clone(),
         engine_inputs,
         // A scripted run has nobody to ask again, so it ends with an error instead.
         !options.exit_when_idle,
@@ -496,6 +552,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         locator,
         toolbox: toolbox.map(std::cell::RefCell::new),
         chess,
+        chess_watch: std::cell::RefCell::default(),
     };
     std::thread::spawn(move || worker.run(work_queue));
     if let Some(phrase) = wake_phrase {
@@ -530,11 +587,13 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         has_started: false,
         is_reply_active: false,
         is_reply_interrupted: false,
+        captions: Some(captions),
     };
     let is_cursor_shown = !conductor.options.no_cursor;
     let should_check_for_update = !conductor.options.no_update_check;
     let menu_cancel = Arc::clone(&conductor.shared.cancel);
     let menu_shared = Arc::clone(&conductor.shared);
+    let can_speak = !conductor.options.no_audio;
     std::thread::spawn(move || conductor.run(signal_queue).end_process());
 
     let newer_version = Arc::new(std::sync::OnceLock::new());
@@ -557,9 +616,27 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
                 session_log::record("cursor", if is_shown { "turned on" } else { "turned off" });
                 overlay.set_cursor_enabled(is_shown);
             }),
+            is_reply_spoken: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move || shared.reply_mode.get() == ReplyMode::Voice
+            }),
+            on_reply_spoken: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move |is_spoken| {
+                    let mode = if is_spoken { ReplyMode::Voice } else { ReplyMode::Text };
+                    if can_speak && switch_reply_mode(&shared, mode, "the menu") {
+                        shared.send(EngineInput::Context(mode.note().to_owned()));
+                    }
+                }
+            }),
+            can_speak,
             on_stop: Box::new({
                 let signals = signals.clone();
+                let shared = Arc::clone(&menu_shared);
                 move || {
+                    // As the stop key does: a chess game ends and is forgotten.
+                    shared.end_chess_game();
+                    shared.is_chess_stopped.store(true, Ordering::SeqCst);
                     // The conductor only stops when the process exits.
                     let _ = signals.send(Signal::StopKey);
                 }
@@ -737,8 +814,10 @@ fn start_key_monitor(
             shared.cancel.store(true, Ordering::SeqCst);
         }
         if key == PersonKey::Stop {
-            // A stop ends a chess game too: no staying awake for the opponent's reply.
+            // A stop ends a chess game too: no staying awake for the opponent's reply, and
+            // the game is forgotten.
             shared.end_chess_game();
+            shared.is_chess_stopped.store(true, Ordering::SeqCst);
             // The conductor only stops when the process exits.
             let _ = signals.send(Signal::StopKey);
         }
@@ -825,6 +904,65 @@ fn spawn_task_hud(overlay: OverlayHandle, shared: Arc<Shared>) {
 /// How often the task pill is brought up to date: its clock shows seconds.
 const HUD_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Shows each written reply sent to the returned queue as a caption on a picture of `width`
+/// x `height` pixels, until it has had time to be read or a newer one replaces it.
+fn spawn_reply_captions(overlay: OverlayHandle, width: f64, height: f64) -> mpsc::Sender<String> {
+    let (captions, queue) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut next = queue.recv().ok();
+        while let Some(text) = next.take() {
+            let Some(command) = osd_overlay::caption::caption(&text, width, height) else {
+                next = queue.recv().ok();
+                continue;
+            };
+            overlay.apply(command);
+            match queue.recv_timeout(osd_overlay::caption::caption_time(&text)) {
+                Ok(newer) => next = Some(newer),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    overlay.apply(osd_overlay::caption::clear_caption());
+                    next = queue.recv().ok();
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    overlay.apply(osd_overlay::caption::clear_caption());
+                }
+            }
+        }
+    });
+    captions
+}
+
+/// Sets whether replies are spoken or written, at the request of `by`, and keeps the choice
+/// for the next launch. Returns true when it changed.
+fn switch_reply_mode(shared: &Shared, mode: ReplyMode, by: &str) -> bool {
+    if !shared.reply_mode.set(mode) {
+        return false;
+    }
+    session_log::record("reply mode", &format!("{} by {by}", mode.word()));
+    if let Err(error) = reply_setting::save(mode) {
+        tracing::warn!(%error, "the reply mode could not be saved");
+    }
+    true
+}
+
+impl Conductor {
+    /// Carries out a `reply_mode` call and says what came of it, for the model.
+    fn answer_reply_mode(&self, arguments: &str) -> String {
+        match reply_mode::requested_mode(arguments) {
+            None => "Not done: `mode` must be \"voice\" or \"text\".".to_owned(),
+            Some(ReplyMode::Voice) if self.options.no_audio => {
+                "Not done: this session has no sound, so replies are written.".to_owned()
+            }
+            Some(mode) => {
+                // Text is all a session without sound has, so there is nothing to keep.
+                if !self.options.no_audio {
+                    switch_reply_mode(&self.shared, mode, "the model");
+                }
+                mode.note().to_owned()
+            }
+        }
+    }
+}
+
 /// What the model is told when it names a grid: how it reads, so it can check it once.
 fn grid_note(name: &str, grid: &osd_command::grid::Grid) -> String {
     let corner = if grid.is_flipped { "top-right" } else { "bottom-left" };
@@ -875,6 +1013,7 @@ fn spawn_screen_watch(
 /// exits when the app closes its side or the connection keeps failing.
 fn spawn_network(
     config: RealtimeConfig,
+    reply_mode: SharedReplyMode,
     mut inputs: UnboundedReceiver<EngineInput>,
     should_renew: bool,
     executor: SharedExecutor,
@@ -912,6 +1051,7 @@ fn spawn_network(
             let mut on_event = move |event| event_signals.send(Signal::Engine(event)).is_ok();
             let result = runtime.block_on(osd_engine::realtime::run_session(
                 config.clone(),
+                reply_mode.clone(),
                 &mut inputs,
                 &mut on_event,
             ));
@@ -1070,12 +1210,16 @@ struct Conductor {
     /// True from an interruption until the interrupted reply has ended. Batches that begin
     /// in between belong to that reply and must not run.
     is_reply_interrupted: bool,
+    /// Shows a written reply on the screen for a while; `None` where there is no overlay.
+    captions: Option<mpsc::Sender<String>>,
 }
 
 impl Conductor {
     fn run(mut self, signals: mpsc::Receiver<Signal>) -> Ending {
         let mut spoken = String::new();
         let mut had_call = false;
+        // True once the reply sent any sound; a reply with words and no sound was written.
+        let mut had_audio = false;
         for signal in signals {
             let event = match signal {
                 Signal::Engine(event) => event,
@@ -1089,6 +1233,8 @@ impl Conductor {
                     self.call_turns.clear();
                     spoken.clear();
                     had_call = false;
+                    // A reply cut off while speaking says nothing about the next one.
+                    had_audio = false;
                     self.send_work(Work::Reset);
                     continue;
                 }
@@ -1176,6 +1322,12 @@ impl Conductor {
                     self.is_ready.store(true, Ordering::SeqCst);
                     tracing::info!("ready");
                     session_log::record("ready", "");
+                    // The person chose written replies: each connection is told. Without sound
+                    // (evaluations) the model is not, so their prompts stay as they were.
+                    let mode = self.shared.reply_mode.get();
+                    if mode == ReplyMode::Text && !self.options.no_audio {
+                        self.shared.send(EngineInput::Context(mode.note().to_owned()));
+                    }
                     if std::mem::replace(&mut self.has_started, true) {
                         // A renewed session: give it the recent conversation and the open task's
                         // card, then the screen.
@@ -1210,8 +1362,9 @@ impl Conductor {
                     self.follow(step);
                 }
                 // Audio still arriving from a reply the person interrupted is not played.
-                EngineEvent::Audio(_) if self.is_reply_interrupted => {}
+                EngineEvent::Audio(_) if self.is_reply_interrupted => had_audio = true,
                 EngineEvent::Audio(samples) => {
+                    had_audio = true;
                     if let Some(playback) = &self.playback {
                         playback.push(&samples);
                     }
@@ -1309,6 +1462,27 @@ impl Conductor {
                     // anything it still sends belongs to the turn before.
                     self.is_reply_interrupted |= is_cancelled;
                 }
+                EngineEvent::ToolCall { call_id, name, arguments } if name == reply_mode::TOOL_NAME => {
+                    had_call = true;
+                    let turn = self.turn_of(&call_id);
+                    self.call_turns.remove(&call_id);
+                    let should_reply = expects_reply_for_call(turn, self.shared.turn());
+                    let report = if should_reply {
+                        self.answer_reply_mode(&arguments)
+                    } else {
+                        format!("Not done: {}.", batch::INTERRUPTED)
+                    };
+                    if should_reply {
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
+                    self.shared.send(EngineInput::CallResult {
+                        call_id,
+                        report,
+                        picture: None,
+                        zoom: None,
+                        should_reply,
+                    });
+                }
                 EngineEvent::ToolCall { call_id, name, arguments } => {
                     had_call = true;
                     // A call that ends while an interrupted reply winds down is the turn before's.
@@ -1330,10 +1504,18 @@ impl Conductor {
                     self.is_reply_interrupted = false;
                     let did_speak = !spoken.trim().is_empty();
                     let is_question = is_question(&spoken);
+                    let was_written = !std::mem::take(&mut had_audio);
                     if did_speak {
                         session_log::record("assistant", spoken.trim());
                         self.transcript.push("Assistant", &spoken);
                         print_line("OpenSkyDrive", spoken.trim());
+                        // A written reply is shown on the screen, unless it was stopped.
+                        if was_written
+                            && status != "cancelled"
+                            && let Some(captions) = &self.captions
+                        {
+                            let _ = captions.send(spoken.trim().to_owned());
+                        }
                     }
                     if status != "completed" {
                         session_log::record("reply", &format!("ended as {status}"));
@@ -1345,6 +1527,15 @@ impl Conductor {
                     // Unless a task is still running: a silent stall is reminded to carry on,
                     // while words to the person wait for their answer.
                     if is_idle && !self.is_person_heard() {
+                        // A model that went quiet in a chess game, not to ask the person
+                        // something, is told to carry on.
+                        if !(did_speak && is_question)
+                            && let Some(text) = self.shared.chess_nudge()
+                        {
+                            had_call = false;
+                            self.follow_nudge(Nudge::Continue(text));
+                            continue;
+                        }
                         let now = self.shared.now();
                         let nudge = if did_speak {
                             self.shared.task().after_spoken_reply(now, is_question)
@@ -1668,6 +1859,30 @@ struct Worker {
     toolbox: Option<std::cell::RefCell<crate::toolbox::Toolbox>>,
     /// The chess tool, unless `--no-chess-engine`; it starts Stockfish at its first use.
     chess: Option<std::cell::RefCell<osd_chess::ChessTool>>,
+    /// The last chess move whose reply was not seen in time, to look for it at the next call.
+    chess_watch: std::cell::RefCell<Option<ChessWatch>>,
+}
+
+/// How watching the board for the opponent's reply ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchEnd {
+    /// The board was not watched: no reply was expected, or the move was not made.
+    NotWatched,
+    /// The reply, seen on the board.
+    Seen(osd_chess::Move),
+    /// The board changed in a way no legal reply explains.
+    Unclear,
+    /// No reply came in time.
+    NoneInTime,
+    /// A stop, sleep or the person ended the watch.
+    Stopped,
+}
+
+/// A chess move played whose reply is still to be seen: the board before it, and where.
+struct ChessWatch {
+    play: osd_chess::Play,
+    board: osd_chess::board_finder::BoardBox,
+    before: osd_chess::board_watch::BoardView,
 }
 
 impl Worker {
@@ -2108,152 +2323,290 @@ impl Worker {
             self.shared.end_chess_game();
             return send_report(batch::INTERRUPTED.to_owned());
         }
-        let started = Instant::now();
-        let answer = chess.borrow_mut().respond(arguments, &should_stop);
-        session_log::record(
-            "chess",
-            &format!(
-                "answered in {:.2} s: {}",
-                started.elapsed().as_secs_f64(),
-                answer.report.chars().take(CHESS_LOG_CHARS).collect::<String>()
-            ),
-        );
-        if should_stop() {
-            self.shared.end_chess_game();
-            return send_report(format!("{} {}", batch::INTERRUPTED, answer.report));
+        self.shared.chess_turn.store(turn, Ordering::SeqCst);
+        if self.shared.is_chess_stopped.swap(false, Ordering::SeqCst) {
+            chess.borrow_mut().forget_game();
+            self.chess_watch.borrow_mut().take();
         }
-        let Some(play) = answer.play else { return send_report(answer.report) };
-        let drag = format!("drag {0}:{1} {0}:{2}", play.board, play.from, play.to);
-        // One picture before the move, without the pointer: it shows whether the board is
-        // still where its grid says, finds it when not (the first time, a window moved, a new
-        // game as the other colour), and is what the reply is compared with.
-        let pixels = match self.board_pixels(capturer) {
-            Ok(pixels) => pixels,
-            Err(reason) => {
-                self.shared.end_chess_game();
-                return send_report(format!("{}\n\nNot played: {reason}.", answer.report));
+        // The call's time counts from here, the watch for a late reply included.
+        let call_started = Instant::now();
+        // A call that carries on a game whose reply was not seen in time looks for it first;
+        // one that gives the moves starts from them, and an older watch means nothing.
+        let value = serde_json::from_str::<serde_json::Value>(arguments).unwrap_or_default();
+        let is_carrying_on = value.get("moves").is_none_or(serde_json::Value::is_null)
+            && value.get("fen").is_none_or(serde_json::Value::is_null);
+        if !is_carrying_on {
+            self.chess_watch.borrow_mut().take();
+        }
+        // Only a call that plays on the same side's game looks for that game's reply.
+        let playing_as = value.get("playing_as").and_then(serde_json::Value::as_str).unwrap_or_default();
+        let is_same_game = is_carrying_on
+            && value.get("play").and_then(serde_json::Value::as_bool) == Some(true)
+            && chess.borrow().is_awaiting_reply_for(playing_as);
+        let pending = if is_same_game { self.chess_watch.borrow_mut().take() } else { None };
+        if is_same_game && pending.is_none() {
+            // The reply could not be watched for (no view of the board): the model reads it.
+            return send_report(
+                "The opponent's reply to your last move could not be looked for on the board: read the move list and call again with `moves`.".to_owned(),
+            );
+        }
+        let mut played: Vec<String> = Vec::new();
+        if let Some(watch) = pending {
+            // As for any batch: what interrupted the last one does not stop this one.
+            self.shared.cancel.store(false, Ordering::SeqCst);
+            if should_stop() {
+                *self.chess_watch.borrow_mut() = Some(watch);
+                return send_report(batch::INTERRUPTED.to_owned());
             }
-        };
-        let picture = picture_of(&pixels);
-        let mut found_note = None;
-        let stored = self.grids.borrow().get(&play.board).copied();
-        let is_board_in_place = stored.is_some_and(|grid| {
-            grid.is_flipped == play.is_flipped
-                && osd_chess::board_finder::is_board_at(&picture, &board_box_of(&grid))
-        });
-        if !is_board_in_place {
-            match self.set_board_from(&picture, &play) {
-                Ok(note) => found_note = Some(note),
-                // A grid the model set may fit a board the finder cannot see (a low-contrast
-                // theme, a border): it is used as it is.
-                Err(reason) if stored.is_some_and(|grid| grid.is_flipped == play.is_flipped) => {
-                    session_log::record(
-                        "chess",
-                        &format!("board not checked: {reason}; the grid set is used"),
-                    );
+            self.shared.has_person_typed.store(false, Ordering::SeqCst);
+            let mut log = CallLog::default();
+            log.set_before(detector.last());
+            match self.watch_for_reply(&watch.play, &watch.board, &watch.before, turn, &mut log, capturer) {
+                WatchEnd::Seen(reply) => {
+                    chess.borrow_mut().record(&watch.play, Some(reply));
+                    played.push(format!("{} {}", watch.play.written(), watch.play.written_reply(reply)));
+                    // A reply that ended the game leaves nothing to play.
+                    if !chess.borrow().is_playing() {
+                        self.shared.end_chess_game();
+                        let report = format!(
+                            "The opponent replied {}: the game is over.",
+                            watch.play.written_reply(reply)
+                        );
+                        return self.finish(call_id, turn, log, capturer, detector, Some(report));
+                    }
+                    self.shared.note_chess_progress();
                 }
+                end => {
+                    if end == WatchEnd::NoneInTime {
+                        *self.chess_watch.borrow_mut() = Some(watch);
+                    } else if log.has_failed() {
+                        self.shared.end_chess_game();
+                    }
+                    return self.finish(call_id, turn, log, capturer, detector, None);
+                }
+            }
+        }
+        // Each move's reply seen on the board, the next move is played at once, without the
+        // model: it is told only when the game ends or something needs it.
+        let mut started = Instant::now();
+        let mut answer = chess.borrow_mut().respond(arguments, &should_stop);
+        loop {
+            session_log::record(
+                "chess",
+                &format!(
+                    "answered in {:.2} s: {}",
+                    started.elapsed().as_secs_f64(),
+                    answer.report.chars().take(CHESS_LOG_CHARS).collect::<String>()
+                ),
+            );
+            let head = if played.is_empty() {
+                answer.report.clone()
+            } else {
+                format!(
+                    "Played in this call, each your move then the reply: {}.\n\n{}",
+                    played.join(", "),
+                    answer.report
+                )
+            };
+            if should_stop() {
+                self.shared.end_chess_game();
+                return send_report(format!("{} {head}", batch::INTERRUPTED));
+            }
+            let Some(play) = answer.play.take() else {
+                if !chess.borrow().is_playing() {
+                    self.shared.end_chess_game();
+                }
+                return send_report(head);
+            };
+            // A new move is made: a reply still to be seen for an older one means nothing.
+            self.chess_watch.borrow_mut().take();
+            let drag = format!("drag {0}:{1} {0}:{2}", play.board, play.from, play.to);
+            // One picture before the move, without the pointer: it shows whether the board is
+            // still where its grid says, finds it when not (the first time, a window moved, a new
+            // game as the other colour), and is what the reply is compared with.
+            let pixels = match self.board_pixels(capturer) {
+                Ok(pixels) => pixels,
                 Err(reason) => {
                     self.shared.end_chess_game();
-                    session_log::record("chess", &format!("no board found: {reason}"));
-                    let state =
-                        if stored.is_some() { "is no longer where it was" } else { "is not named yet" };
-                    return send_report(format!(
-                        "{}\n\nNot played: the board `{}` {state}, and {reason}. Set it with `grid {} X1,Y1 X2,Y2 8x8{}` from the picture, then call again.",
-                        answer.report,
-                        play.board,
-                        play.board,
-                        if play.is_flipped { " flipped" } else { "" }
-                    ));
+                    return send_report(format!("{}\n\nNot played: {reason}.", head));
                 }
-            }
-        }
-        let board = self.grids.borrow().get(&play.board).map(board_box_of);
-        let before = board.and_then(|board| osd_chess::board_watch::view(&picture, &board, play.is_flipped));
-        // Keys pressed before this move say nothing about it, as for a new batch.
-        self.shared.has_person_typed.store(false, Ordering::SeqCst);
-        let mut log = CallLog::default();
-        log.set_before(detector.last());
-        let mut is_played = false;
-        let mut pending_choice = None;
-        let mut made_queen_instead = None;
-        let mut seen_reply = None;
-        if self.is_stale(turn) || self.shared.is_asleep.load(Ordering::SeqCst) {
-            log.fail(batch::INTERRUPTED);
-        } else {
-            self.run_line(&drag, turn, &mut log, capturer);
-            is_played = !log.has_failed();
-            // A promotion is only made once the piece is chosen in the site's picker, which
-            // shows the queen on the square the pawn went to.
-            if is_played && let Some(piece) = play.own.promotion {
-                std::thread::sleep(CHESS_PICKER_WAIT);
-                // A site set to promote to a queen at once shows no picker, and a click would
-                // only pick the new queen up.
-                let is_picker_open = match (board, &before) {
-                    (Some(board), Some(before)) => self
-                        .board_view(&board, play.is_flipped, capturer)
-                        .is_ok_and(|now| is_promotion_picker(&play, before, &now)),
-                    _ => true,
-                };
-                if piece != osd_chess::Piece::Queen && !is_picker_open {
-                    // The site made a queen of it at once: the game is not the engine's now.
-                    made_queen_instead = Some(piece);
-                } else if piece != osd_chess::Piece::Queen {
-                    pending_choice = Some(piece);
-                } else if is_picker_open {
-                    self.run_line(&format!("click {}:{}", play.board, play.to), turn, &mut log, capturer);
-                    if log.has_failed() {
-                        pending_choice = Some(piece);
+            };
+            let picture = picture_of(&pixels);
+            let mut found_note = None;
+            let stored = self.grids.borrow().get(&play.board).copied();
+            let is_board_in_place = stored.is_some_and(|grid| {
+                grid.is_flipped == play.is_flipped
+                    && osd_chess::board_finder::is_board_at(&picture, &board_box_of(&grid))
+            });
+            if !is_board_in_place {
+                match self.set_board_from(&picture, &play) {
+                    Ok(note) => found_note = Some(note),
+                    // A grid the model set may fit a board the finder cannot see (a low-contrast
+                    // theme, a border): it is used as it is.
+                    Err(reason) if stored.is_some_and(|grid| grid.is_flipped == play.is_flipped) => {
+                        session_log::record(
+                            "chess",
+                            &format!("board not checked: {reason}; the grid set is used"),
+                        );
+                    }
+                    Err(reason) => {
+                        self.shared.end_chess_game();
+                        session_log::record("chess", &format!("no board found: {reason}"));
+                        let state =
+                            if stored.is_some() { "is no longer where it was" } else { "is not named yet" };
+                        return send_report(format!(
+                            "{}\n\nNot played: the board `{}` {state}, and {reason}. Set it with `grid {} X1,Y1 X2,Y2 8x8{}` from the picture, then call again.",
+                            head,
+                            play.board,
+                            play.board,
+                            if play.is_flipped { " flipped" } else { "" }
+                        ));
                     }
                 }
             }
-            let is_waiting = play.is_reply_expected
-                && !log.has_failed()
-                && pending_choice.is_none()
-                && made_queen_instead.is_none();
-            match (is_waiting, board, &before) {
-                (false, _, _) => {}
-                (true, Some(board), Some(before)) => {
-                    seen_reply = self.watch_for_reply(&play, &board, before, turn, &mut log, capturer);
+            let board = self.grids.borrow().get(&play.board).map(board_box_of);
+            let before =
+                board.and_then(|board| osd_chess::board_watch::view(&picture, &board, play.is_flipped));
+            // Keys pressed before the call say nothing about it, as for a new batch; one
+            // pressed while the call plays on is the person taking over, and ends it.
+            if played.is_empty() {
+                self.shared.has_person_typed.store(false, Ordering::SeqCst);
+            }
+            let mut log = CallLog::default();
+            log.set_before(detector.last());
+            let mut is_played = false;
+            let mut pending_choice = None;
+            let mut made_queen_instead = None;
+            let mut seen_reply = None;
+            let mut watch_end = WatchEnd::NotWatched;
+            if self.is_stale(turn) || self.shared.is_asleep.load(Ordering::SeqCst) {
+                log.fail(batch::INTERRUPTED);
+            } else {
+                self.run_line(&drag, turn, &mut log, capturer);
+                is_played = !log.has_failed();
+                // A promotion is only made once the piece is chosen in the site's picker, which
+                // shows the queen on the square the pawn went to.
+                if is_played && let Some(piece) = play.own.promotion {
+                    std::thread::sleep(CHESS_PICKER_WAIT);
+                    // A site set to promote to a queen at once shows no picker, and a click would
+                    // only pick the new queen up.
+                    let is_picker_open = match (board, &before) {
+                        (Some(board), Some(before)) => self
+                            .board_view(&board, play.is_flipped, capturer)
+                            .is_ok_and(|now| is_promotion_picker(&play, before, &now)),
+                        _ => true,
+                    };
+                    if piece != osd_chess::Piece::Queen && !is_picker_open {
+                        // The site made a queen of it at once: the game is not the engine's now.
+                        made_queen_instead = Some(piece);
+                    } else if piece != osd_chess::Piece::Queen {
+                        pending_choice = Some(piece);
+                    } else if is_picker_open {
+                        self.run_line(&format!("click {}:{}", play.board, play.to), turn, &mut log, capturer);
+                        if log.has_failed() {
+                            pending_choice = Some(piece);
+                        }
+                    }
                 }
-                (true, _, _) => self.wait_for_reply(&play.board, turn, &mut log, capturer),
+                let is_waiting = play.is_reply_expected
+                    && !log.has_failed()
+                    && pending_choice.is_none()
+                    && made_queen_instead.is_none();
+                match (is_waiting, board, &before) {
+                    (false, _, _) => {}
+                    (true, Some(board), Some(before)) => {
+                        watch_end = self.watch_for_reply(&play, &board, before, turn, &mut log, capturer);
+                        if let WatchEnd::Seen(reply) = watch_end {
+                            seen_reply = Some(reply);
+                        }
+                    }
+                    (true, _, _) => self.wait_for_reply(&play.board, turn, &mut log, capturer),
+                }
             }
-        }
-        // Said after the fact, so the model never reads that a move was played when it was
-        // not, nor that it was not when only the wait after it ended.
-        let mut outcome = match (is_played, log.has_failed(), pending_choice) {
-            (false, _, _) => format!("Not played with `{drag}`: see below."),
-            (true, _, None) if let Some(piece) = made_queen_instead => format!(
-                "Dragged with `{drag}`, but the site made the pawn a queen at once, not a {}: the move on the board ends in =Q. Call again with it added that way.",
-                piece_word(piece)
-            ),
-            (true, _, Some(piece)) => format!(
-                "Dragged with `{drag}`: the move is made once the {} is chosen in the site's promotion picker. Click it, then call again with the move added.",
-                piece_word(piece)
-            ),
-            (true, true, None) => {
-                format!(
-                    "Played for you with `{drag}`, but what came after it ended: see below. The move is on the board."
-                )
+            // Said after the fact, so the model never reads that a move was played when it was
+            // not, nor that it was not when only the wait after it ended.
+            let mut outcome = match (is_played, log.has_failed(), pending_choice) {
+                (false, _, _) => format!("Not played with `{drag}`: see below."),
+                (true, _, None) if let Some(piece) = made_queen_instead => format!(
+                    "Dragged with `{drag}`, but the site made the pawn a queen at once, not a {}: the move on the board ends in =Q. Call again with `moves`: {} {}=Q and any reply since.",
+                    piece_word(piece),
+                    chess.borrow().recent_moves(usize::MAX),
+                    play.written().split('=').next().unwrap_or_default()
+                ),
+                (true, _, Some(piece)) => format!(
+                    "Dragged with `{drag}`: the move is made once the {} is chosen in the site's promotion picker. Click it, then call again with `moves`: {} {} and any reply since.",
+                    piece_word(piece),
+                    chess.borrow().recent_moves(usize::MAX),
+                    play.written()
+                ),
+                (true, true, None) => {
+                    format!(
+                        "Played for you with `{drag}`, but what came after it ended: see below. The move is on the board."
+                    )
+                }
+                (true, false, None) => format!("Played for you with `{drag}`."),
+            };
+            if let Some(note) = found_note {
+                outcome = format!("{note} {outcome}");
             }
-            (true, false, None) => format!("Played for you with `{drag}`."),
-        };
-        if let Some(note) = found_note {
-            outcome = format!("{note} {outcome}");
+            // Waiting for a reply is not quiet; once the game is over, or a move failed, it is.
+            let is_game_going_on = is_played
+                && play.is_reply_expected
+                && !log.has_failed()
+                && !seen_reply.is_some_and(|reply| play.is_ended_by(reply))
+                // A stop given while this ran has ended the game already; it is not undone.
+                && !self.is_stale(turn)
+                && !self.shared.cancel.load(Ordering::SeqCst);
+            if is_game_going_on {
+                self.shared.note_chess_game();
+            } else {
+                self.shared.end_chess_game();
+            }
+
+            if is_played && pending_choice.is_none() && made_queen_instead.is_none() {
+                chess.borrow_mut().record(&play, seen_reply);
+                // Over by the board's rules (too few pieces, a third repetition) as well.
+                if chess.borrow().is_playing() && is_game_going_on {
+                    self.shared.note_chess_progress();
+                } else {
+                    self.shared.end_chess_game();
+                }
+            }
+            let is_game_going_on = is_game_going_on && chess.borrow().is_playing();
+            if watch_end == WatchEnd::NoneInTime
+                && let (Some(board), Some(before)) = (board, before)
+            {
+                *self.chess_watch.borrow_mut() = Some(ChessWatch { play: play.clone(), board, before });
+            }
+            if let Some(reply) = seen_reply {
+                played.push(format!("{} {}", play.written(), play.written_reply(reply)));
+                // A long game is handed back now and then, so one call never outlives the
+                // session it was made in.
+                if is_game_going_on && call_started.elapsed() < CHESS_CALL_LIMIT {
+                    started = Instant::now();
+                    if let Some(next) = chess.borrow_mut().next_move(&should_stop) {
+                        answer = next;
+                        continue;
+                    }
+                }
+            }
+            let mut summary = if played.is_empty() {
+                String::new()
+            } else {
+                format!("Played in this call, each your move then the reply: {}.\n\n", played.join(", "))
+            };
+            if seen_reply.is_some() && is_game_going_on {
+                summary.push_str("This call has played for long enough: call `chess_move` again without `moves` to carry on, without speaking.\n\n");
+            }
+            return self.finish(
+                call_id,
+                turn,
+                log,
+                capturer,
+                detector,
+                Some(format!("{summary}{}\n\n{outcome}", answer.report)),
+            );
         }
-        // Waiting for a reply is not quiet; once the game is over, or a move failed, it is.
-        let is_game_going_on = is_played
-            && play.is_reply_expected
-            && !log.has_failed()
-            && !seen_reply.is_some_and(|reply| play.is_ended_by(reply))
-            // A stop given while this ran has ended the game already; it is not undone.
-            && !self.is_stale(turn)
-            && !self.shared.cancel.load(Ordering::SeqCst);
-        if is_game_going_on {
-            self.shared.note_chess_game();
-        } else {
-            self.shared.end_chess_game();
-        }
-        self.finish(call_id, turn, log, capturer, detector, Some(format!("{}\n\n{outcome}", answer.report)));
     }
 
     /// A picture of the screen as raw pixels, without the pointer, for the chess code.
@@ -2335,8 +2688,10 @@ impl Worker {
         turn: u64,
         log: &mut CallLog,
         capturer: &mut Option<ScreenCapturer>,
-    ) -> Option<osd_chess::Move> {
+    ) -> WatchEnd {
         use osd_chess::board_watch::{Changes, Reply, changed_squares, find_reply};
+        // Watching for a reply is a game going on: the session stays awake through it.
+        self.shared.note_chess_game();
         // `cancel` is left as the drag left it: clearing it here could lose a stop given
         // just after the drag.
         let _executing = ExecutingGuard::new(&self.shared.is_executing);
@@ -2352,15 +2707,15 @@ impl Worker {
             if let Err(stopped) = self.check_waiting(turn) {
                 session_log::record("failed", &stopped);
                 log.fail(&stopped);
-                return None;
+                return WatchEnd::Stopped;
             }
             if self.shared.is_asleep.load(Ordering::SeqCst) {
                 session_log::record("failed", batch::INTERRUPTED);
                 log.fail(batch::INTERRUPTED);
-                return None;
+                return WatchEnd::Stopped;
             }
             held += self.wait_while_held(turn);
-            if started.elapsed().saturating_sub(held) >= CHESS_REPLY_WAIT {
+            if started.elapsed().saturating_sub(held) >= CHESS_WATCH {
                 break;
             }
             let view = match self.board_view(board, play.is_flipped, capturer) {
@@ -2395,8 +2750,8 @@ impl Worker {
                 if reply != Reply::NotYet && since.is_some_and(|since| since.elapsed() >= needed) {
                     let waited = started.elapsed().as_secs_f64();
                     let note = match reply {
-                        Reply::Seen(mv) => play.reply_note(mv),
-                        _ => "The board changed beyond your move, but the reply could not be told from it: read the move list for it.".to_owned(),
+                        Reply::Seen(mv) => format!("The opponent replied {} (seen on the board).", play.written_reply(mv)),
+                        _ => "The board changed beyond your move, but the reply could not be told from it: read the move list and call again with `moves`.".to_owned(),
                     };
                     // The squares seen changing, to tell later why a reply was or was not read.
                     let names = |squares: &[osd_chess::Square]| {
@@ -2414,8 +2769,8 @@ impl Worker {
                     log.add_note(&format!("{note} "));
                     log.record_success();
                     return match reply {
-                        Reply::Seen(mv) => Some(mv),
-                        _ => None,
+                        Reply::Seen(mv) => WatchEnd::Seen(mv),
+                        _ => WatchEnd::Unclear,
                     };
                 }
                 last = Some((reply, view, since.unwrap_or_else(Instant::now)));
@@ -2430,12 +2785,12 @@ impl Worker {
         } else {
             session_log::record("no reply", "the board did not change beyond the move in time");
             log.add_note(&format!(
-                "No reply was seen on the board in {} s: the opponent may still be thinking. Run `wait until changed up to 30000`, then read the move list before the next call. ",
-                CHESS_REPLY_WAIT.as_secs()
+                "No reply was seen on the board in {} s: the opponent is still thinking. Call `chess_move` again without `moves`, without speaking: it looks for the reply first. ",
+                CHESS_WATCH.as_secs()
             ));
         }
         log.record_success();
-        None
+        WatchEnd::NoneInTime
     }
 
     /// Waits for the opponent's reply on `board` after a chess move. Not seeing one is not a
@@ -3333,6 +3688,83 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    fn test_shared() -> Shared {
+        let (inputs, _input_queue) = unbounded_channel();
+        Shared {
+            has_person_typed: AtomicBool::new(false),
+            is_executing: AtomicBool::new(false),
+            last_chess_call: AtomicU64::new(NO_CHESS_CALL),
+            chess_nudges: AtomicU32::new(0),
+            chess_turn: AtomicU64::new(0),
+            is_chess_stopped: AtomicBool::new(false),
+            is_watch_queued: AtomicBool::new(false),
+            is_held: AtomicBool::new(false),
+            is_reply_expected: AtomicBool::new(false),
+            is_replying: AtomicBool::new(false),
+            is_person_speaking: AtomicBool::new(false),
+            microphone_level: AtomicU32::new(0),
+            is_looking: AtomicBool::new(false),
+            is_asleep: AtomicBool::new(false),
+            inputs,
+            turn: AtomicU64::new(0),
+            cancel: Arc::new(AtomicBool::new(false)),
+            task: std::sync::Mutex::new(osd_engine::task_desk::TaskDesk::default()),
+            started: std::time::Instant::now(),
+            is_menu_open: AtomicBool::new(false),
+            menu_seen: AtomicU64::new(0),
+            reply_mode: osd_engine::reply_mode::SharedReplyMode::default(),
+        }
+    }
+
+    #[test]
+    fn no_chess_nudge_without_a_game() {
+        let shared = test_shared();
+        assert!(!shared.is_chess_game_going_on());
+        assert!(shared.chess_nudge().is_none());
+    }
+
+    #[test]
+    fn chess_game_is_going_on_until_ended() {
+        let shared = test_shared();
+        shared.note_chess_game();
+        assert!(shared.is_chess_game_going_on());
+        shared.end_chess_game();
+        assert!(!shared.is_chess_game_going_on());
+        assert!(shared.chess_nudge().is_none());
+    }
+
+    #[test]
+    fn chess_nudge_is_given_at_most_chess_nudges_times() {
+        let shared = test_shared();
+        shared.note_chess_game();
+        for _ in 0..CHESS_NUDGES {
+            assert!(shared.chess_nudge().expect("nudge").contains("chess_move"));
+        }
+        assert!(shared.chess_nudge().is_none());
+        assert!(shared.chess_nudge().is_none());
+    }
+
+    #[test]
+    fn chess_nudge_stops_once_the_person_spoke() {
+        let shared = test_shared();
+        shared.note_chess_game();
+        shared.turn.fetch_add(1, Ordering::SeqCst);
+        assert!(shared.chess_nudge().is_none());
+    }
+
+    #[test]
+    fn chess_progress_resets_the_nudge_count_but_a_plain_note_does_not() {
+        let shared = test_shared();
+        shared.note_chess_game();
+        for _ in 0..CHESS_NUDGES {
+            assert!(shared.chess_nudge().is_some());
+        }
+        shared.note_chess_game();
+        assert!(shared.chess_nudge().is_none(), "note_chess_game must not reset the count");
+        shared.note_chess_progress();
+        assert!(shared.chess_nudge().is_some(), "progress lets the model be nudged again");
     }
 
     fn capture_logs(run: impl FnOnce()) -> String {
