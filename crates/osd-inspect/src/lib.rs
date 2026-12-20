@@ -182,9 +182,56 @@ fn shorten(text: &str, max: usize) -> String {
     out
 }
 
+/// Roles whose value is what the person or the assistant typed, not what the app shows.
+const EDITABLE_ROLES: [&str; 3] = ["TextField", "TextArea", "ComboBox"];
+
+/// The text the interface shows: every title and value, one per line, in tree order. The
+/// values of editable fields are left out, so text just typed into a search field is not
+/// mistaken for the page answering. Nothing is cut short.
+pub fn shown_text(root: &Element) -> String {
+    let mut lines = Vec::new();
+    let mut pending = vec![root];
+    while let Some(element) = pending.pop() {
+        if let Some(title) = element.title.as_deref().filter(|title| !title.trim().is_empty()) {
+            lines.push(title);
+        }
+        let is_editable = EDITABLE_ROLES.contains(&element.role.as_str());
+        if let Some(value) = element.value.as_deref().filter(|value| !is_editable && !value.trim().is_empty())
+        {
+            lines.push(value);
+        }
+        // A web field shows what was typed in it as text inside it too: skipped whole.
+        if !is_editable {
+            // Reversed, so the stack hands the children out in their own order.
+            pending.extend(element.children.iter().rev());
+        }
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shown_text_lists_titles_and_values_but_not_what_was_typed_into_fields() {
+        let root = Element {
+            role: "Window".to_owned(),
+            title: Some("Results".to_owned()),
+            children: vec![
+                Element {
+                    children: vec![leaf("StaticText", None, Some("mechanical keyboards"))],
+                    ..leaf("TextField", Some("Search"), Some("mechanical keyboards"))
+                },
+                leaf("Link", Some("Top keyboards of 2026"), None),
+                leaf("StaticText", None, Some("42 results")),
+                leaf("ComboBox", None, Some("typed")),
+                leaf("Group", Some("  "), None),
+            ],
+            ..Element::default()
+        };
+        assert_eq!(shown_text(&root), "Results\nSearch\nTop keyboards of 2026\n42 results");
+    }
 
     #[test]
     fn halves_share_the_area_without_a_gap_or_an_overlap() {

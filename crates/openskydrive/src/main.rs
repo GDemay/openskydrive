@@ -23,6 +23,7 @@ mod setup;
 #[cfg(target_os = "macos")]
 mod status_item;
 mod task_words;
+mod waiting;
 
 use clap::{Parser, Subcommand};
 
