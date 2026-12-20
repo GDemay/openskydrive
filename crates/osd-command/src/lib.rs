@@ -221,6 +221,8 @@ pub enum Command {
     Zoom(Point),
     /// Ask for a text snapshot of the accessibility tree.
     Inspect,
+    /// Ask for the front window as a short page of text, with its controls numbered.
+    Read,
     /// Name a grid of cells on the screen, so its cells can be used as positions.
     Grid {
         /// The grid's name, used as `NAME:e4`.
