@@ -738,6 +738,161 @@ mod tests {
     }
 
     #[test]
+    fn a_renewed_session_gets_the_task_card_with_notes_before_the_screen() {
+        Harness::start(&[]).play(then(
+            planned_session(),
+            vec![
+                event(EngineEvent::ResponseStarted { is_cancelled: false }),
+                task_call("t2", "step", Some(r#"{"number":1,"state":"done","note":"three courses listed"}"#)),
+                Step::InputWhere("the step is answered", |input| {
+                    is_task_result(input, "Step 1 is done", true)
+                }),
+                reply_done("completed"),
+                Step::Send(Signal::Reconnecting),
+                Step::Input(EngineInput::Cancel),
+                Step::LetGo,
+                Step::Work(Work::Picture),
+                Step::Work(Work::Reset),
+                event(EngineEvent::Ready),
+                Step::InputWhere("the task card, its notes and what to do next", |input| {
+                    matches!(input, EngineInput::Context(text)
+                        if text.contains("Task: find an ML course")
+                            && text.contains("three courses listed")
+                            && text.contains("Carry on from the current step"))
+                }),
+                Step::Work(Work::Picture),
+            ],
+        ));
+    }
+
+    /// What a renewal sends: the interruption, the reset and a ready session.
+    fn renewal_until_ready() -> Vec<Step> {
+        vec![
+            Step::Send(Signal::Reconnecting),
+            Step::Input(EngineInput::Cancel),
+            Step::LetGo,
+            Step::Work(Work::Picture),
+            Step::Work(Work::Reset),
+            event(EngineEvent::Ready),
+        ]
+    }
+
+    fn finish_the_task() -> Vec<Step> {
+        vec![
+            event(EngineEvent::ResponseStarted { is_cancelled: false }),
+            task_call("t9", "finish", Some(r#"{"summary":"opened it"}"#)),
+            Step::InputWhere("finish answered", |input| is_task_result(input, "The task is finished", true)),
+            reply_done("completed"),
+        ]
+    }
+
+    #[test]
+    fn a_renewed_session_is_told_a_paused_task_waits() {
+        let mut steps = planned_session();
+        for _ in 0..2 {
+            steps.extend(idle_reply());
+            steps.push(Step::WorkWhere("a reminder to carry on", is_nudge_to_carry_on));
+        }
+        steps.extend(idle_reply());
+        steps.push(Step::WorkWhere("the text that says the task is paused", is_nudge_that_it_is_paused));
+        steps.push(Step::Check("the task is paused", |shared| !shared.task().is_running()));
+        steps.extend(renewal_until_ready());
+        steps.push(Step::InputWhere("the card, saying the task is paused", |input| {
+            matches!(input, EngineInput::Context(text)
+                if text.contains("Task: find an ML course")
+                    && text.contains("The task is paused")
+                    && !text.contains("Carry on"))
+        }));
+        steps.push(Step::Work(Work::Picture));
+        steps.push(Step::Quiet);
+        Harness::start(&[]).play(steps);
+    }
+
+    #[test]
+    fn a_renewal_after_the_task_finished_sends_no_card() {
+        let mut steps = planned_session();
+        steps.extend(finish_the_task());
+        steps.extend(renewal_until_ready());
+        steps.push(Step::Work(Work::Picture));
+        // No context was sent: the model's next input would show up here.
+        steps.push(Step::Quiet);
+        Harness::start(&[]).play(steps);
+    }
+
+    #[test]
+    fn a_renewal_after_the_task_finished_sends_only_the_conversation() {
+        let mut steps = vec![
+            event(EngineEvent::Ready),
+            Step::Work(Work::Picture),
+            Step::Work(Work::Say("find an ML course".to_owned())),
+            event(EngineEvent::ResponseStarted { is_cancelled: false }),
+            task_call("t1", "plan", Some(PLAN)),
+            Step::InputWhere("the plan is answered", |input| is_task_result(input, "Planned", true)),
+            event(EngineEvent::AssistantText("Looking now.".to_owned())),
+            reply_done("completed"),
+        ];
+        steps.extend(finish_the_task());
+        steps.extend(renewal_until_ready());
+        steps.push(Step::InputWhere("only the conversation", |input| {
+            matches!(input, EngineInput::Context(text)
+                if text.contains("Looking now.") && !text.contains("Task:") && !text.contains("A task was under way"))
+        }));
+        steps.push(Step::Work(Work::Picture));
+        steps.push(Step::Quiet);
+        Harness::start(&["--say", "find an ML course"]).play(steps);
+    }
+
+    #[test]
+    fn two_renewals_in_a_row_each_get_the_task_card() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        for _ in 0..2 {
+            let mut steps = renewal_until_ready();
+            steps.push(Step::InputWhere("the task card", |input| {
+                matches!(input, EngineInput::Context(text)
+                    if text.contains("Task: find an ML course") && text.contains("Carry on from the current step"))
+            }));
+            steps.push(Step::Work(Work::Picture));
+            harness.play(steps);
+        }
+    }
+
+    #[test]
+    fn a_renewal_with_a_task_but_no_conversation_sends_only_the_card() {
+        let mut steps = planned_session();
+        steps.extend(renewal_until_ready());
+        steps.push(Step::InputWhere("the card alone", |input| {
+            matches!(input, EngineInput::Context(text)
+                if text.starts_with("A task was under way when the connection was renewed.")
+                    && text.contains("Task: find an ML course"))
+        }));
+        steps.push(Step::Work(Work::Picture));
+        Harness::start(&[]).play(steps);
+    }
+
+    #[test]
+    fn a_renewal_hands_over_the_conversation_first_and_the_card_second() {
+        let mut steps = vec![
+            event(EngineEvent::Ready),
+            Step::Work(Work::Picture),
+            Step::Work(Work::Say("find an ML course".to_owned())),
+            event(EngineEvent::ResponseStarted { is_cancelled: false }),
+            event(EngineEvent::AssistantText("Looking now.".to_owned())),
+            task_call("t1", "plan", Some(PLAN)),
+            Step::InputWhere("the plan is answered", |input| is_task_result(input, "Planned", true)),
+            reply_done("completed"),
+        ];
+        steps.extend(renewal_until_ready());
+        steps.push(Step::InputWhere("the conversation, then the card", |input| {
+            matches!(input, EngineInput::Context(text)
+                if matches!((text.find("Looking now."), text.find("Task: find an ML course")),
+                    (Some(talk), Some(card)) if talk < card))
+        }));
+        steps.push(Step::Work(Work::Picture));
+        Harness::start(&["--say", "find an ML course"]).play(steps);
+    }
+
+    #[test]
     fn a_plan_is_answered_with_the_card_and_asks_for_a_reply() {
         let mut harness = Harness::start(&[]);
         harness.play(then(
