@@ -10,6 +10,11 @@ the version and date.
 ## [Unreleased]
 
 ### Added
+- **Model evaluations on scripted screens:** `cargo run -p osd-engine --example
+  model_eval` runs the real model in text mode on worlds described in words (search and
+  open a course, a stop mid-task, reload until a build passes) and reports success, calls,
+  seconds and tokens. It spends tokens, so it runs on demand only, never in CI. The engine
+  gains a text-only session setting and reports the tokens each reply used.
 - **Tasks survive a session renewal:** when the connection is renewed during a task, the
   new session is handed the task card (goal, steps and notes) with the recent
   conversation, then the screen, and is told to carry on from the current step, or to
