@@ -1212,6 +1212,8 @@ impl Conductor {
                     let turn = self.turn_of(&call_id);
                     self.call_turns.remove(&call_id);
                     if expects_reply_for_call(turn, self.shared.turn()) {
+                        // An added tool acts for the task as `act` does: it counts toward its limits.
+                        self.shared.task().record_act(self.shared.now());
                         self.shared.is_reply_expected.store(true, Ordering::SeqCst);
                     }
                     self.send_work(Work::Tool { call_id, name, arguments, turn });
