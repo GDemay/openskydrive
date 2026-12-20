@@ -293,7 +293,12 @@ mod tests {
     }
 
     fn settings() -> SessionSettings {
-        SessionSettings { instructions: "test".to_owned(), voice: "marin".to_owned(), tools: Vec::new() }
+        SessionSettings {
+            instructions: "test".to_owned(),
+            voice: "marin".to_owned(),
+            tools: Vec::new(),
+            is_text_only: false,
+        }
     }
 
     #[tokio::test]

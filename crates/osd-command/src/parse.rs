@@ -1,8 +1,8 @@
 //! Text → [`Command`] parsing.
 
 use crate::{
-    AimedAction, Color, Command, HoldTarget, KeyChord, MouseButton, MoveTarget, Point, Shape, ShapeKind,
-    Style, WaitCondition, WindowAction, grid,
+    AimedAction, Color, Command, ElementAction, HoldTarget, KeyChord, MouseButton, MoveTarget, Point, Shape,
+    ShapeKind, Style, WaitCondition, WindowAction, grid, web_address,
 };
 
 /// Longest wait a single `wait` may ask for.
@@ -83,7 +83,17 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
         "click" => parse_click(rest),
         "drag" => parse_drag(rest),
         "scroll" => parse_scroll(rest),
+        // `press #` alone, or `# x3`, is the hash key.
+        "press"
+            if rest
+                .strip_prefix('#')
+                .is_some_and(|after| after.starts_with(|character: char| character.is_ascii_digit())) =>
+        {
+            parse_element(rest, "press")
+        }
         "press" => parse_press(rest),
+        "fill" => parse_element(raw_rest.trim_start().trim_end_matches(['\r', '\n']), "fill"),
+        "pick" => parse_element(rest, "pick"),
         "hold" => parse_hold(rest),
         "release" => no_arguments(rest, Command::Release, "release", "release"),
         "hotkey" => parse_hotkey(rest),
@@ -96,6 +106,7 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
             .map(Command::Zoom)
             .ok_or_else(|| usage("zoom", "zoom X,Y, for example zoom 640,400")),
         "inspect" => no_arguments(rest, Command::Inspect, "inspect", "inspect"),
+        "read" => no_arguments(rest, Command::Read, "read", "read"),
         "grid" => parse_grid(rest),
         "stop" => no_arguments(rest, Command::Stop, "stop", "stop"),
         "clear" => parse_clear(rest),
@@ -337,6 +348,51 @@ fn parse_text(rest: &str) -> Result<Command, ParseError> {
     Ok(Command::Text(rest.to_owned()))
 }
 
+/// The most characters `fill` types or `pick` looks for.
+pub const MAX_ELEMENT_TEXT_CHARS: usize = 2000;
+
+/// Parses `press #N`, `fill #N TEXT` and `pick #N OPTION`.
+fn parse_element(rest: &str, verb: &'static str) -> Result<Command, ParseError> {
+    let error = || {
+        usage(
+            verb,
+            match verb {
+                "press" => "press #N clicks control N from the last read",
+                "fill" => "fill #N TEXT replaces what field N from the last read holds with TEXT",
+                _ => "pick #N OPTION opens menu N from the last read and chooses OPTION",
+            },
+        )
+    };
+    let rest = rest.strip_prefix('#').ok_or_else(error)?;
+    let digits = rest.find(|character: char| !character.is_ascii_digit()).unwrap_or(rest.len());
+    let number = rest[..digits]
+        .parse::<usize>()
+        .ok()
+        .filter(|number| (1..=9999).contains(number))
+        .ok_or_else(error)?;
+    let text = &rest[digits..];
+    let action = match verb {
+        "press" if text.trim().is_empty() => ElementAction::Press,
+        "fill" | "pick" => {
+            // One separating space; the rest is the text, as written.
+            let text = text.strip_prefix(' ').ok_or_else(error)?;
+            let is_valid = !text.trim().is_empty()
+                && text.chars().count() <= MAX_ELEMENT_TEXT_CHARS
+                && !text.chars().any(char::is_control);
+            if !is_valid {
+                return Err(error());
+            }
+            if verb == "fill" {
+                ElementAction::Fill(text.to_owned())
+            } else {
+                ElementAction::Pick(text.trim().to_owned())
+            }
+        }
+        _ => return Err(error()),
+    };
+    Ok(Command::Element { number, action })
+}
+
 fn parse_hotkey(rest: &str) -> Result<Command, ParseError> {
     let is_name = !rest.is_empty()
         && rest.chars().all(|character| character.is_ascii_alphanumeric() || character == '_');
@@ -399,12 +455,24 @@ const MAX_FIND_CHARS: usize = 400;
 /// Parses `open APP NAME`. Only a plain name is accepted: nothing that could be read as an
 /// option or a path, so the command can only ever name an installed app.
 fn parse_open(rest: &str) -> Result<Command, ParseError> {
+    let lowered = rest.get(..8).unwrap_or(rest).to_ascii_lowercase();
+    if lowered.starts_with("http://") || lowered.starts_with("https://") {
+        return web_address::web_address(rest).map(Command::OpenAddress).ok_or_else(|| {
+            usage(
+                "open",
+                "open https://ADDRESS opens a web page in the default browser: http or https only, no spaces, nothing before the host such as name@",
+            )
+        });
+    }
     let is_name = !rest.is_empty()
         && rest.chars().count() <= MAX_APP_NAME_CHARS
         && !rest.starts_with(['-', '.', '~'])
         && rest.chars().all(|character| !character.is_control() && !matches!(character, '/' | ':' | '\\'));
     if !is_name {
-        return Err(usage("open", "open APP NAME, for example open Safari"));
+        return Err(usage(
+            "open",
+            "open APP NAME, for example open Safari, or open https://ADDRESS for a web page",
+        ));
     }
     Ok(Command::Open(rest.to_owned()))
 }
@@ -1346,6 +1414,9 @@ mod tests {
         assert_eq!(parse("sleep"), Command::Sleep { milliseconds: 250 });
         assert_eq!(parse("sleep 40"), Command::Sleep { milliseconds: 40 });
         assert_eq!(parse("inspect"), Command::Inspect);
+        assert_eq!(parse("read"), Command::Read);
+        assert_eq!(parse("READ"), Command::Read);
+        assert!(is_usage_error("read the page", "read"));
         assert_eq!(parse("zoom 640,400"), Command::Zoom(Point::new(640.0, 400.0)));
         assert!(is_usage_error("zoom", "zoom"));
         assert!(is_usage_error("zoom -5,10", "zoom"));
@@ -1763,6 +1834,25 @@ mod tests {
         assert!(parse_line(&format!("find {}", eight.join("; "))).is_ok());
     }
 
+    fn element(number: usize, action: ElementAction) -> Command {
+        Command::Element { number, action }
+    }
+
+    #[test]
+    fn press_with_a_hash_clicks_a_numbered_control() {
+        assert_eq!(parse("press #3"), element(3, ElementAction::Press));
+        assert_eq!(parse("press #1"), element(1, ElementAction::Press));
+        assert_eq!(parse("press #9999"), element(9999, ElementAction::Press));
+        assert_eq!(parse("  PRESS #3  "), element(3, ElementAction::Press));
+    }
+
+    #[test]
+    fn press_with_a_bad_control_number_says_how_to_write_it() {
+        for line in ["press #0", "press #10000", "press #3 extra", "press #3x"] {
+            assert!(is_usage_error(line, "press"), "{line}: {:?}", parse_line(line));
+        }
+    }
+
     fn grid_command(name: &str, columns: u32, rows: u32, is_flipped: bool) -> Command {
         Command::Grid {
             name: name.to_owned(),
@@ -1773,6 +1863,59 @@ mod tests {
                 rows,
                 is_flipped,
             },
+        }
+    }
+
+    #[test]
+    fn press_hash_without_a_number_is_the_hash_key() {
+        assert!(matches!(parse("press #"), Command::Press(_)), "{:?}", parse_line("press #"));
+        assert!(!matches!(parse_line("press # x3"), Ok(Command::Element { .. })));
+        assert!(!matches!(parse_line("press #a"), Ok(Command::Element { .. })));
+    }
+
+    #[test]
+    fn press_without_a_hash_is_still_a_key_press() {
+        assert!(matches!(parse("press return"), Command::Press(_)), "{:?}", parse("press return"));
+        assert!(matches!(parse("press cmd+z"), Command::Press(_)));
+    }
+
+    #[test]
+    fn fill_keeps_the_text_as_written() {
+        assert_eq!(parse("fill #2 hello world"), element(2, ElementAction::Fill("hello world".to_owned())));
+        assert_eq!(parse("fill #2 a  b "), element(2, ElementAction::Fill("a  b ".to_owned())));
+    }
+
+    #[test]
+    fn fill_keeps_a_leading_space_after_the_one_separator() {
+        assert_eq!(parse("fill #2  two spaces"), element(2, ElementAction::Fill(" two spaces".to_owned())));
+    }
+
+    #[test]
+    fn fill_drops_only_a_line_ending() {
+        assert_eq!(parse("fill #2 hi\r\n"), element(2, ElementAction::Fill("hi".to_owned())));
+    }
+
+    #[test]
+    fn fill_lines_that_cannot_be_read_say_how_to_write_them() {
+        for line in [
+            "fill",
+            "fill #2",
+            "fill #2 ",
+            "fill #2    ",
+            "fill 2 x",
+            "fill #2x",
+            "fill #0 x",
+            "fill #10000 x",
+            "fill # x",
+        ] {
+            assert!(is_usage_error(line, "fill"), "{line}: {:?}", parse_line(line));
+        }
+    }
+
+    #[test]
+    fn fill_refuses_control_characters_in_the_text() {
+        for line in ["fill #2 a\tb", "fill #2 a\nb", "fill #2 a\u{7}b", "fill #2 a\u{1b}[0m"] {
+            assert!(is_usage_error(line, "fill"), "{line:?}: {:?}", parse_line(line));
         }
     }
 
@@ -1845,10 +1988,119 @@ mod tests {
     }
 
     #[test]
+    fn fill_text_may_be_exactly_two_thousand_characters_but_not_more() {
+        let at_limit = "x".repeat(MAX_ELEMENT_TEXT_CHARS);
+        assert_eq!(parse(&format!("fill #2 {at_limit}")), element(2, ElementAction::Fill(at_limit)));
+        assert!(is_usage_error(&format!("fill #2 {}", "x".repeat(MAX_ELEMENT_TEXT_CHARS + 1)), "fill"));
+    }
+
+    #[test]
+    fn fill_text_is_counted_in_characters_not_bytes() {
+        let at_limit = "\u{e9}".repeat(MAX_ELEMENT_TEXT_CHARS);
+        assert_eq!(parse(&format!("fill #2 {at_limit}")), element(2, ElementAction::Fill(at_limit)));
+        assert!(is_usage_error(
+            &format!("fill #2 {}", "\u{1f600}".repeat(MAX_ELEMENT_TEXT_CHARS + 1)),
+            "fill"
+        ));
+        assert_eq!(
+            parse("fill #2 caf\u{e9} \u{1f600}"),
+            element(2, ElementAction::Fill("caf\u{e9} \u{1f600}".to_owned()))
+        );
+    }
+
+    #[test]
+    fn the_verb_of_fill_and_pick_may_be_in_any_case() {
+        assert_eq!(parse("Fill #1 a"), element(1, ElementAction::Fill("a".to_owned())));
+        assert_eq!(parse("FILL #1 a"), element(1, ElementAction::Fill("a".to_owned())));
+        assert_eq!(parse("PICK #1 a"), element(1, ElementAction::Pick("a".to_owned())));
+    }
+
+    #[test]
+    fn pick_trims_the_option() {
+        assert_eq!(
+            parse("pick #4 United Kingdom"),
+            element(4, ElementAction::Pick("United Kingdom".to_owned()))
+        );
+        assert_eq!(parse("pick #4    Spain   "), element(4, ElementAction::Pick("Spain".to_owned())));
+    }
+
+    #[test]
+    fn pick_lines_that_cannot_be_read_say_how_to_write_them() {
+        for line in ["pick", "pick #4", "pick #4   ", "pick 4 x", "pick #4x", "pick #0 x", "pick #4 a\tb"] {
+            assert!(is_usage_error(line, "pick"), "{line:?}: {:?}", parse_line(line));
+        }
+        assert!(is_usage_error(&format!("pick #4 {}", "x".repeat(MAX_ELEMENT_TEXT_CHARS + 1)), "pick"));
+    }
+
+    #[test]
     fn a_grid_name_of_sixteen_letters_is_the_longest() {
         assert_eq!(
             parse("grid abcdefghijklmnop 100,50 900,850 8x8"),
             grid_command("abcdefghijklmnop", 8, 8, false)
         );
+    }
+
+    #[test]
+    fn open_with_an_address_gives_an_open_address_command() {
+        assert_eq!(
+            parse("open https://duckduckgo.com"),
+            Command::OpenAddress("https://duckduckgo.com".to_owned())
+        );
+        assert_eq!(parse("open http://a.com/x?y=1"), Command::OpenAddress("http://a.com/x?y=1".to_owned()));
+    }
+
+    #[test]
+    fn open_address_ignores_the_case_of_the_verb_and_scheme() {
+        assert_eq!(parse("OPEN HTTPS://X.COM"), Command::OpenAddress("https://X.COM".to_owned()));
+        assert_eq!(parse("  open   hTTp://x.com  "), Command::OpenAddress("http://x.com".to_owned()));
+    }
+
+    #[test]
+    fn open_with_a_bad_address_is_a_usage_error_that_mentions_https() {
+        for line in [
+            "open https://bad host",
+            "open https://",
+            "open http://user@x.com",
+            "open https://x.com\\y",
+            "open HTTP://[::1]/",
+        ] {
+            match parse_line(line) {
+                Err(ParseError::Usage { command: "open", usage }) => {
+                    assert!(usage.contains("https"), "{line}: {usage}");
+                }
+                other => panic!("`{line}` should be an open usage error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn open_with_an_app_name_is_still_an_app() {
+        assert_eq!(parse("open Safari"), Command::Open("Safari".to_owned()));
+        assert_eq!(parse("open httpserver"), Command::Open("httpserver".to_owned()));
+        assert_eq!(parse("open http"), Command::Open("http".to_owned()));
+        assert_eq!(parse("open https"), Command::Open("https".to_owned()));
+        assert_eq!(parse("open Http Client"), Command::Open("Http Client".to_owned()));
+    }
+
+    #[test]
+    fn open_with_a_scheme_but_no_slashes_is_a_usage_error() {
+        // The name rules refuse a colon, so a short `http:` is not an app.
+        for line in ["open http:", "open https:", "open https:/x.com", "open https:x.com"] {
+            assert!(is_usage_error(line, "open"), "{line}");
+        }
+    }
+
+    #[test]
+    fn open_does_not_split_a_multibyte_character_while_looking_for_a_scheme() {
+        assert_eq!(
+            parse("open \u{c9}\u{c9}\u{c9}\u{c9}\u{c9}"),
+            Command::Open("\u{c9}\u{c9}\u{c9}\u{c9}\u{c9}".to_owned())
+        );
+        assert!(is_usage_error("open https://\u{e9}.com", "open"));
+    }
+
+    #[test]
+    fn open_with_no_argument_is_a_usage_error() {
+        assert!(is_usage_error("open", "open"));
     }
 }

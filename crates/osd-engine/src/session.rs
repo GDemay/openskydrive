@@ -4,6 +4,7 @@
 use crate::instructions::TOOL_NAME;
 use crate::line_stream::LineStream;
 use crate::protocol::{self, ServerEvent, SessionSettings};
+use crate::task_desk::{self, MAX_ARGUMENTS};
 use crate::{EngineEvent, EngineInput};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -14,15 +15,29 @@ const CANCEL_TOO_LATE: &str = "response_cancel_not_active";
 /// not fill the model's context with outdated screens.
 const PICTURES_KEPT: usize = 3;
 
+/// Which tool a call is for.
+#[derive(Debug, PartialEq, Eq)]
+enum CallKind {
+    /// `act`: its command lines run as they arrive.
+    Act,
+    /// `plan`, `step` or `finish`, answered by the app once its arguments are complete.
+    Task(String),
+    /// A tool an added app offers (`SessionSettings::tools`), handed to the app whole.
+    Added(String),
+    /// A tool this app does not have.
+    Unknown,
+}
+
 /// A tool call whose arguments are still arriving.
 #[derive(Debug)]
 struct OpenCall {
     call_id: String,
-    is_ours: bool,
+    kind: CallKind,
     lines: LineStream,
-    /// For an added tool, its name and the arguments so far; `None` for `act` or a tool
-    /// nobody offered.
-    added: Option<(String, String)>,
+    /// The arguments of a task call so far, up to [`MAX_ARGUMENTS`] bytes.
+    arguments: String,
+    /// The arguments went past [`MAX_ARGUMENTS`]; the rest was dropped.
+    is_too_long: bool,
 }
 
 /// Longest arguments kept for an added tool's call; past this the call is refused.
@@ -118,6 +133,20 @@ impl Session {
                 vec![protocol::delete_item(&item_id)]
             }
             EngineInput::Words(text) => vec![protocol::text_item(&text)],
+            EngineInput::Remind(text) => {
+                let mut messages = vec![protocol::context_item(&text)];
+                messages.extend(self.request_reply());
+                messages
+            }
+            EngineInput::Announce(text) => {
+                let mut messages = vec![protocol::context_item(&text)];
+                messages.extend(self.request_reply());
+                // Owed to the person, so a reply cancelled for their command does not take
+                // the answer to that command with it. It is the answer to what they said.
+                self.is_reply_owed_to_person |= self.is_reply_owed;
+                self.is_sound_unanswered = false;
+                messages
+            }
             EngineInput::ClearAudio => {
                 // The speech that was cleared can never be answered.
                 self.is_sound_unanswered = false;
@@ -161,27 +190,42 @@ impl Session {
             ServerEvent::AudioDelta(samples) => (Vec::new(), vec![EngineEvent::Audio(samples)]),
             ServerEvent::TranscriptDelta(text) => (Vec::new(), vec![EngineEvent::AssistantText(text)]),
             ServerEvent::CallStarted { item_id, call_id, name } => {
-                let is_added = self.settings.tools.iter().any(|tool| tool.name == name);
+                let kind = if name == TOOL_NAME {
+                    CallKind::Act
+                } else if task_desk::is_task_tool(&name) {
+                    CallKind::Task(name)
+                } else if self.settings.tools.iter().any(|tool| tool.name == name) {
+                    CallKind::Added(name)
+                } else {
+                    CallKind::Unknown
+                };
                 let call = OpenCall {
                     call_id,
-                    is_ours: name == TOOL_NAME,
+                    kind,
                     lines: LineStream::default(),
-                    added: is_added.then(|| (name, String::new())),
+                    arguments: String::new(),
+                    is_too_long: false,
                 };
                 self.open_calls.insert(item_id, call);
                 (Vec::new(), Vec::new())
             }
             ServerEvent::CallArgumentsDelta { item_id, delta } => {
-                let Some(call) = self.open_calls.get_mut(&item_id) else {
+                let Some(call) =
+                    self.open_calls.get_mut(&item_id).filter(|call| call.kind != CallKind::Unknown)
+                else {
                     return (Vec::new(), Vec::new());
                 };
-                if let Some((_, arguments)) = call.added.as_mut() {
-                    // Too long to be real arguments; one character past the cap marks it.
-                    let room = (MAX_ADDED_ARGUMENTS + 1).saturating_sub(arguments.len());
-                    arguments.extend(delta.chars().take(room));
-                    return (Vec::new(), Vec::new());
-                }
-                if !call.is_ours {
+                let most = match call.kind {
+                    CallKind::Task(_) => Some(MAX_ARGUMENTS),
+                    CallKind::Added(_) => Some(MAX_ADDED_ARGUMENTS),
+                    CallKind::Act | CallKind::Unknown => None,
+                };
+                if let Some(most) = most {
+                    if call.is_too_long || call.arguments.len() + delta.len() > most {
+                        call.is_too_long = true;
+                    } else {
+                        call.arguments.push_str(&delta);
+                    }
                     return (Vec::new(), Vec::new());
                 }
                 let call_id = call.call_id.clone();
@@ -194,13 +238,19 @@ impl Session {
                 (Vec::new(), events)
             }
             ServerEvent::CallArgumentsDone { item_id } => match self.open_calls.remove(&item_id) {
-                Some(call) if call.is_ours => {
-                    let is_complete = call.lines.is_done();
-                    self.awaiting_results.insert(call.call_id.clone());
-                    (Vec::new(), vec![EngineEvent::CallFinished { call_id: call.call_id, is_complete }])
+                Some(OpenCall { call_id, kind: CallKind::Act, lines, .. }) => {
+                    let is_complete = lines.is_done();
+                    self.awaiting_results.insert(call_id.clone());
+                    (Vec::new(), vec![EngineEvent::CallFinished { call_id, is_complete }])
                 }
-                Some(OpenCall { call_id, added: Some((name, arguments)), .. }) => {
-                    if arguments.len() > MAX_ADDED_ARGUMENTS {
+                Some(OpenCall { call_id, kind: CallKind::Task(name), arguments, is_too_long, .. }) => {
+                    self.awaiting_results.insert(call_id.clone());
+                    // Arguments cut short could read as a different call, so none are given.
+                    let arguments = (!is_too_long).then_some(arguments);
+                    (Vec::new(), vec![EngineEvent::TaskCall { call_id, name, arguments }])
+                }
+                Some(OpenCall { call_id, kind: CallKind::Added(name), arguments, is_too_long, .. }) => {
+                    if is_too_long {
                         let mut messages =
                             vec![protocol::call_output(&call_id, "The arguments were too long.")];
                         messages.extend(self.request_reply());
@@ -217,14 +267,14 @@ impl Session {
                 }
                 None => (Vec::new(), Vec::new()),
             },
-            ServerEvent::ResponseDone { status } => {
+            ServerEvent::ResponseDone { status, usage } => {
                 self.is_response_active = false;
                 // Calls cut off by a cancelled reply will never complete; tell the app so it can
                 // release anything their commands were holding.
                 let mut events: Vec<EngineEvent> = self
                     .open_calls
                     .drain()
-                    .filter(|(_, call)| call.is_ours)
+                    .filter(|(_, call)| call.kind == CallKind::Act)
                     .map(|(_, call)| EngineEvent::CallAborted { call_id: call.call_id })
                     .collect();
                 // After an interruption the person's own words decide what happens next, so a
@@ -233,6 +283,9 @@ impl Session {
                 let is_owed =
                     std::mem::take(&mut self.is_reply_owed) && (status != "cancelled" || is_owed_to_person);
                 let messages = if is_owed { self.request_reply() } else { Vec::new() };
+                if let Some(usage) = usage {
+                    events.push(EngineEvent::Usage(usage));
+                }
                 events.push(EngineEvent::ResponseDone {
                     status,
                     is_followup_requested: self.is_reply_requested,
@@ -310,6 +363,7 @@ mod tests {
             instructions: "x".to_owned(),
             voice: "marin".to_owned(),
             tools: Vec::new(),
+            is_text_only: false,
         })
     }
 
@@ -509,6 +563,7 @@ mod tests {
             instructions: "x".to_owned(),
             voice: "marin".to_owned(),
             tools: vec![tool],
+            is_text_only: false,
         })
     }
 
@@ -773,6 +828,7 @@ mod reply_tests {
             instructions: "x".to_owned(),
             voice: "marin".to_owned(),
             tools: Vec::new(),
+            is_text_only: false,
         })
     }
 
@@ -961,6 +1017,19 @@ mod reply_tests {
         session.outgoing(EngineInput::Text("more".to_owned()));
         let (messages, _) = session.incoming(r#"{"type":"response.done","response":{"status":"cancelled"}}"#);
         assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn an_announcement_after_a_cancel_keeps_its_reply_owed_to_the_person_when_the_cancelled_reply_ends() {
+        let mut session = session();
+        session.incoming(r#"{"type":"response.created"}"#);
+        assert_eq!(types(&session.outgoing(EngineInput::Cancel)), vec!["response.cancel"]);
+        let messages = session.outgoing(EngineInput::Announce("The person stopped the task.".to_owned()));
+        assert_eq!(types(&messages), vec!["conversation.item.create"]);
+        assert!(session.is_reply_owed && session.is_reply_owed_to_person);
+        assert!(!session.is_sound_unanswered, "the announcement answers the person's command");
+        let (messages, _) = session.incoming(r#"{"type":"response.done","response":{"status":"cancelled"}}"#);
+        assert_eq!(types(&messages), vec!["response.create"], "the announced reply survives the cancel");
     }
 
     #[test]
@@ -1207,5 +1276,263 @@ mod reply_tests {
         assert!(messages.is_empty());
         let (messages, _) = session.incoming(r#"{"type":"response.done","response":{"status":"cancelled"}}"#);
         assert_eq!(types(&messages), vec!["response.create"]);
+    }
+
+    const CALL_STARTED: &str = r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"i1","call_id":"c1","name":"act"}}"#;
+
+    fn task_call_started(item_id: &str, call_id: &str, name: &str) -> String {
+        format!(
+            r#"{{"type":"response.output_item.added","item":{{"type":"function_call","id":"{item_id}","call_id":"{call_id}","name":"{name}"}}}}"#
+        )
+    }
+
+    fn arguments_delta(item_id: &str, delta: &str) -> String {
+        serde_json::json!({
+            "type": "response.function_call_arguments.delta",
+            "item_id": item_id,
+            "delta": delta,
+        })
+        .to_string()
+    }
+
+    fn arguments_done(item_id: &str) -> String {
+        format!(r#"{{"type":"response.function_call_arguments.done","item_id":"{item_id}"}}"#)
+    }
+
+    #[test]
+    fn a_plan_whose_arguments_come_in_pieces_gives_one_task_call_with_the_joined_json() {
+        let mut session = fresh_session();
+        session.incoming(r#"{"type":"response.created"}"#);
+        session.incoming(&task_call_started("i1", "t1", "plan"));
+        for piece in [r#"{"goal":"find"#, r#" a course","steps":["#, r#""search","open"]}"#] {
+            let (messages, events) = session.incoming(&arguments_delta("i1", piece));
+            assert!(messages.is_empty() && events.is_empty(), "nothing is said before the call is complete");
+        }
+        let (_, events) = session.incoming(&arguments_done("i1"));
+        assert_eq!(
+            events,
+            vec![EngineEvent::TaskCall {
+                call_id: "t1".to_owned(),
+                name: "plan".to_owned(),
+                arguments: Some(r#"{"goal":"find a course","steps":["search","open"]}"#.to_owned()),
+            }]
+        );
+    }
+
+    #[test]
+    fn step_and_finish_calls_also_become_task_calls() {
+        let mut session = fresh_session();
+        for (item, call, name) in [("i1", "t1", "step"), ("i2", "t2", "finish")] {
+            session.incoming(&task_call_started(item, call, name));
+            session.incoming(&arguments_delta(item, "{}"));
+            let (_, events) = session.incoming(&arguments_done(item));
+            assert_eq!(
+                events,
+                vec![EngineEvent::TaskCall {
+                    call_id: call.to_owned(),
+                    name: name.to_owned(),
+                    arguments: Some("{}".to_owned()),
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn a_task_call_without_any_arguments_gives_an_empty_string() {
+        let mut session = fresh_session();
+        session.incoming(&task_call_started("i1", "t1", "finish"));
+        let (_, events) = session.incoming(&arguments_done("i1"));
+        assert_eq!(
+            events,
+            vec![EngineEvent::TaskCall {
+                call_id: "t1".to_owned(),
+                name: "finish".to_owned(),
+                arguments: Some(String::new()),
+            }]
+        );
+    }
+
+    #[test]
+    fn task_arguments_over_the_limit_are_given_as_none() {
+        let mut session = fresh_session();
+        session.incoming(&task_call_started("i1", "t1", "plan"));
+        session.incoming(&arguments_delta("i1", &"a".repeat(MAX_ARGUMENTS)));
+        // One more byte goes past the limit; later small pieces must not bring it back.
+        session.incoming(&arguments_delta("i1", "b"));
+        session.incoming(&arguments_delta("i1", "c"));
+        let (_, events) = session.incoming(&arguments_done("i1"));
+        assert_eq!(
+            events,
+            vec![EngineEvent::TaskCall {
+                call_id: "t1".to_owned(),
+                name: "plan".to_owned(),
+                arguments: None
+            }]
+        );
+    }
+
+    #[test]
+    fn task_arguments_of_exactly_the_limit_are_kept() {
+        let mut session = fresh_session();
+        session.incoming(&task_call_started("i1", "t1", "plan"));
+        session.incoming(&arguments_delta("i1", &"a".repeat(MAX_ARGUMENTS)));
+        let (_, events) = session.incoming(&arguments_done("i1"));
+        assert!(matches!(
+            events.as_slice(),
+            [EngineEvent::TaskCall { arguments: Some(text), .. }] if text.len() == MAX_ARGUMENTS
+        ));
+    }
+
+    #[test]
+    fn the_result_of_a_task_call_is_sent_because_its_call_id_was_awaited() {
+        let mut session = fresh_session();
+        session.incoming(&task_call_started("i1", "t1", "plan"));
+        session.incoming(&arguments_done("i1"));
+        assert!(session.is_busy(), "the app owes an answer");
+        let result = EngineInput::CallResult {
+            call_id: "t1".to_owned(),
+            report: "Planned: do step 1 now.".to_owned(),
+            picture: None,
+            zoom: None,
+            should_reply: true,
+        };
+        let messages = session.outgoing(result);
+        assert_eq!(types(&messages), vec!["conversation.item.create", "response.create"]);
+        assert_eq!(messages[0]["item"]["type"], "function_call_output");
+        assert_eq!(messages[0]["item"]["call_id"], "t1");
+    }
+
+    #[test]
+    fn the_result_of_a_task_call_that_never_arrived_is_dropped() {
+        let mut session = fresh_session();
+        let result = EngineInput::CallResult {
+            call_id: "t1".to_owned(),
+            report: "ok".to_owned(),
+            picture: None,
+            zoom: None,
+            should_reply: true,
+        };
+        assert!(session.outgoing(result).is_empty());
+    }
+
+    #[test]
+    fn a_task_call_cut_off_by_the_end_of_the_reply_gives_no_abort() {
+        let mut session = fresh_session();
+        session.incoming(r#"{"type":"response.created"}"#);
+        session.incoming(&task_call_started("i1", "t1", "plan"));
+        session.incoming(&arguments_delta("i1", r#"{"goal":"g""#));
+        let (_, events) = session.incoming(r#"{"type":"response.done","response":{"status":"cancelled"}}"#);
+        assert_eq!(
+            events,
+            vec![EngineEvent::ResponseDone { status: "cancelled".to_owned(), is_followup_requested: false }]
+        );
+        // Its late end is ignored: the call is gone.
+        let (_, events) = session.incoming(&arguments_done("i1"));
+        assert!(events.is_empty());
+        assert!(!session.is_busy());
+    }
+
+    #[test]
+    fn an_act_call_cut_off_still_aborts_beside_a_task_call() {
+        let mut session = session();
+        session.incoming(r#"{"type":"response.created"}"#);
+        session.incoming(CALL_STARTED);
+        session.incoming(&task_call_started("i2", "t1", "step"));
+        let (_, events) = session.incoming(r#"{"type":"response.done","response":{"status":"cancelled"}}"#);
+        assert_eq!(
+            events,
+            vec![
+                EngineEvent::CallAborted { call_id: "c1".to_owned() },
+                EngineEvent::ResponseDone { status: "cancelled".to_owned(), is_followup_requested: false }
+            ]
+        );
+    }
+
+    #[test]
+    fn act_and_task_calls_work_side_by_side() {
+        let mut session = session();
+        session.incoming(r#"{"type":"response.created"}"#);
+        session.incoming(&task_call_started("i2", "t1", "step"));
+        session.incoming(CALL_STARTED);
+        session.incoming(&arguments_delta("i2", r#"{"number":1,"state":"done"}"#));
+        let delta = r#"{"type":"response.function_call_arguments.delta","item_id":"i1","delta":"{\"commands\":\"click 1,2\\nstop\"}"}"#;
+        let (_, events) = session.incoming(delta);
+        assert_eq!(
+            events,
+            vec![
+                EngineEvent::CommandLine { call_id: "c1".to_owned(), line: "click 1,2".to_owned() },
+                EngineEvent::CommandLine { call_id: "c1".to_owned(), line: "stop".to_owned() },
+            ]
+        );
+        let (_, events) = session.incoming(&arguments_done("i1"));
+        assert_eq!(events, vec![EngineEvent::CallFinished { call_id: "c1".to_owned(), is_complete: true }]);
+        let (_, events) = session.incoming(&arguments_done("i2"));
+        assert_eq!(
+            events,
+            vec![EngineEvent::TaskCall {
+                call_id: "t1".to_owned(),
+                name: "step".to_owned(),
+                arguments: Some(r#"{"number":1,"state":"done"}"#.to_owned()),
+            }]
+        );
+    }
+
+    #[test]
+    fn an_unknown_tool_is_still_answered_as_unknown() {
+        let mut session = fresh_session();
+        session.incoming(&task_call_started("i1", "u1", "plans"));
+        session.incoming(&arguments_delta("i1", "{}"));
+        let (messages, events) = session.incoming(&arguments_done("i1"));
+        assert!(events.is_empty());
+        assert_eq!(types(&messages), vec!["conversation.item.create", "response.create"]);
+        assert_eq!(messages[0]["item"]["output"], "Unknown tool.");
+    }
+
+    #[test]
+    fn a_reminder_is_a_system_message_that_asks_for_a_reply_and_leaves_the_sound_unanswered() {
+        let mut session = fresh_session();
+        session.incoming(r#"{"type":"input_audio_buffer.speech_started"}"#);
+        let messages = session.outgoing(EngineInput::Remind("carry on".to_owned()));
+        assert_eq!(types(&messages), vec!["conversation.item.create", "response.create"]);
+        assert_eq!(messages[0]["item"]["role"], "system");
+        assert_eq!(messages[0]["item"]["content"][0]["text"], "carry on");
+        assert!(session.is_sound_unanswered, "a reminder answers no sound the person made");
+        // While a reply runs, the reminder's reply is owed, but not to the person.
+        session.incoming(r#"{"type":"response.created"}"#);
+        let messages = session.outgoing(EngineInput::Remind("again".to_owned()));
+        assert_eq!(types(&messages), vec!["conversation.item.create"]);
+        assert!(session.is_reply_owed && !session.is_reply_owed_to_person);
+    }
+
+    #[test]
+    fn token_usage_is_reported_just_before_the_reply_is_done() {
+        let mut session = fresh_session();
+        let done = r#"{"type":"response.done","response":{"status":"completed","usage":{"input_tokens":120,"output_tokens":30}}}"#;
+        let (_, events) = session.incoming(done);
+        assert_eq!(
+            events,
+            vec![
+                EngineEvent::Usage(protocol::Usage { input: 120, output: 30 }),
+                EngineEvent::ResponseDone { status: "completed".to_owned(), is_followup_requested: false },
+            ]
+        );
+    }
+
+    #[test]
+    fn no_usage_event_is_sent_when_the_reply_carries_none_or_part_of_it() {
+        for done in [
+            r#"{"type":"response.done","response":{"status":"completed"}}"#,
+            r#"{"type":"response.done","response":{"status":"completed","usage":{"input_tokens":5}}}"#,
+        ] {
+            let mut session = fresh_session();
+            let (_, events) = session.incoming(done);
+            assert_eq!(
+                events,
+                vec![EngineEvent::ResponseDone {
+                    status: "completed".to_owned(),
+                    is_followup_requested: false
+                }]
+            );
+        }
     }
 }
