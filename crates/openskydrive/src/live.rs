@@ -46,6 +46,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 /// Time for the screen to settle after earlier lines of a call, before a lookup.
 const SETTLE: Duration = Duration::from_millis(350);
+/// How long the confirm chip waits for the person before no answer counts as no.
+const CONFIRM_WAIT: Duration = Duration::from_secs(15);
 /// Time between two looks at the screen while waiting for it to stop changing.
 const SETTLE_POLL: Duration = Duration::from_millis(60);
 /// A connection that lasted at least this long counts as having worked; one that ended
@@ -1911,6 +1913,106 @@ impl Worker {
         }
     }
 
+    /// Asks the person to approve `command` with a click on the confirm chip when it would
+    /// pay, buy, send, delete and the like. No answer, or a stop, is no. Never by voice: a
+    /// spoken "yes" could come from the page or from the model's own speech.
+    ///
+    /// Returns where the pointer is after an approval, for the takeover check: the person
+    /// moved it to answer. A click with no position has it put back first, so that it works
+    /// on what was approved.
+    fn confirm_if_risky(&self, command: &Command, turn: u64, log: &CallLog) -> Result<Option<Point>, String> {
+        let should_stop = || self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst);
+        let (found, pointer_before) = {
+            let mut executor = lock(&self.executor);
+            // A step `act` would refuse anyway is refused before asking, and nothing is read
+            // from a protected window to show on the chip.
+            runner::touched_places(&mut executor, command, self.geometry)
+                .and_then(|places| runner::refuse_protected_window(&places))
+                .map_err(|error| error.to_string())?;
+            let Some(found) =
+                runner::risk_of(&mut executor, command, self.geometry).map_err(|error| error.to_string())?
+            else {
+                return Ok(None);
+            };
+            // What would stop the step anyway is said before the person is asked, not after.
+            if should_stop() {
+                return Err(batch::INTERRUPTED.to_owned());
+            }
+            if self.shared.has_person_typed.load(Ordering::SeqCst) {
+                return Err(batch::PERSON_TYPED.to_owned());
+            }
+            let pointer = executor.pointer_in_picture().map_err(|error| error.to_string())?;
+            if batch::has_pointer_drifted(log.expected_pointer(), pointer) {
+                return Err(batch::MOUSE_MOVED.to_owned());
+            }
+            // Moving the pointer back after the answer would drag what is held; and a held
+            // button over a risky control clicks it however the hold ends, even on a failure.
+            if executor.is_button_held()
+                || matches!(command, Command::Hold(osd_command::HoldTarget::Button(_)))
+            {
+                // A move with the button held is part of a drag; where nothing could be read it
+                // passes, or step-by-step drags in a busy app could never be done. The press
+                // and the release, which click, do not.
+                if found.0 == crate::risk::Risk::Unread && matches!(command, Command::Move { .. }) {
+                    return Ok(None);
+                }
+                return Err(format!(
+                    "this step would {} with the mouse button held, which cannot be approved; use `click` or one `drag` instead",
+                    found.0.describe()
+                ));
+            }
+            (found, pointer)
+        };
+        let (risk, label) = &found;
+        let front_before = osd_inspect::macos::frontmost_app().map(|app| app.process_id);
+        session_log::record("confirm", &format!("asked to {}", risk.describe()));
+        let is_allowed =
+            self.overlay.ask(&crate::risk::question(*risk, label.as_deref()), CONFIRM_WAIT, &should_stop);
+        session_log::record("confirm", if is_allowed { "allowed" } else { "not allowed" });
+        if should_stop() {
+            return Err(batch::INTERRUPTED.to_owned());
+        }
+        if !is_allowed {
+            return Err(format!(
+                "the person did not allow this step ({}), so it was not done; do not try it another way, ask them instead",
+                risk.describe()
+            ));
+        }
+        // The page may have changed while the person read the question: what is approved is
+        // what was shown, nothing else.
+        let (again, pointer_after) = {
+            let mut executor = lock(&self.executor);
+            let back = Command::Move { target: MoveTarget::Absolute(pointer_before), speed: None };
+            // As in `act`: an interruption from an earlier turn is over, and one that comes
+            // now is caught by checking again after clearing.
+            self.shared.cancel.store(false, Ordering::SeqCst);
+            if should_stop() {
+                self.shared.cancel.store(true, Ordering::SeqCst);
+                return Err(batch::INTERRUPTED.to_owned());
+            }
+            // Only a click with no position works where the pointer is: it goes back to where
+            // it was asked about. Other steps carry their place, or none.
+            if matches!(command, Command::Click { at: None, .. }) {
+                executor.execute(&back).map_err(|error| error.to_string())?;
+            }
+            let pointer = executor.pointer_in_picture().map_err(|error| error.to_string())?;
+            let again =
+                runner::risk_of(&mut executor, command, self.geometry).map_err(|error| error.to_string())?;
+            (again, pointer)
+        };
+        // A key combination has no label to compare: the app it goes to must be the same.
+        let front_after = osd_inspect::macos::frontmost_app().map(|app| app.process_id);
+        // What could not be read was approved as unknown: a reading now (an app that built its
+        // accessibility tree meanwhile) does not undo that.
+        let is_same = found.0 == crate::risk::Risk::Unread || again.as_ref() == Some(&found);
+        if !is_same || front_after != front_before {
+            return Err(
+                "what this step would work changed while the person was asked, so it was not done".to_owned()
+            );
+        }
+        Ok(Some(pointer_after))
+    }
+
     /// Carries out `press #N`, `fill #N` or `pick #N` on control N of the last `read`. The
     /// front window is read again first, and the control must still be there in the same
     /// window, of the same kind and name, after the same text, and at about the same place.
@@ -2032,10 +2134,26 @@ impl Worker {
             self.wait_while_held(turn);
             self.check_waiting(turn)?;
             runner::refuse_protected_app().map_err(|error| error.to_string())?;
+            // An option is pressed here without a click, so the chip that approves risky
+            // clicks never sees it: one that reads as risky is not pressed at all.
+            let risky: std::cell::RefCell<Option<(crate::risk::Risk, String)>> =
+                std::cell::RefCell::new(None);
             let choice = osd_inspect::macos::choose_menu_item(&menu.frame, &|titles| {
-                osd_inspect::read::choose_item(titles, option)
+                let index = osd_inspect::read::choose_item(titles, option)?;
+                let title = titles.get(index)?;
+                if let Some(found) = crate::risk::risk_in_label(title) {
+                    *risky.borrow_mut() = Some((found, title.clone()));
+                    return None;
+                }
+                Some(index)
             })
             .map_err(|error| error.to_string())?;
+            if let Some((found, title)) = risky.into_inner() {
+                return Err(format!(
+                    "the option \"{title}\" would {}, so it was not chosen; open the list with `press #{number}` and click the option, which asks the person first",
+                    found.describe()
+                ));
+            }
             if choice != MenuChoice::NoMenu || Instant::now() >= deadline {
                 break choice;
             }
@@ -2484,6 +2602,12 @@ impl Worker {
     /// first: that the turn still stands, that the person has not typed, and that the pointer
     /// is where the last command left it.
     fn act(&self, command: &Command, turn: u64, log: &mut CallLog, linger: Duration) -> Result<(), String> {
+        // Before the executor is locked: the question can wait for the person a while.
+        let approved_at = self.confirm_if_risky(command, turn, log)?;
+        if let Some(pointer) = approved_at {
+            // The person moved the pointer to answer, and it was put back: not a takeover.
+            log.set_expected_pointer(pointer);
+        }
         let mut executor = lock(&self.executor);
         let _executing = ExecutingGuard::new(&self.shared.is_executing);
         // An interruption from an earlier turn is over once work from the current turn starts.
