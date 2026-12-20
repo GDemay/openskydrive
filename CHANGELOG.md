@@ -10,6 +10,11 @@ the version and date.
 ## [Unreleased]
 
 ### Added
+- **Tasks of several steps:** the model plans a task (`plan`), records each step
+  (`step`) and ends it (`finish`). Every result carries the task card. A silent stall
+  gets up to two reminders, then the task pauses. A repeating task waits for its next
+  round on the Mac. Esc Esc, sleep and the person's own words stop or pause it, and a
+  task lasts at most two hours by the clock (#88).
 - **Named grids:** `grid board X1,Y1 X2,Y2 8x8 [flipped]` names a chess board or tile
   game once; its cells are then positions (`drag board:e2 board:e4`) and
   `wait until changed board` watches it, so a game needs no lookup per move.

@@ -432,6 +432,9 @@ impl WakeListener {
         ]
         .iter()
         .any(|flag| flag.load(Ordering::SeqCst))
+            // A running task is a conversation still going on, even while it waits between
+            // rounds: a quiet spell must not put it to sleep (and so stop it).
+            || self.shared.task().is_running()
     }
 
     /// What has to happen under the lock, so no live audio slips in before the audio kept.

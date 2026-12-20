@@ -29,6 +29,7 @@ use osd_command::{AimedAction, Command, MoveTarget, Point, parse_line};
 use osd_engine::locate::LocateClient;
 use osd_engine::protocol::SessionSettings;
 use osd_engine::realtime::{ApiKey, RealtimeConfig, SessionEnd};
+use osd_engine::task_desk::{Nudge, TaskDesk};
 use osd_engine::{EngineEvent, EngineInput, SAMPLE_RATE, instructions};
 use osd_input::macos::{CgSink, main_display_geometry, monitor_keys};
 use osd_input::{Executor, ExecutorConfig, PersonKey, PictureGeometry};
@@ -38,7 +39,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::process::Command as Process;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -52,6 +53,11 @@ const HEALTHY_CONNECTION: Duration = Duration::from_secs(30);
 /// How long to wait for the words of a sound heard during a pause before treating it as
 /// a request.
 const WORDS_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a look at the running task is put off while the person speaks or the model is
+/// busy.
+const TASK_RETRY: Duration = Duration::from_secs(5);
+/// How many characters at the end of a reply are looked at for a question.
+const QUESTION_TAIL: usize = 120;
 /// Longest wait for queued speech to finish playing before `--exit-when-idle` exits.
 const MAX_PLAYBACK_WAIT: Duration = Duration::from_secs(120);
 
@@ -81,6 +87,8 @@ enum Work {
     Say(String),
     /// Ask for a reply to what the person said, after any picture queued before it.
     Reply,
+    /// Remind the model of its task with this text from the app, and ask it to reply.
+    Nudge(String),
 }
 
 /// What the conductor reacts to.
@@ -91,6 +99,9 @@ enum Signal {
     StopKey,
     /// The connection ended and a new session is being started.
     Reconnecting,
+    /// Time to look at the running task again: its next round may be due, or a reminder
+    /// was put off while the person spoke or the model was busy.
+    TaskCheck,
     /// The words of a piece of speech heard during a pause did not arrive in time.
     WordsOverdue(String),
     /// The assistant went to sleep (`--wake-word`): stop talking and acting.
@@ -127,6 +138,10 @@ struct Shared {
     turn: AtomicU64,
     /// Set while the executor should stop what it is doing.
     cancel: Arc<AtomicBool>,
+    /// The task being worked on, and what the model was told about it.
+    task: Mutex<TaskDesk>,
+    /// When the session began; task times count from here.
+    started: Instant,
 }
 
 impl Shared {
@@ -137,6 +152,17 @@ impl Shared {
     fn send(&self, input: EngineInput) {
         // A closed channel means the session is over and the process is about to exit.
         let _ = self.inputs.send(input);
+    }
+
+    /// The task desk. A panic while it was held cannot leave it half changed in a way that
+    /// matters more than losing the task, so a poisoned lock is used as it is.
+    fn task(&self) -> MutexGuard<'_, TaskDesk> {
+        self.task.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The time since the session began, the clock of its tasks.
+    fn now(&self) -> Duration {
+        self.started.elapsed()
     }
 }
 
@@ -259,6 +285,8 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         inputs,
         turn: AtomicU64::new(0),
         cancel,
+        task: Mutex::new(TaskDesk::default()),
+        started: Instant::now(),
     });
     let (signals, signal_queue) = mpsc::channel();
 
@@ -776,8 +804,9 @@ impl Conductor {
                 }
                 Signal::Asleep => {
                     // Asleep, nothing goes on: what was being said or done stops, as when
-                    // the person interrupts. No picture follows, because pictures are not
-                    // taken while asleep.
+                    // the person interrupts, and so does the task, so no round wakes the
+                    // model. No picture follows, because pictures are not taken while asleep.
+                    self.shared.task().go_to_sleep(self.shared.now());
                     self.interrupt();
                     self.set_reply_active(false);
                     // The sound in progress was cut off and cleared, so its end never comes.
@@ -801,7 +830,23 @@ impl Conductor {
                 Signal::StopKey => {
                     session_log::record("stop", "asked for by the keyboard or the menu bar");
                     tracing::info!("stopped by the person");
+                    // Stopping everything stops the task too, so nothing nudges it on.
+                    self.shared.task().stop_by_person(self.shared.now());
                     self.interrupt();
+                    continue;
+                }
+                Signal::TaskCheck => {
+                    // Nothing to do for a task that ended or waits for the person.
+                    if !self.shared.task().is_running() {
+                        continue;
+                    }
+                    // The person's words and the model's own work come first: look again later.
+                    if self.is_busy() || self.is_person_heard() || !self.is_ready.load(Ordering::SeqCst) {
+                        arm_task_check(&self.signals, TASK_RETRY);
+                        continue;
+                    }
+                    let nudge = self.shared.task().check(self.shared.now());
+                    self.follow_nudge(nudge);
                     continue;
                 }
             };
@@ -814,6 +859,10 @@ impl Conductor {
                         // A renewed session: give it the recent conversation, then the screen.
                         if let Some(context) = self.transcript.as_context() {
                             self.shared.send(EngineInput::Context(context));
+                        }
+                        // A running task lost the reply it was waiting for: look at it again.
+                        if self.shared.task().is_running() {
+                            arm_task_check(&self.signals, TASK_RETRY);
                         }
                         self.send_work(Work::Picture);
                         continue;
@@ -864,12 +913,42 @@ impl Conductor {
                 EngineEvent::CallFinished { call_id, is_complete } => {
                     had_call = true;
                     let turn = self.turn_of(&call_id);
+                    // A batch from before the person spoke does not carry the task on.
+                    if expects_reply_for_call(turn, self.shared.turn()) {
+                        self.shared.task().record_act(self.shared.now());
+                    }
                     self.call_turns.remove(&call_id);
                     // Only the current turn's batch expects a reply; stale ones return `should_reply: false`.
                     if expects_reply_for_call(turn, self.shared.turn()) {
                         self.shared.is_reply_expected.store(true, Ordering::SeqCst);
                     }
                     self.send_work(Work::Finish { call_id, turn, is_complete });
+                }
+                EngineEvent::TaskCall { call_id, name, arguments } => {
+                    had_call = true;
+                    let turn = self.turn_of(&call_id);
+                    self.call_turns.remove(&call_id);
+                    // As for a batch: only the current turn's call counts and asks for a reply.
+                    let should_reply = expects_reply_for_call(turn, self.shared.turn());
+                    let report = if should_reply {
+                        self.shared.task().answer(&name, arguments.as_deref(), self.shared.now())
+                    } else {
+                        format!("Not done: {}.", batch::INTERRUPTED)
+                    };
+                    session_log::record(
+                        "task",
+                        &format!("{name}: {}", report.lines().next().unwrap_or_default()),
+                    );
+                    if should_reply {
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
+                    self.shared.send(EngineInput::CallResult {
+                        call_id,
+                        report,
+                        picture: None,
+                        zoom: None,
+                        should_reply,
+                    });
                 }
                 EngineEvent::ResponseStarted { is_cancelled } => {
                     self.set_reply_active(true);
@@ -888,7 +967,9 @@ impl Conductor {
                 EngineEvent::ResponseDone { status, is_followup_requested } => {
                     self.set_reply_active(false);
                     self.is_reply_interrupted = false;
-                    if !spoken.trim().is_empty() {
+                    let did_speak = !spoken.trim().is_empty();
+                    let is_question = is_question(&spoken);
+                    if did_speak {
                         session_log::record("assistant", spoken.trim());
                         self.transcript.push("Assistant", &spoken);
                         print_line("OpenSkyDrive", spoken.trim());
@@ -900,6 +981,25 @@ impl Conductor {
                     tracing::debug!(status, "reply ended");
                     // A reply without commands means the model is done and waiting for the person.
                     let is_idle = !had_call && !is_followup_requested && status == "completed";
+                    // Unless a task is still running: a silent stall is reminded to carry on,
+                    // while words to the person wait for their answer.
+                    if is_idle && !self.is_person_heard() {
+                        let now = self.shared.now();
+                        let nudge = if did_speak {
+                            self.shared.task().after_spoken_reply(now, is_question)
+                        } else {
+                            self.shared.task().after_idle_reply(now)
+                        };
+                        if nudge != Nudge::Nothing {
+                            had_call = false;
+                            self.follow_nudge(nudge);
+                            continue;
+                        }
+                    } else if !had_call && !is_followup_requested && self.shared.task().is_running() {
+                        // A reply that failed, or ended while the person was heard, leaves a
+                        // running task with nothing to move it on: look at it again soon.
+                        arm_task_check(&self.signals, TASK_RETRY);
+                    }
                     if self.options.exit_when_idle && is_idle {
                         self.wait_for_playback();
                         return Ending::Exit(0);
@@ -916,6 +1016,10 @@ impl Conductor {
                     // The error may be a refused reply, which then never starts.
                     self.shared.is_reply_expected.store(false, Ordering::SeqCst);
                     log_service_error(&message);
+                    // A refused reply leaves a running task with nothing to move it on.
+                    if !self.is_reply_active && self.shared.task().is_running() {
+                        arm_task_check(&self.signals, TASK_RETRY);
+                    }
                     // With nothing running, no reply will end and trigger the exit below.
                     if self.options.exit_when_idle && !self.is_reply_active {
                         return Ending::Exit(1);
@@ -924,6 +1028,31 @@ impl Conductor {
             }
         }
         Ending::Closed
+    }
+
+    /// True while the person is speaking or the assistant waits to learn what they said:
+    /// their words come before any reminder of the task.
+    fn is_person_heard(&self) -> bool {
+        self.shared.is_person_speaking.load(Ordering::SeqCst)
+            || self.shared.is_held.load(Ordering::SeqCst)
+            || self.shared.is_asleep.load(Ordering::SeqCst)
+    }
+
+    /// Carries out what the task desk decided after an idle reply or a round's time.
+    fn follow_nudge(&mut self, nudge: Nudge) {
+        match nudge {
+            Nudge::Nothing => {}
+            Nudge::Continue(text) | Nudge::Tell(text) => {
+                session_log::record("task", &text);
+                self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                self.send_work(Work::Nudge(text));
+            }
+            Nudge::WaitUntil(at) => {
+                let wait = at.saturating_sub(self.shared.now());
+                session_log::record("task", &format!("next round in {} s", wait.as_secs()));
+                arm_task_check(&self.signals, wait);
+            }
+        }
     }
 
     /// Records whether the model is producing a reply, here and for the cursor.
@@ -966,8 +1095,15 @@ impl Conductor {
                     let _ = signals.send(Signal::WordsOverdue(item_id));
                 });
             }
-            gate::Step::Reply => self.ask_for_reply(),
+            // The person spoke while the assistant was idle, perhaps between the rounds of a
+            // task: it waits for the answer to them. If that answer is silence, the sound was
+            // not for the assistant and the task goes on.
+            gate::Step::Reply => {
+                self.shared.task().pause_for_sound(self.shared.now());
+                self.ask_for_reply();
+            }
             gate::Step::Interrupt { should_reply } => {
+                self.shared.task().pause_for_person(self.shared.now());
                 self.interrupt();
                 if should_reply {
                     self.ask_for_reply();
@@ -1043,6 +1179,24 @@ impl Conductor {
     }
 }
 
+/// Sends [`Signal::TaskCheck`] to the conductor after `wait`.
+fn arm_task_check(signals: &mpsc::Sender<Signal>, wait: Duration) {
+    let signals = signals.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(wait);
+        // The conductor only stops when the process exits.
+        let _ = signals.send(Signal::TaskCheck);
+    });
+}
+
+/// True when the end of what the model said asks something: a question mark, in any of its
+/// common forms, in about the last sentence or two.
+fn is_question(spoken: &str) -> bool {
+    let characters: Vec<char> = spoken.trim_end().chars().collect();
+    let tail = &characters[characters.len().saturating_sub(QUESTION_TAIL)..];
+    tail.iter().any(|character| matches!(character, '?' | '？' | '؟'))
+}
+
 fn print_line(speaker: &str, text: &str) {
     // Text from the service goes to a terminal; control characters could drive it.
     let text: String = text.chars().filter(|character| !character.is_control()).collect();
@@ -1115,6 +1269,23 @@ impl Worker {
                 }
                 Work::Say(text) => self.shared.send(EngineInput::Text(text)),
                 Work::Reply => self.shared.send(EngineInput::Reply),
+                // A reminder that waited in the queue may be for a task the person has since
+                // stopped, or come while asleep: then nothing is looked at or asked.
+                Work::Nudge(_)
+                    if self.shared.is_asleep.load(Ordering::SeqCst) || !self.shared.task().is_running() =>
+                {
+                    session_log::record("task", "reminder dropped: the task no longer runs");
+                }
+                Work::Nudge(text) => {
+                    // Sent even if the person has just started speaking: like any reply, its
+                    // answer is paused or cut off for them by the gate.
+                    // The reminder asks the model to look: it gets the screen as it is now.
+                    if let Some(frame) = self.capture(&mut capturer) {
+                        detector.remember(&frame);
+                        self.shared.send(EngineInput::Picture(frame.jpeg));
+                    }
+                    self.shared.send(EngineInput::Remind(text));
+                }
                 Work::Line { call_id, line, turn } => {
                     let is_new_call = !calls.contains_key(&call_id);
                     if is_new_call {
@@ -1126,7 +1297,8 @@ impl Worker {
                         log.set_before(detector.last());
                     }
                     self.wait_while_held(turn);
-                    if self.is_stale(turn) {
+                    // Asleep, nothing acts on the screen, whatever asked for it.
+                    if self.is_stale(turn) || self.shared.is_asleep.load(Ordering::SeqCst) {
                         log.fail(batch::INTERRUPTED);
                     } else {
                         self.run_line(&line, turn, log, &mut capturer);
@@ -1199,9 +1371,14 @@ impl Worker {
                 }
             ),
         );
+        let mut report = log.report(pointer, picture.is_some(), frontmost.as_deref());
+        if let Some(card) = self.shared.task().card_for_result(self.shared.now()) {
+            report.push_str("\n\n");
+            report.push_str(&card);
+        }
         self.shared.send(EngineInput::CallResult {
             call_id,
-            report: log.report(pointer, picture.is_some(), frontmost.as_deref()),
+            report,
             picture: picture.map(|frame| {
                 detector.remember(&frame);
                 frame.jpeg
@@ -1880,6 +2057,20 @@ mod tests {
         assert!(!logged.contains("sk-proj-secret123456"), "key leaked: {logged}");
         assert!(logged.contains("sk-…"), "{logged}");
         assert!(logged.contains("Check your account."), "{logged}");
+    }
+
+    #[test]
+    fn a_question_is_found_near_the_end_in_any_common_form() {
+        for text in
+            ["Which one?", "Should I open the first? Let me know.", "Which one？", "أي واحد؟", "Open it? "]
+        {
+            assert!(is_question(text), "{text}");
+        }
+        for text in ["Starting now.", "", "Done!"] {
+            assert!(!is_question(text), "{text}");
+        }
+        let long = format!("Is this it? {}", "x".repeat(QUESTION_TAIL));
+        assert!(!is_question(&long), "an early question in a long reply is not the reply's ask");
     }
 
     #[test]
