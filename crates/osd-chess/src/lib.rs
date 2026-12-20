@@ -44,9 +44,35 @@ const EQUAL_CENTIPAWNS: u32 = 30;
 /// After Stockfish failed to start, how long calls answer at once instead of trying again.
 const START_RETRY_WAIT: Duration = Duration::from_secs(30);
 
+/// Who the engine may be used against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Opponents {
+    /// Computers and bots, puzzles and reviews, never a person: the default, since engine
+    /// help against a person is cheating unless they know.
+    #[default]
+    ComputersOnly,
+    /// Any game, a person included, for one session the person turned it on for (a game
+    /// with a friend who knows, on a stream). The model says aloud that Stockfish helps.
+    Anyone,
+}
+
+/// Where the engine may be used, for each choice of opponents.
+const COMPUTERS_ONLY_RULE: &str = "Use it only in a game against a computer or a bot, in a puzzle, or to review a finished game, never in a game against a person: that is cheating. When a game is against a person, say so and play without it.";
+const ANYONE_RULE: &str = "The person has turned it on for every game in this session, games against people included. At the start of each game, say aloud once: \"Stockfish is helping me in this game.\"";
+
+/// How to play with the tool, whoever the opponent is.
+const HOW_TO_PLAY: &str = "First name the board once with `grid board ...` (`flipped` when you play black). Then, for each move, call `chess_move` with every move of the game so far, in order, the side you play, and `play: true`: it plays the best move on the board and waits for the opponent's reply, in that one call, and its result shows the board after both moves. Add the opponent's reply to the moves for your next call; read it from the page's move list when there is one (`read`), else from the board. Do not speak between moves. If it says a move is not legal, you misread the game: read the move list or the board again. If it says Stockfish is not installed, choose your moves yourself, carefully: before each move, check what every piece attacks and what your move leaves undefended.";
+
 /// Told to the model once, with the other instructions.
-pub const INSTRUCTIONS_NOTE: &str = "\n\n# Chess\n\
-When you play chess, use `chess_move` for every move of yours. Use it only in a game against a computer or a bot, in a puzzle, or to review a finished game, never in a game against a person: that is cheating. First name the board once with `grid board ...` (`flipped` when you play black). Then, for each move, call `chess_move` with every move of the game so far, in order, the side you play, and `play: true`: it plays the best move on the board and waits for the opponent's reply, in that one call, and its result shows the board after both moves. Add the opponent's reply to the moves for your next call; read it from the page's move list when there is one (`read`), else from the board. Do not speak between moves. If it says a move is not legal, you misread the game: read the move list or the board again. If it says Stockfish is not installed, choose your moves yourself, carefully: before each move, check what every piece attacks and what your move leaves undefended.";
+pub fn instructions_note(opponents: Opponents) -> String {
+    let rule = match opponents {
+        Opponents::ComputersOnly => COMPUTERS_ONLY_RULE,
+        Opponents::Anyone => ANYONE_RULE,
+    };
+    format!(
+        "\n\n# Chess\nWhen you play chess, use `chess_move` for every move of yours. {rule} {HOW_TO_PLAY}"
+    )
+}
 
 /// Added to a move when the position has come up three times: a draw can be claimed.
 const REPEATED_NOTE: &str = " This position has now come up three times: the game is drawn by repetition if the site ends it, or if you claim the draw.";
@@ -292,9 +318,16 @@ pub struct Play {
 }
 
 /// The tool's description and arguments, as offered to the model.
-pub fn spec() -> (String, Value) {
-    let description = "The best chess move from Stockfish, the chess engine on this Mac, and how to play it on the board. \
-        Only for games against a computer or a bot, puzzles, and reviewing finished games; never in a game against a person.";
+pub fn spec(opponents: Opponents) -> (String, Value) {
+    let when = match opponents {
+        Opponents::ComputersOnly => {
+            "Only for games against a computer or a bot, puzzles, and reviewing finished games; never in a game against a person."
+        }
+        Opponents::Anyone => "Turned on for every game in this session, games against people included.",
+    };
+    let description = format!(
+        "The best chess move from Stockfish, the chess engine on this Mac, and how to play it on the board. {when}"
+    );
     let parameters = json!({
         "type": "object",
         "properties": {
@@ -322,7 +355,7 @@ pub fn spec() -> (String, Value) {
         "required": ["moves", "playing_as"],
         "additionalProperties": false
     });
-    (description.to_owned(), parameters)
+    (description, parameters)
 }
 
 /// One call's arguments, checked.
@@ -1522,7 +1555,7 @@ mod tests {
 
     #[test]
     fn the_spec_names_the_required_arguments() {
-        let (description, parameters) = spec();
+        let (description, parameters) = spec(Opponents::ComputersOnly);
         assert!(description.contains("never in a game against a person"));
         assert_eq!(TOOL_NAME, "chess_move");
         assert_eq!(parameters["required"], json!(["moves", "playing_as"]));
@@ -1530,7 +1563,30 @@ mod tests {
         assert_eq!(parameters["properties"]["playing_as"]["enum"], json!(["white", "black"]));
         assert_eq!(parameters["properties"]["seconds"]["minimum"], json!(0.2));
         assert_eq!(parameters["properties"]["seconds"]["maximum"], json!(5.0));
-        assert!(INSTRUCTIONS_NOTE.contains("chess_move"));
+    }
+
+    #[test]
+    fn by_default_the_engine_is_kept_out_of_games_against_people() {
+        assert_eq!(Opponents::default(), Opponents::ComputersOnly);
+        let note = instructions_note(Opponents::ComputersOnly);
+        assert!(note.starts_with("\n\n# Chess\nWhen you play chess, use `chess_move`"), "{note}");
+        assert!(note.contains("never in a game against a person"), "{note}");
+        assert!(note.contains("say so and play without it"), "{note}");
+        assert!(!note.contains("Stockfish is helping me"), "{note}");
+        assert!(note.contains("`play: true`"), "{note}");
+    }
+
+    #[test]
+    fn turned_on_for_anyone_the_model_says_aloud_that_stockfish_helps() {
+        let note = instructions_note(Opponents::Anyone);
+        assert!(note.contains("games against people included"), "{note}");
+        assert!(note.contains("say aloud once: \"Stockfish is helping me in this game.\""), "{note}");
+        assert!(!note.contains("never in a game against a person"), "{note}");
+        assert!(note.contains("`play: true`"), "the same way of playing: {note}");
+        let (description, parameters) = spec(Opponents::Anyone);
+        assert!(description.contains("games against people included"), "{description}");
+        assert!(!description.contains("never"), "{description}");
+        assert_eq!(parameters, spec(Opponents::ComputersOnly).1, "only the words change");
     }
 
     #[test]

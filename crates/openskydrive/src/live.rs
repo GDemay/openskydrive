@@ -409,13 +409,19 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     // Always offered unless turned off: Stockfish is only looked for when the tool is used,
     // and without it the tool tells the model to choose moves itself.
     let chess = (!options.no_chess_engine).then(|| {
-        let (description, parameters) = osd_chess::spec();
+        // Against people only when the person turned it on for this session.
+        let opponents = if options.chess_engine_everywhere {
+            osd_chess::Opponents::Anyone
+        } else {
+            osd_chess::Opponents::ComputersOnly
+        };
+        let (description, parameters) = osd_chess::spec(opponents);
         tools.push(osd_engine::protocol::ToolSpec {
             name: osd_chess::TOOL_NAME.to_owned(),
             description,
             parameters,
         });
-        model_instructions.push_str(osd_chess::INSTRUCTIONS_NOTE);
+        model_instructions.push_str(&osd_chess::instructions_note(opponents));
         std::cell::RefCell::new(osd_chess::ChessTool::with_stockfish())
     });
     let config = RealtimeConfig {
