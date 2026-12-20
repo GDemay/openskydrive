@@ -2134,10 +2134,26 @@ impl Worker {
             self.wait_while_held(turn);
             self.check_waiting(turn)?;
             runner::refuse_protected_app().map_err(|error| error.to_string())?;
+            // An option is pressed here without a click, so the chip that approves risky
+            // clicks never sees it: one that reads as risky is not pressed at all.
+            let risky: std::cell::RefCell<Option<(crate::risk::Risk, String)>> =
+                std::cell::RefCell::new(None);
             let choice = osd_inspect::macos::choose_menu_item(&menu.frame, &|titles| {
-                osd_inspect::read::choose_item(titles, option)
+                let index = osd_inspect::read::choose_item(titles, option)?;
+                let title = titles.get(index)?;
+                if let Some(found) = crate::risk::risk_in_label(title) {
+                    *risky.borrow_mut() = Some((found, title.clone()));
+                    return None;
+                }
+                Some(index)
             })
             .map_err(|error| error.to_string())?;
+            if let Some((found, title)) = risky.into_inner() {
+                return Err(format!(
+                    "the option \"{title}\" would {}, so it was not chosen; open the list with `press #{number}` and click the option, which asks the person first",
+                    found.describe()
+                ));
+            }
             if choice != MenuChoice::NoMenu || Instant::now() >= deadline {
                 break choice;
             }
