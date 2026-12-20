@@ -46,6 +46,13 @@ pub fn loggable(line: &str) -> String {
             Ok(Command::OpenAddress(address)) => {
                 format!("open {}", osd_command::web_address::loggable_address(&address))
             }
+            // What is filled in or picked can be private, like typed text.
+            Ok(Command::Element { number, action: osd_command::ElementAction::Fill(text) }) => {
+                format!("fill #{number} <{} characters>", text.chars().count())
+            }
+            Ok(Command::Element { number, action: osd_command::ElementAction::Pick(text) }) => {
+                format!("pick #{number} <{} characters>", text.chars().count())
+            }
             Ok(_) => trimmed.to_owned(),
         },
     }
@@ -98,6 +105,9 @@ pub fn hidden(line: &str) -> String {
     format!("<not a command, {} characters>", line.trim_start().chars().count())
 }
 
+/// Why a `#N` line after a `read` whose result the model has not had was refused.
+pub const ELEMENT_AFTER_READ: &str = "`press #N`, `fill #N` and `pick #N` cannot follow a `read` whose result you have not seen yet: its numbers are new; send the line in a new call";
+
 /// The failure recorded when a line that aims by description comes right after typed text.
 /// The failure recorded for a line that came after a `find` in the same call.
 pub const AFTER_FIND: &str =
@@ -131,7 +141,7 @@ pub fn without_quotes(text: &str) -> String {
 pub const PAUSED_WHILE_AIMING: &str = "a sound paused the assistant after the lookup, so the positions it found may be out of date and nothing was done; aim again if it is still wanted";
 
 /// The failure recorded when a line that aims by description comes right after typed text.
-pub const AIMED_AFTER_TEXT: &str = "a line that describes something to find cannot come right after a `text` line; if it was meant as a command, send it in a new call";
+pub const AIMED_AFTER_TEXT: &str = "a line that describes something to find cannot come right after a `text` or `fill` line; if it was meant as a command, send it in a new call";
 
 /// How far, in picture pixels, the pointer may be from where the last command left it before
 /// the person is assumed to have taken the mouse.
@@ -276,6 +286,16 @@ impl Transcript {
     }
 }
 
+/// What a renewed session is handed before the new picture: the recent conversation, then
+/// the open task's card, which comes last so that it is what the model reads just before
+/// it looks. `None` when there is neither.
+pub fn renewal_context(conversation: Option<String>, task_card: Option<String>) -> Option<String> {
+    match (conversation, task_card) {
+        (Some(conversation), Some(card)) => Some(format!("{conversation}\n\n{card}")),
+        (conversation, card) => conversation.or(card),
+    }
+}
+
 /// How long to wait before the next connection attempt, or `None` when it is time to give
 /// up. `failures` counts attempts in a row that ended quickly.
 pub fn reconnect_delay(failures: u32) -> Option<std::time::Duration> {
@@ -416,6 +436,9 @@ pub struct CallLog {
     clicked: Option<Point>,
     is_screen_unchanged: bool,
     has_found: bool,
+    /// The number of the last `read` in this call: its numbers reach the model only with
+    /// the result.
+    last_read: Option<u64>,
     /// The thumbnail of the picture the model had when the call began.
     before: Vec<u8>,
 }
@@ -464,6 +487,21 @@ impl CallLog {
         self.has_found
     }
 
+    /// Remembers that the `read` numbered `reading` ran in this call.
+    pub fn mark_read(&mut self, reading: u64) {
+        self.last_read = Some(reading);
+    }
+
+    /// True once a `read` has run in this call.
+    pub fn has_read(&self) -> bool {
+        self.last_read.is_some()
+    }
+
+    /// The number of the last `read` in this call, if any.
+    pub fn last_read(&self) -> Option<u64> {
+        self.last_read
+    }
+
     /// True when no command of this batch has run yet.
     pub fn is_untouched(&self) -> bool {
         self.succeeded == 0 && self.notes.is_empty()
@@ -475,9 +513,10 @@ impl CallLog {
     }
 
     /// Adds output for the model, such as an `inspect` result.
-    pub fn add_note(&mut self, note: &str) {
+    pub fn add_note(&mut self, note: &str) -> usize {
         let room = MAX_NOTES.saturating_sub(self.notes.chars().count());
         self.notes.extend(note.chars().take(room));
+        room.min(note.chars().count())
     }
 
     /// Where the last command left the pointer.
@@ -1284,5 +1323,89 @@ mod tests {
         let logged = loggable("open https://user:hunter2@example.com/private");
         assert!(!logged.contains("hunter2"), "{logged}");
         assert!(!logged.contains("private"), "{logged}");
+    }
+
+    #[test]
+    fn filled_and_picked_text_is_hidden_from_logs() {
+        assert_eq!(loggable("fill #2 hunter2"), "fill #2 <7 characters>");
+        assert_eq!(loggable("pick #1 Secret Option"), "pick #1 <13 characters>");
+        assert_eq!(loggable("  FILL #2 caf\u{e9}"), "fill #2 <4 characters>");
+        for line in ["fill #2 hunter2", "pick #1 Secret Option"] {
+            let logged = loggable(line);
+            assert!(!logged.contains("hunter2") && !logged.contains("Secret"), "{logged}");
+        }
+    }
+
+    #[test]
+    fn a_press_of_a_numbered_control_is_logged_as_it_is() {
+        assert_eq!(loggable("press #3"), "press #3");
+    }
+
+    #[test]
+    fn a_fill_line_that_cannot_be_read_is_hidden_whole() {
+        let logged = loggable("fill #2");
+        assert!(logged.starts_with("<not a command"), "{logged}");
+        let logged = loggable("fill #2 hunter2\tx");
+        assert!(!logged.contains("hunter2"), "{logged}");
+    }
+
+    #[test]
+    fn a_note_reports_how_much_of_it_was_kept() {
+        let mut log = CallLog::default();
+        assert_eq!(log.add_note("hello"), 5);
+        let long = "x".repeat(MAX_NOTES);
+        assert_eq!(log.add_note(&long), MAX_NOTES - 5);
+        assert_eq!(log.add_note("more"), 0);
+    }
+
+    #[test]
+    fn a_call_remembers_that_it_read() {
+        let mut log = CallLog::default();
+        assert!(!log.has_read());
+        log.mark_read(4);
+        log.mark_read(5);
+        assert!(log.has_read());
+        assert_eq!(log.last_read(), Some(5));
+    }
+
+    #[test]
+    fn a_renewed_session_gets_the_conversation_then_the_task() {
+        let both = renewal_context(Some("talk".to_owned()), Some("card".to_owned()));
+        assert_eq!(both.as_deref(), Some("talk\n\ncard"));
+        assert_eq!(renewal_context(None, Some("card".to_owned())).as_deref(), Some("card"));
+        assert_eq!(renewal_context(Some("talk".to_owned()), None).as_deref(), Some("talk"));
+        assert_eq!(renewal_context(None, None), None);
+    }
+
+    #[test]
+    fn empty_renewal_parts_are_kept_as_given() {
+        let both = renewal_context(Some(String::new()), Some(String::new()));
+        assert_eq!(both.as_deref(), Some("\n\n"));
+        assert_eq!(renewal_context(Some(String::new()), None).as_deref(), Some(""));
+        assert_eq!(renewal_context(None, Some(String::new())).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn the_conversation_comes_before_the_card_in_a_renewal() {
+        let text = renewal_context(Some("talk".to_owned()), Some("card".to_owned())).expect("both");
+        let (talk_at, card_at) = (text.find("talk").expect("talk"), text.find("card").expect("card"));
+        assert!(talk_at < card_at, "{text}");
+        assert!(text.ends_with("card"));
+    }
+
+    #[test]
+    fn very_long_renewal_parts_are_joined_whole() {
+        let talk = "t".repeat(100_000);
+        let card = "c".repeat(100_000);
+        let text = renewal_context(Some(talk.clone()), Some(card.clone())).expect("both");
+        assert_eq!(text.len(), talk.len() + card.len() + 2);
+        assert!(text.starts_with(&talk) && text.ends_with(&card));
+        assert_eq!(text[talk.len()..talk.len() + 2], *"\n\n");
+    }
+
+    #[test]
+    fn multibyte_and_multiline_renewal_parts_are_joined_without_change() {
+        let text = renewal_context(Some("é\n\"x\"".to_owned()), Some("日本\nline".to_owned())).expect("both");
+        assert_eq!(text, "é\n\"x\"\n\n日本\nline");
     }
 }

@@ -101,6 +101,159 @@ pub fn snapshot_frontmost() -> Result<Snapshot, InspectError> {
     Ok(Snapshot { app_name: app.name, bundle_id: app.bundle_id, process_id: app.process_id, root })
 }
 
+/// The frame of the element that has the keyboard focus in the frontmost app, if any.
+///
+/// # Errors
+/// Returns an error when Accessibility permission is missing or no app is frontmost.
+pub fn focused_frame() -> Result<Option<Frame>, InspectError> {
+    let (_, application) = frontmost_application()?;
+    let focused =
+        attribute(&application, "AXFocusedUIElement").and_then(|value| value.downcast::<AXUIElement>().ok());
+    Ok(focused.as_deref().and_then(frame))
+}
+
+/// What [`choose_menu_item`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuChoice {
+    /// An item was pressed. Whether it took is for the caller to check: a press on a menu
+    /// item often reports failure because the menu closes during it.
+    Pressed,
+    /// The menu is open, but no single item in it matches.
+    NotListed,
+    /// No new menu was found by the control.
+    NoMenu,
+}
+
+/// How many parents up from the focused element an open menu may be.
+const MAX_MENU_CLIMB: usize = 6;
+
+/// The open menu by `control` in the frontmost app: while a pop-up list is open it holds
+/// the keyboard focus, so it is found from the focused element up, never by searching the
+/// app. Failing that, the app's own top-level menus are looked at.
+fn open_menu_by(application: &AXUIElement, control: &Frame) -> Option<CFRetained<AXUIElement>> {
+    let is_menu = |element: &AXUIElement| text_attribute(element, "AXRole").as_deref() == Some("AXMenu");
+    let is_placed = |element: &AXUIElement| crate::read::is_menu_by(frame(element).as_ref(), control);
+    let mut element =
+        attribute(application, "AXFocusedUIElement").and_then(|value| value.downcast::<AXUIElement>().ok());
+    for _ in 0..MAX_MENU_CLIMB {
+        let Some(current) = element else { break };
+        if is_menu(&current) {
+            return is_placed(&current).then_some(current);
+        }
+        element = attribute(&current, "AXParent").and_then(|value| value.downcast::<AXUIElement>().ok());
+    }
+    child_elements(application)
+        .into_iter()
+        .flat_map(|child| {
+            let grandchildren = child_elements(&child);
+            std::iter::once(child).chain(grandchildren)
+        })
+        .find(|element| is_menu(element) && is_placed(element))
+}
+
+/// True when a list opened by `control` is open in the frontmost app.
+pub fn is_menu_open_by(control: &Frame) -> bool {
+    frontmost_application().is_ok_and(|(_, application)| open_menu_by(&application, control).is_some())
+}
+
+/// The document of the frontmost app's focused window (a file, or in a browser the page's
+/// address), which stays the same while the window's title changes as it is edited.
+///
+/// # Errors
+/// Returns an error when Accessibility permission is missing or no app is frontmost.
+pub fn front_window_document() -> Result<Option<String>, InspectError> {
+    let (_, application) = frontmost_application()?;
+    let window =
+        attribute(&application, "AXFocusedWindow").and_then(|value| value.downcast::<AXUIElement>().ok());
+    let Some(window) = window else { return Ok(None) };
+    if let Some(document) = text_attribute(&window, "AXDocument") {
+        return Ok(Some(document));
+    }
+    // Browsers that give no document for the window still give one for the web page.
+    Ok(web_area_address(&application, &window))
+}
+
+/// Most elements looked at while searching a window for its web page.
+const MAX_WEB_AREA_SEARCH: usize = 400;
+
+/// Longest the search for a window's web page may take.
+const WEB_AREA_TIME_BUDGET: Duration = Duration::from_secs(1);
+
+/// How many parents up from the focused element a web page may be.
+const MAX_WEB_AREA_CLIMB: usize = 60;
+
+/// The address of the web page in `window`: the one that holds the focus, or else the
+/// first found nearest the top.
+fn web_area_address(application: &AXUIElement, window: &AXUIElement) -> Option<String> {
+    // Each query can wait for the app; a slow one must not hold up the session.
+    let deadline = Instant::now() + WEB_AREA_TIME_BUDGET;
+    let mut element =
+        attribute(application, "AXFocusedUIElement").and_then(|value| value.downcast::<AXUIElement>().ok());
+    // The outermost web page above the focus: a frame inside the page has its own address,
+    // which must not count as another page.
+    let mut outermost = None;
+    for _ in 0..MAX_WEB_AREA_CLIMB {
+        let Some(current) = element else { break };
+        if Instant::now() >= deadline {
+            return None;
+        }
+        element = attribute(&current, "AXParent").and_then(|value| value.downcast::<AXUIElement>().ok());
+        if text_attribute(&current, "AXRole").as_deref() == Some("AXWebArea") {
+            outermost = Some(current);
+        }
+    }
+    if let Some(web_area) = outermost {
+        return address_of(&web_area);
+    }
+    // Breadth first, so the first page found is the outermost one.
+    let mut queue = std::collections::VecDeque::from([CFRetained::from(window)]);
+    let mut looked_at = 0;
+    while let Some(element) = queue.pop_front() {
+        looked_at += 1;
+        if looked_at > MAX_WEB_AREA_SEARCH || Instant::now() >= deadline {
+            return None;
+        }
+        if text_attribute(&element, "AXRole").as_deref() == Some("AXWebArea") {
+            return address_of(&element);
+        }
+        queue.extend(child_elements(&element));
+    }
+    None
+}
+
+/// A web page's address.
+fn address_of(web_area: &AXUIElement) -> Option<String> {
+    match attribute(web_area, "AXURL")?.downcast::<objc2_core_foundation::CFURL>() {
+        Ok(url) => Some(url.string().to_string()),
+        Err(other) => other.downcast_ref::<CFString>().map(ToString::to_string),
+    }
+}
+
+/// Finds the list that `control` opened (a pop-up button's list, also in web pages) and
+/// presses the item that `choose` picks from its titles.
+///
+/// # Errors
+/// Returns an error when Accessibility permission is missing or no app is frontmost.
+pub fn choose_menu_item(
+    control: &Frame,
+    choose: &dyn Fn(&[String]) -> Option<usize>,
+) -> Result<MenuChoice, InspectError> {
+    let (_, application) = frontmost_application()?;
+    let Some(menu) = open_menu_by(&application, control) else { return Ok(MenuChoice::NoMenu) };
+    let items: Vec<CFRetained<AXUIElement>> = child_elements(&menu)
+        .into_iter()
+        .filter(|item| text_attribute(item, "AXRole").as_deref() == Some("AXMenuItem"))
+        .collect();
+    let titles: Vec<String> =
+        items.iter().map(|item| text_attribute(item, "AXTitle").unwrap_or_default()).collect();
+    let Some(item) = choose(&titles).and_then(|index| items.get(index)) else {
+        return Ok(MenuChoice::NotListed);
+    };
+    // SAFETY: a valid element and action name. The status is not trusted either way.
+    let _ = unsafe { item.perform_action(&CFString::from_str("AXPress")) };
+    Ok(MenuChoice::Pressed)
+}
+
 /// What is left of a snapshot's limits.
 struct Budget {
     elements: usize,
@@ -123,7 +276,19 @@ fn read_element(element: &AXUIElement, depth: usize, budget: &mut Budget) -> Ele
     let title = read("AXTitle", budget)
         .filter(|title| !title.trim().is_empty())
         .or_else(|| read("AXDescription", budget));
-    let value = read("AXValue", budget);
+    // A password field is a text field with its own subrole. Its value is never read, and it
+    // is shown under its own role so nothing downstream mistakes it for a plain field.
+    // A text field whose subrole could not be read (the app did not answer) may be a
+    // password field: its value is left unread too, rather than risk it. Most plain fields
+    // have no subrole at all, and that is an answer.
+    let subrole = if budget.is_spent() { Subrole::Unread } else { subrole(element) };
+    let is_secure = role == "AXSecureTextField"
+        || matches!(&subrole, Subrole::Named(name) if name == "AXSecureTextField");
+    // A role that was not read either ("AXUnknown") could be a text field too.
+    let is_unanswered =
+        matches!(role.as_str(), "AXTextField" | "AXUnknown") && matches!(subrole, Subrole::Unread);
+    let value = if is_secure || is_unanswered { None } else { read("AXValue", budget) };
+    let role = if is_secure { "AXSecureTextField".to_owned() } else { role };
     let frame = if budget.is_spent() { None } else { frame(element) };
     let children = if depth >= MAX_DEPTH || budget.is_spent() {
         Vec::new()
@@ -216,6 +381,36 @@ fn attribute(element: &AXUIElement, name: &str) -> Option<CFRetained<CFType>> {
     }
     // SAFETY: on success the pointer is either null or an owned (+1) CoreFoundation object.
     NonNull::new(value.cast_mut()).map(|value| unsafe { CFRetained::from_raw(value) })
+}
+
+/// What an element answered when asked for its subrole.
+enum Subrole {
+    /// It has this subrole.
+    Named(String),
+    /// It has none, or does not support subroles.
+    Absent,
+    /// It did not answer: a time-out or another error.
+    Unread,
+}
+
+fn subrole(element: &AXUIElement) -> Subrole {
+    let name = CFString::from_str("AXSubrole");
+    let mut value: *const CFType = std::ptr::null();
+    // SAFETY: `value` is a valid place for one pointer; on success the function stores an
+    // object this code then owns.
+    let status = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
+    if status == AXError::NoValue || status == AXError::AttributeUnsupported {
+        return Subrole::Absent;
+    }
+    if status != AXError::Success {
+        return Subrole::Unread;
+    }
+    // SAFETY: on success the pointer is either null or an owned (+1) CoreFoundation object.
+    let value = NonNull::new(value.cast_mut()).map(|value| unsafe { CFRetained::<CFType>::from_raw(value) });
+    match value.as_ref().and_then(|value| value.downcast_ref::<CFString>()) {
+        Some(text) => Subrole::Named(text.to_string()),
+        None => Subrole::Absent,
+    }
 }
 
 /// An attribute rendered as text: strings as they are, numbers and booleans in plain form.
