@@ -156,6 +156,7 @@ impl<S: EventSink> Executor<S> {
             | Command::Zoom(_)
             | Command::Inspect
             | Command::Read
+            | Command::Grid { .. }
             | Command::Stop
             | Command::Draw(_)
             | Command::Clear { .. } => Err(InputError::NotInput),
