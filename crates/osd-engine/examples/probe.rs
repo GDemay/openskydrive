@@ -21,6 +21,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             instructions: instructions::build(1280, 828, false),
             voice: "marin".to_owned(),
             tools: Vec::new(),
+            is_text_only: false,
         },
         max_session: None,
     };
