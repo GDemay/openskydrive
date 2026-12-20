@@ -154,6 +154,7 @@ impl<S: EventSink> Executor<S> {
             | Command::Aimed { .. }
             | Command::Zoom(_)
             | Command::Inspect
+            | Command::Read
             | Command::Grid { .. }
             | Command::Stop
             | Command::Draw(_)

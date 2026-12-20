@@ -10,6 +10,10 @@ the version and date.
 ## [Unreleased]
 
 ### Added
+- **`read`:** the front window or web page as a short page of text: headings, text, and
+  its links, buttons, fields, boxes to tick and menus numbered with the point to click.
+  Only what is on the screen is listed, at most about 4000 characters, and a password
+  field's value is never read.
 - **Model evaluations on scripted screens:** `cargo run -p osd-engine --example
   model_eval` runs the real model in text mode on worlds described in words (search and
   open a course, a stop mid-task, reload until a build passes) and reports success, calls,
