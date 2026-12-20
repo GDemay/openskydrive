@@ -106,6 +106,12 @@ mod handle {
             Self::on_main(move |overlay| overlay.set_cursor_level(level));
         }
 
+        /// Shows a line about the running task in a pill at the top of the screen; `None`
+        /// takes it away. Drawings and `clear` leave it alone.
+        pub fn set_hud(&self, line: Option<String>) {
+            Self::on_main(move |overlay| overlay.set_hud(line.as_deref()));
+        }
+
         /// Shows an arc around the agent cursor that fills as `done` of `total` steps are
         /// finished; `None`, or no steps, takes it away.
         pub fn set_cursor_progress(&self, steps: Option<(u32, u32)>) {

@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Newsletter - Course Finder</title><link rel="stylesheet" href="style.css"></head>
+<body>
+<h1>Newsletter</h1>
+<form id="form">
+  <p><label for="name">Name</label><br><input id="name" type="text"></p>
+  <p><label for="email">Email</label><br><input id="email" type="email"></p>
+  <p><label><input id="weekly" type="checkbox"> Weekly digest</label></p>
+  <button type="submit">Sign up</button>
+</form>
+<p id="done"></p>
+<script>
+  document.getElementById("form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const name = document.getElementById("name").value.trim();
+    const email = document.getElementById("email").value.trim();
+    const weekly = document.getElementById("weekly").checked ? "weekly" : "monthly";
+    document.getElementById("done").textContent = name && email ? `Thanks ${name}, ${weekly} news goes to ${email}` : "Please fill in both fields.";
+  });
+</script>
+</body>
+</html>

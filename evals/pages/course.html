@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Course - Course Finder</title><link rel="stylesheet" href="style.css"></head>
+<body>
+<h1 id="name">Course</h1>
+<p id="about"></p>
+<p><label><input id="agree" type="checkbox"> I agree to pay for this course</label></p>
+<button id="enroll" type="button">Enroll</button>
+<p id="done"></p>
+<script>
+  const courses = {
+    "ml-foundations": ["Machine Learning Foundations", "12 weeks, 49 dollars. Linear models, trees, and how to evaluate them."],
+    "deep-learning": ["Deep Learning in Practice", "8 weeks, 79 dollars. Networks for images and text."],
+    "statistics": ["Statistics for Data Science", "6 weeks, free. Probability, tests and regression."],
+  };
+  const id = new URLSearchParams(location.search).get("id") || "ml-foundations";
+  const [name, about] = courses[id] || courses["ml-foundations"];
+  document.getElementById("name").textContent = name;
+  document.title = name + " - Course Finder";
+  document.getElementById("about").textContent = about;
+  document.getElementById("enroll").addEventListener("click", () => {
+    const done = document.getElementById("done");
+    done.textContent = document.getElementById("agree").checked ? "Enrolled in " + name : "Please tick the box first.";
+  });
+</script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Results - Course Finder</title><link rel="stylesheet" href="style.css"></head>
+<body>
+<h1>Results</h1>
+<p id="summary">Showing courses.</p>
+<div class="result"><a href="course.html?id=ml-foundations">Machine Learning Foundations</a><div class="price">12 weeks · 49 dollars</div></div>
+<div class="result"><a href="course.html?id=deep-learning">Deep Learning in Practice</a><div class="price">8 weeks · 79 dollars</div></div>
+<div class="result"><a href="course.html?id=statistics">Statistics for Data Science</a><div class="price">6 weeks · free</div></div>
+<script>
+  const query = new URLSearchParams(location.search).get("q") || "";
+  document.getElementById("summary").textContent = query ? `3 courses for "${query}"` : "Showing all courses.";
+</script>
+</body>
+</html>
