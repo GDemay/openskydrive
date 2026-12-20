@@ -99,9 +99,12 @@ impl ScreenCapturer {
     /// Takes an enlarged picture of `region` (in picture pixels). The result has the same
     /// pixel size as a full picture, so the region appears larger and sharper.
     ///
+    /// `shows_cursor` draws the pointer in it: wanted for a zoom, unwanted when watching the
+    /// region for changes, where the pointer moving or changing shape is not the content.
+    ///
     /// # Errors
     /// As [`ScreenCapturer::capture`].
-    pub fn capture_region(&self, region: Region) -> Result<Frame, CaptureError> {
+    pub fn capture_region(&self, region: Region, shows_cursor: bool) -> Result<Frame, CaptureError> {
         let scale = self.points_per_pixel;
         let source = CGRect {
             origin: CGPoint { x: region.left * scale, y: region.top * scale },
@@ -116,7 +119,7 @@ impl ScreenCapturer {
             configuration.setSourceRect(source);
             configuration.setWidth(self.width as usize);
             configuration.setHeight(self.height as usize);
-            configuration.setShowsCursor(true);
+            configuration.setShowsCursor(shows_cursor);
             configuration
         };
         self.capture_with(&configuration)
