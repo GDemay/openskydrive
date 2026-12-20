@@ -1,6 +1,7 @@
 //! The WebSocket connection to the OpenAI Realtime API.
 
 use crate::protocol::SessionSettings;
+use crate::reply_mode::SharedReplyMode;
 use crate::session::Session;
 use crate::{EngineError, EngineEvent, EngineInput};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
@@ -77,7 +78,7 @@ pub async fn run(
     events: UnboundedSender<EngineEvent>,
 ) -> Result<(), EngineError> {
     let mut on_event = |event| events.send(event).is_ok();
-    run_session(config, &mut inputs, &mut on_event).await.map(|_| ())
+    run_session(config, SharedReplyMode::default(), &mut inputs, &mut on_event).await.map(|_| ())
 }
 
 /// How long the service may take to answer the connection, and then to accept the session.
@@ -103,11 +104,14 @@ struct Timeouts {
 /// A session that reaches `max_session` ends at the next moment the model is neither
 /// replying nor acting, and at the latest four minutes later.
 ///
+/// Each reply is spoken or written as `reply_mode` says when it is asked for.
+///
 /// # Errors
 /// Returns an error when the connection cannot be opened, the service does not accept the
 /// session in time, or the connection breaks.
 pub async fn run_session(
     config: RealtimeConfig,
+    reply_mode: SharedReplyMode,
     inputs: &mut UnboundedReceiver<EngineInput>,
     on_event: &mut (dyn FnMut(EngineEvent) -> bool + Send),
 ) -> Result<SessionEnd, EngineError> {
@@ -133,7 +137,7 @@ pub async fn run_session(
         .map_err(|error| EngineError::Connection(error.to_string()))?;
     drive_session(
         socket,
-        config.settings,
+        Session::with_reply_mode(config.settings, reply_mode),
         config.max_session,
         Timeouts { ready: SETUP_TIMEOUT, send: SEND_TIMEOUT, close: CLOSE_TIMEOUT },
         inputs,
@@ -144,7 +148,7 @@ pub async fn run_session(
 
 async fn drive_session<S>(
     socket: S,
-    settings: SessionSettings,
+    mut session: Session,
     max_session: Option<Duration>,
     timeouts: Timeouts,
     inputs: &mut UnboundedReceiver<EngineInput>,
@@ -154,7 +158,6 @@ where
     S: Sink<Message, Error = WsError> + Stream<Item = Result<Message, WsError>> + Unpin,
 {
     let (mut writer, mut reader) = socket.split();
-    let mut session = Session::new(settings);
     let time_limit = async {
         match max_session {
             Some(limit) => tokio::time::sleep(limit).await,
@@ -315,7 +318,8 @@ mod tests {
                 send: Duration::ZERO,
                 close: Duration::from_secs(5),
             };
-            let outcome = drive_session(socket, settings(), None, timeouts, &mut rx, &mut on_event).await;
+            let outcome =
+                drive_session(socket, Session::new(settings()), None, timeouts, &mut rx, &mut on_event).await;
             match outcome {
                 Err(EngineError::Connection(message)) => {
                     assert_eq!(message, "the service did not accept a message in time");
@@ -337,22 +341,31 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         drop(tx);
         let mut on_event = |_| true;
-        let end = drive_session(socket, settings(), None, timeouts, &mut rx, &mut on_event).await;
+        let end =
+            drive_session(socket, Session::new(settings()), None, timeouts, &mut rx, &mut on_event).await;
         assert_eq!(end.ok(), Some(SessionEnd::InputsClosed));
 
         let (mut socket, _) = FakeSocket::new(vec![Message::Close(None)]);
         socket.stall_close = true;
         let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut on_event = |_| true;
-        let end = drive_session(socket, settings(), None, timeouts, &mut rx, &mut on_event).await;
+        let end =
+            drive_session(socket, Session::new(settings()), None, timeouts, &mut rx, &mut on_event).await;
         assert_eq!(end.ok(), Some(SessionEnd::ServerClosed));
 
         let (mut socket, _) = FakeSocket::new(vec![]);
         socket.stall_close = true;
         let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut on_event = |_| true;
-        let end =
-            drive_session(socket, settings(), Some(Duration::ZERO), timeouts, &mut rx, &mut on_event).await;
+        let end = drive_session(
+            socket,
+            Session::new(settings()),
+            Some(Duration::ZERO),
+            timeouts,
+            &mut rx,
+            &mut on_event,
+        )
+        .await;
         assert_eq!(end.ok(), Some(SessionEnd::TimeLimit));
     }
 
@@ -374,7 +387,8 @@ mod tests {
             send: Duration::from_secs(5),
             close: Duration::from_secs(5),
         };
-        let end = drive_session(socket, settings(), None, timeouts, &mut rx, &mut on_event).await;
+        let end =
+            drive_session(socket, Session::new(settings()), None, timeouts, &mut rx, &mut on_event).await;
         assert_eq!(end.ok(), Some(SessionEnd::ServerClosed));
         assert_eq!(events, vec![EngineEvent::Ready]);
         let sent = sent.lock().expect("sent lock");
@@ -392,7 +406,14 @@ mod tests {
             send: Duration::from_secs(5),
             close: Duration::from_secs(5),
         };
-        let drive = drive_session(socket, settings(), Some(Duration::MAX), timeouts, &mut rx, &mut on_event);
+        let drive = drive_session(
+            socket,
+            Session::new(settings()),
+            Some(Duration::MAX),
+            timeouts,
+            &mut rx,
+            &mut on_event,
+        );
         let close_after_first_poll = async {
             // Yield once so `drive_session` polls every `select!` branch, including `hard_limit`.
             tokio::task::yield_now().await;
@@ -411,7 +432,7 @@ mod tests {
             max_session: None,
         };
         let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let outcome = run_session(config, &mut rx, &mut |_| true).await;
+        let outcome = run_session(config, SharedReplyMode::default(), &mut rx, &mut |_| true).await;
         assert!(matches!(outcome, Err(EngineError::Connection(ref msg)) if msg.contains("model")));
     }
 }

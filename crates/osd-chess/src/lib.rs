@@ -27,6 +27,8 @@ pub const TOOL_NAME: &str = "chess_move";
 /// Half a second searches about 18 moves deep: far stronger than the computers and bots
 /// the assistant plays, and quick enough not to slow the game.
 const DEFAULT_THINK: Duration = Duration::from_millis(500);
+/// How long Stockfish thinks in a fast game, where the clock matters more than depth.
+const BULLET_THINK: Duration = Duration::from_millis(200);
 /// The board name when the model gives none.
 const DEFAULT_BOARD: &str = "board";
 /// Longest grid name, as `grid` allows.
@@ -66,7 +68,7 @@ const COMPUTERS_ONLY_RULE: &str = "Use it only in a game against a computer or a
 const ANYONE_RULE: &str = "The person has also allowed it in games against a person who knows and agreed, such as a friend they challenged, for this session only. Use it there only when the person has said the opponent knows; if they have not, ask first. Never use it in a rated, arena or tournament game, or against a stranger.";
 
 /// How to play with the tool, whoever the opponent is.
-const HOW_TO_PLAY: &str = "For each move, call `chess_move` with every move of the game so far, in order, the side you play, and `play: true`: it finds the board on the screen the first time, plays the best move and waits for the opponent's reply, all in that one call, and its result shows the board after both moves. Do not measure the board or set a grid yourself; only if it says no board was found, set one with `grid board ...` (`flipped` when you play black) and call again. When the result names the opponent's reply and the moves so far, pass those moves next time as they are; only when it does not, read the reply from the page's move list (`read`), else from the board. A game is one piece of work: keep calling until it ends, and do not speak between moves. When it is the opponent's turn, never stop to wait: run `wait until changed up to 30000`, then call again. If it says a move is not legal, you misread the game: read the move list or the board again. If it says Stockfish is not installed, choose your moves yourself, carefully: before each move, check what every piece attacks and what your move leaves undefended.";
+const HOW_TO_PLAY: &str = "To play a game, call `chess_move` with the side you play, `play: true` and `moves`: \"\" for a new game, else the moves so far. It finds the board on the screen, plays the best move, and keeps playing: after each reply it sees on the board it plays the next move by itself, until the game ends or something needs you, and then its result says what. To carry on after that, call it again without `moves`: it remembers the game. Pass `moves` only for a new game or when it asks you to (it could not read a reply). For a bullet or other fast game add `speed: \"bullet\"`. Do not speak between calls in a game, and never stop to wait for the opponent: call again. Do not measure the board or set a grid yourself; only if it says no board was found, set one with `grid board ...` (`flipped` when you play black) and call again. If it says a move is not legal, read the move list again and pass it. If it says Stockfish is not installed, choose your moves yourself, carefully: before each move, check what every piece attacks and what your move leaves undefended.";
 
 /// Told to the model once, with the other instructions.
 pub fn instructions_note(opponents: Opponents) -> String {
@@ -178,6 +180,18 @@ pub struct ChessTool {
     /// instead of making the person wait for every move.
     failed_start: Option<(Instant, String)>,
     retry_wait: Duration,
+    /// The game being played with `play`, as far as the tool has seen it: a call without
+    /// `moves` carries on from here.
+    game: Option<Game>,
+}
+
+/// The game a tool is playing: where it stands, and how it was asked to play.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Game {
+    position: Position,
+    playing_as: Color,
+    board: String,
+    think: Duration,
 }
 
 impl ChessTool {
@@ -191,7 +205,7 @@ impl ChessTool {
 
     /// A tool that starts its engine with `starter`.
     pub fn new(starter: Starter) -> Self {
-        Self { engine: None, starter, failed_start: None, retry_wait: START_RETRY_WAIT }
+        Self { engine: None, starter, failed_start: None, retry_wait: START_RETRY_WAIT, game: None }
     }
 
     /// Answers one call, whose `arguments` are the model's JSON text, with the report only.
@@ -202,11 +216,112 @@ impl ChessTool {
     /// Answers one call: the report, and the move for the app to play when the model asked
     /// for that with `play`.
     pub fn respond(&mut self, arguments: &str, should_stop: &dyn Fn() -> bool) -> Answer {
-        let request = match Request::parse(arguments) {
-            Ok(request) => request,
-            Err(report) => return Answer::report(report),
+        match Request::parse(arguments) {
+            Ok(request) => self.respond_to(&request, should_stop),
+            Err(report) => Answer::report(report),
+        }
+    }
+
+    /// The next move of the game the tool is playing, to play it on without the model: after
+    /// a reply was recorded with [`Self::record`]. None when no game is being played.
+    pub fn next_move(&mut self, should_stop: &dyn Fn() -> bool) -> Option<Answer> {
+        let game = self.game.as_ref()?;
+        let request = Request {
+            moves: None,
+            fen: None,
+            playing_as: game.playing_as,
+            think: game.think,
+            play: true,
+            board: game.board.clone(),
         };
-        let report = self.report_for(&request, should_stop);
+        Some(self.respond_to(&request, should_stop))
+    }
+
+    /// Records what happened on the board after `play`: the move itself, once it was made,
+    /// and the reply, when one was seen; a reply seen later is recorded with the same
+    /// `play`, and the move is then not added again. A game that is over is forgotten.
+    pub fn record(&mut self, play: &Play, reply: Option<Move>) {
+        let Some(game) = self.game.as_mut() else { return };
+        let mut moves = game.position.moves.clone();
+        if game.position.board.side_to_move() == game.playing_as {
+            moves.push(play.own);
+        }
+        moves.extend(reply);
+        match Position::new(game.position.start.clone(), moves) {
+            Ok(position)
+                if position.board.status() == GameStatus::Ongoing
+                    && !is_insufficient_material(&position.board)
+                    && position.repetitions() < 3 =>
+            {
+                game.position = position;
+            }
+            _ => self.game = None,
+        }
+    }
+
+    /// True while the tool is playing a game that is not over.
+    pub fn is_playing(&self) -> bool {
+        self.game.is_some()
+    }
+
+    /// True while the game being played waits for the opponent's reply: a call then first
+    /// looks for it on the board.
+    pub fn is_awaiting_reply(&self) -> bool {
+        self.game.as_ref().is_some_and(|game| game.position.board.side_to_move() != game.playing_as)
+    }
+
+    /// True while the game being played as `playing_as` (`white` or `black`) waits for the
+    /// opponent's reply.
+    pub fn is_awaiting_reply_for(&self, playing_as: &str) -> bool {
+        let side = match playing_as.to_ascii_lowercase().as_str() {
+            "white" => Color::White,
+            "black" => Color::Black,
+            _ => return false,
+        };
+        self.is_awaiting_reply() && self.game.as_ref().is_some_and(|game| game.playing_as == side)
+    }
+
+    /// Forgets the game being played, as when the person stops.
+    pub fn forget_game(&mut self) {
+        self.game = None;
+    }
+
+    /// The game's moves so far in standard notation, the last `count` of them.
+    pub fn recent_moves(&self, count: usize) -> String {
+        let Some(game) = &self.game else { return String::new() };
+        let written = written_moves(&game.position.start, &game.position.moves);
+        written[written.len().saturating_sub(count)..].join(" ")
+    }
+
+    fn respond_to(&mut self, request: &Request, should_stop: &dyn Fn() -> bool) -> Answer {
+        // Without `moves` or `fen`, the game the tool is playing carries on, when it is the
+        // same side's; with no such game there is nothing to carry on.
+        let is_carrying_on = request.moves.is_none() && request.fen.is_none();
+        // Moves or a position given start over: an older game is not carried on after it,
+        // even when this call fails.
+        if !is_carrying_on {
+            self.game = None;
+        }
+        let recorded = match &self.game {
+            Some(game) if is_carrying_on && game.playing_as == request.playing_as => {
+                Some(game.position.clone())
+            }
+            _ if is_carrying_on => {
+                return Answer::report(
+                    "No game of yours is being played by this tool now: pass `moves`, \"\" for a new game."
+                        .to_owned(),
+                );
+            }
+            _ => None,
+        };
+        let position = match recorded {
+            Some(position) => position,
+            None => match request.position() {
+                Ok(position) => position,
+                Err(report) => return Answer::report(report),
+            },
+        };
+        let report = self.report_for(request, position, should_stop);
         let Some((position, best)) = report.1 else { return Answer::report(report.0) };
         if !request.play {
             return Answer::report(report.0);
@@ -217,8 +332,14 @@ impl ChessTool {
         let is_last_move = Position::new(position.start.clone(), moves.clone()).map_or(true, |after| {
             after.board.status() != GameStatus::Ongoing || is_insufficient_material(&after.board)
         });
-        let moves_so_far = written_moves(&position.start, &moves);
         let marked = marked_now(&position);
+        let before = position.board.clone();
+        self.game = Some(Game {
+            position,
+            playing_as: request.playing_as,
+            board: request.board.clone(),
+            think: request.think,
+        });
         Answer {
             report: report.0,
             play: Some(Play {
@@ -227,9 +348,8 @@ impl ChessTool {
                 to: best.to.to_string(),
                 is_reply_expected: !is_last_move,
                 is_flipped: request.playing_as == Color::Black,
-                before: position.board.clone(),
+                before,
                 own: best,
-                moves_so_far,
                 marked,
             }),
         }
@@ -239,12 +359,9 @@ impl ChessTool {
     fn report_for(
         &mut self,
         request: &Request,
+        position: Position,
         should_stop: &dyn Fn() -> bool,
     ) -> (String, Option<(Position, Move)>) {
-        let position = match request.position() {
-            Ok(position) => position,
-            Err(report) => return (report, None),
-        };
         if let Some(report) = finished_report(&position) {
             return (report, None);
         }
@@ -252,7 +369,7 @@ impl ChessTool {
         let to_move = board.side_to_move();
         if request.playing_as != to_move {
             let report = format!(
-                "It is {}'s turn, not yours ({}): run `wait until changed up to 30000` for the opponent's move, then call again with it added. If the opponent has moved, the move list you gave is missing it.",
+                "It is {}'s turn, not yours ({}): run `wait until changed up to 30000` for the opponent's move, then call again with `moves` including it. If the opponent has moved, the move list you gave is missing it.",
                 notation::side_name(to_move),
                 notation::side_name(request.playing_as)
             );
@@ -333,8 +450,6 @@ pub struct Play {
     pub before: Board,
     /// The move.
     pub own: Move,
-    /// The game's moves in standard notation, this one included, as the model passes them.
-    pub moves_so_far: Vec<String>,
     /// Squares a site marks before the move (the last move's, a king in check), whose marks
     /// the move clears: not a sign of a reply.
     pub marked: Vec<cozy_chess::Square>,
@@ -350,18 +465,18 @@ impl Play {
         after.status() != GameStatus::Ongoing
     }
 
-    /// What the model is told when the opponent's reply was seen on the board: the reply,
-    /// and the whole move list to pass next time, so it need not read it from the page.
-    pub fn reply_note(&self, reply: Move) -> String {
+    /// The move in standard notation, such as `Nf3`.
+    pub fn written(&self) -> String {
+        notation::san(&self.before, self.own)
+    }
+
+    /// `reply`, the opponent's answer to the move, in standard notation.
+    pub fn written_reply(&self, reply: Move) -> String {
         let mut after = self.before.clone();
-        let written = match notation::play(&mut after, self.own) {
+        match notation::play(&mut after, self.own) {
             Ok(()) => notation::san(&after, reply),
             Err(_) => reply.to_string(),
-        };
-        format!(
-            "The opponent replied {written} (seen on the board). Moves so far, to pass as `moves` next time: {} {written}",
-            self.moves_so_far.join(" ")
-        )
+        }
     }
 }
 
@@ -411,7 +526,12 @@ pub fn spec(opponents: Opponents) -> (String, Value) {
         "properties": {
             "moves": {
                 "type": "string",
-                "description": "Every move of the game so far, in order, as the move list shows them (`e4 e5 Nf3 Nc6`, move numbers allowed) or as squares (`e2e4 e7e5`). Empty at the start. With `fen`, the moves after that position."
+                "description": "Every move of the game so far, in order, as the move list shows them (`e4 e5 Nf3 Nc6`, move numbers allowed) or as squares (`e2e4 e7e5`). \"\" for a new game. Leave it out to carry on the game this tool is playing. With `fen`, the moves after that position."
+            },
+            "speed": {
+                "type": "string",
+                "enum": ["normal", "bullet"],
+                "description": "Optional: `bullet` for a fast game, where Stockfish thinks less so the clock lasts."
             },
             "fen": {
                 "type": "string",
@@ -426,11 +546,11 @@ pub fn spec(opponents: Opponents) -> (String, Value) {
             },
             "play": {
                 "type": "boolean",
-                "description": "Also play the move on the board named with `grid`, then wait for the opponent's reply, all in this call: the result shows the board after both moves."
+                "description": "Also play the move on the board named with `grid`, and keep playing after each reply seen on the board until the game ends or something needs you."
             },
             "board": { "type": "string", "description": "Optional: the name given with `grid`, `board` by default." }
         },
-        "required": ["moves", "playing_as"],
+        "required": ["playing_as"],
         "additionalProperties": false
     });
     (description, parameters)
@@ -439,7 +559,8 @@ pub fn spec(opponents: Opponents) -> (String, Value) {
 /// One call's arguments, checked.
 #[derive(Debug, Clone, PartialEq)]
 struct Request {
-    moves: Vec<String>,
+    /// None when the call leaves `moves` out, to carry on the recorded game.
+    moves: Option<Vec<String>>,
     fen: Option<String>,
     playing_as: Color,
     think: Duration,
@@ -454,15 +575,15 @@ impl Request {
         let value: Value = serde_json::from_str(arguments)
             .map_err(|_| "The arguments are not JSON; give `moves` and `playing_as`.".to_owned())?;
         let moves_text = match value.get("moves") {
-            None | Some(Value::Null) => "",
-            Some(Value::String(text)) => text.as_str(),
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(text.as_str()),
             Some(_) => return Err("`moves` must be text, such as \"e4 e5 Nf3\".".to_owned()),
         };
-        if moves_text.chars().count() > MAX_MOVES_TEXT {
+        if moves_text.is_some_and(|text| text.chars().count() > MAX_MOVES_TEXT) {
             return Err("`moves` is too long to be one game.".to_owned());
         }
-        let moves = move_words(moves_text);
-        if moves.len() > MAX_MOVES {
+        let moves = moves_text.map(move_words);
+        if moves.as_ref().is_some_and(|moves| moves.len() > MAX_MOVES) {
             return Err("`moves` has too many moves to be one game.".to_owned());
         }
         let fen = match value.get("fen") {
@@ -479,8 +600,12 @@ impl Request {
                 Some("black") => Color::Black,
                 _ => return Err("`playing_as` must be \"white\" or \"black\": the side you play.".to_owned()),
             };
+        let default_think = match value.get("speed").and_then(Value::as_str) {
+            Some("bullet") => BULLET_THINK,
+            _ => DEFAULT_THINK,
+        };
         let think = match value.get("seconds") {
-            None | Some(Value::Null) => DEFAULT_THINK,
+            None | Some(Value::Null) => default_think,
             Some(seconds) => {
                 let seconds = seconds.as_f64().filter(|seconds| seconds.is_finite()).ok_or_else(|| {
                     format!("`seconds` must be a number from {} to {}.", THINK_RANGE.0, THINK_RANGE.1)
@@ -512,9 +637,10 @@ impl Request {
                     .to_owned()
             })?,
         };
+        let words = self.moves.as_deref().unwrap_or_default();
         let mut board = start.clone();
-        let mut moves = Vec::with_capacity(self.moves.len());
-        for (index, word) in self.moves.iter().enumerate() {
+        let mut moves = Vec::with_capacity(words.len());
+        for (index, word) in words.iter().enumerate() {
             let side = board.side_to_move();
             let number = board.fullmove_number();
             let mv = notation::parse_move(&board, word)
@@ -1166,7 +1292,6 @@ mod tests {
                 is_flipped: false,
                 before: answer.play.as_ref().map(|play| play.before.clone()).expect("a move"),
                 own: answer.play.as_ref().map(|play| play.own).expect("a move"),
-                moves_so_far: vec!["e4".to_owned(), "e5".to_owned(), "Nf3".to_owned()],
                 marked: vec![cozy_chess::Square::E7, cozy_chess::Square::E5],
             })
         );
@@ -1203,18 +1328,160 @@ mod tests {
         assert_eq!(answer.play.map(|play| play.is_reply_expected), Some(false), "{}", answer.report);
     }
 
+    /// The move `word` in the position the tool's game has reached after `play`.
+    fn reply_to(play: &Play, word: &str) -> Move {
+        let mut after = play.before.clone();
+        notation::play(&mut after, play.own).expect("legal");
+        notation::parse_move(&after, word).expect("legal")
+    }
+
     #[test]
-    fn a_reply_seen_on_the_board_comes_with_the_moves_to_pass_next() {
+    fn a_reply_seen_on_the_board_is_written_as_the_move_list_shows_it() {
         let (mut tool, _, _) = tool(None);
         let answer = tool.respond(r#"{"moves": "1. e4 e5", "playing_as": "white", "play": true}"#, &never);
         let play = answer.play.expect("a move to play");
-        let mut after = play.before.clone();
-        notation::play(&mut after, play.own).expect("legal");
-        let reply = notation::parse_move(&after, "Nc6").expect("legal");
-        assert_eq!(
-            play.reply_note(reply),
-            "The opponent replied Nc6 (seen on the board). Moves so far, to pass as `moves` next time: e4 e5 Nf3 Nc6"
-        );
+        assert_eq!(play.written(), "Nf3");
+        assert_eq!(play.written_reply(reply_to(&play, "Nc6")), "Nc6");
+    }
+
+    #[test]
+    fn the_game_carries_on_from_what_the_tool_recorded() {
+        let (mut tool, _, _) = tool(None);
+        let play = tool
+            .respond(r#"{"moves": "", "playing_as": "white", "play": true}"#, &never)
+            .play
+            .expect("a move");
+        assert!(!tool.is_awaiting_reply(), "nothing is recorded before the move is made");
+        tool.record(&play, None);
+        assert!(tool.is_awaiting_reply());
+        assert!(tool.is_awaiting_reply_for("white"));
+        assert!(!tool.is_awaiting_reply_for("black"));
+        let reply = reply_to(&play, "e5");
+        tool.record(&play, Some(reply));
+        assert!(!tool.is_awaiting_reply());
+        assert_eq!(tool.recent_moves(10), "Nf3 e5");
+        // The model leaves `moves` out to carry on, and the next move needs no model at all.
+        let answer = tool.respond(r#"{"playing_as": "white", "play": true}"#, &never);
+        assert!(answer.report.starts_with("White to move (move 2)."), "{}", answer.report);
+        let next = tool.next_move(&never).expect("a game is going on");
+        assert!(next.report.starts_with("White to move (move 2)."), "{}", next.report);
+    }
+
+    #[test]
+    fn moves_given_start_the_game_over_and_a_new_game_starts_empty() {
+        let (mut tool, _, _) = tool(None);
+        let play = tool
+            .respond(r#"{"moves": "e4 e5", "playing_as": "white", "play": true}"#, &never)
+            .play
+            .expect("a move");
+        tool.record(&play, Some(reply_to(&play, "Nc6")));
+        let answer = tool.respond(r#"{"moves": "", "playing_as": "white", "play": true}"#, &never);
+        assert!(answer.report.starts_with("White to move (move 1)."), "{}", answer.report);
+        // The other side's game is not this one, and there is no game of black's to carry on.
+        let answer = tool.respond(r#"{"playing_as": "black", "play": true}"#, &never);
+        assert!(answer.report.starts_with("No game of yours"), "{}", answer.report);
+    }
+
+    #[test]
+    fn a_game_that_ends_is_forgotten() {
+        let (mut tool, _) = fixed_tool(analysis("g2g4", Some(Score::Centipawns(-900)), &["g2g4"]));
+        let play = tool
+            .respond(r#"{"moves": "f3 e5", "playing_as": "white", "play": true}"#, &never)
+            .play
+            .expect("a move");
+        tool.record(&play, Some(reply_to(&play, "Qh4#")));
+        assert!(tool.next_move(&never).is_none());
+        assert_eq!(tool.recent_moves(4), "");
+    }
+
+    #[test]
+    fn carrying_on_needs_a_game_and_a_puzzle_is_not_one() {
+        let (mut tool, _, _) = tool(None);
+        let answer = tool.respond(r#"{"playing_as": "white", "play": true}"#, &never);
+        assert!(answer.play.is_none());
+        assert!(answer.report.starts_with("No game of yours is being played"), "{}", answer.report);
+        let play = tool
+            .respond(r#"{"moves": "e4 e5", "playing_as": "white", "play": true}"#, &never)
+            .play
+            .expect("a move");
+        tool.record(&play, Some(reply_to(&play, "Nc6")));
+        // A puzzle's position is its own, not the game's.
+        let fen = r#"{"fen": "4k3/8/8/8/8/8/8/4K2R w K - 0 1", "playing_as": "white"}"#;
+        let answer = tool.respond(fen, &never);
+        assert!(answer.report.starts_with("White to move (move 1)."), "{}", answer.report);
+    }
+
+    #[test]
+    fn a_game_drawn_by_too_few_pieces_is_forgotten() {
+        let (mut tool, _) = fixed_tool(analysis("e1f2", None, &["e1f2"]));
+        let fen = r#"{"moves": "", "fen": "4k3/8/8/8/8/6n1/8/4K2B w - - 0 1", "playing_as": "white", "play": true}"#;
+        let play = tool.respond(fen, &never).play.expect("a move");
+        assert!(tool.is_playing());
+        // The knight takes the bishop: a king against a king and knight is a draw.
+        tool.record(&play, Some(reply_to(&play, "Nxh1+")));
+        assert!(!tool.is_playing());
+    }
+
+    #[test]
+    fn a_third_repetition_forgets_the_game() {
+        let (mut tool, _) = fixed_tool(analysis("f3g1", None, &["f3g1"]));
+        let moves = r#"{"moves": "Nf3 Nf6 Ng1 Ng8 Nf3 Nf6", "playing_as": "white", "play": true}"#;
+        let play = tool.respond(moves, &never).play.expect("a move");
+        assert!(tool.is_playing());
+        // Ng1 and Ng8 bring the starting position up for the third time.
+        tool.record(&play, Some(reply_to(&play, "Ng8")));
+        assert!(!tool.is_playing());
+        assert!(tool.next_move(&never).is_none());
+    }
+
+    #[test]
+    fn a_late_reply_does_not_add_the_move_twice() {
+        let (mut tool, _, _) = tool(None);
+        let play = tool
+            .respond(r#"{"moves": "e4 e5", "playing_as": "white", "play": true}"#, &never)
+            .play
+            .expect("a move");
+        tool.record(&play, None);
+        assert_eq!(tool.recent_moves(10), "e4 e5 Nf3");
+        tool.record(&play, Some(reply_to(&play, "Nc6")));
+        assert_eq!(tool.recent_moves(10), "e4 e5 Nf3 Nc6");
+        assert!(!tool.is_awaiting_reply());
+    }
+
+    #[test]
+    fn recording_without_a_game_changes_nothing() {
+        let (mut tool, _, _) = tool(None);
+        let play = tool
+            .respond(r#"{"moves": "", "playing_as": "white", "play": true}"#, &never)
+            .play
+            .expect("a move");
+        tool.forget_game();
+        tool.record(&play, None);
+        assert!(!tool.is_playing());
+        assert!(!tool.is_awaiting_reply());
+        assert_eq!(tool.recent_moves(5), "");
+    }
+
+    #[test]
+    fn a_fen_given_is_not_carrying_on() {
+        let (mut tool, _, _) = tool(None);
+        let play = tool
+            .respond(r#"{"moves": "e4 e5", "playing_as": "white", "play": true}"#, &never)
+            .play
+            .expect("a move");
+        tool.record(&play, Some(reply_to(&play, "Nc6")));
+        let fen = r#"{"fen": "4k3/8/8/8/8/8/8/4K2R w K - 0 1", "playing_as": "white", "play": true}"#;
+        let answer = tool.respond(fen, &never);
+        assert!(answer.report.starts_with("White to move (move 1)."), "{}", answer.report);
+    }
+
+    #[test]
+    fn a_bullet_game_thinks_less() {
+        let (mut tool, thinks) = fixed_tool(analysis("e2e4", None, &["e2e4"]));
+        tool.respond(r#"{"moves": "", "playing_as": "white", "speed": "bullet"}"#, &never);
+        tool.respond(r#"{"moves": "", "playing_as": "white"}"#, &never);
+        let thinks = thinks.lock().expect("thinks").clone();
+        assert_eq!(thinks, vec![BULLET_THINK, DEFAULT_THINK]);
     }
 
     #[test]
@@ -1266,11 +1533,13 @@ mod tests {
     }
 
     #[test]
-    fn moves_that_are_missing_or_null_are_an_empty_list() {
+    fn moves_left_out_with_no_game_are_asked_for_and_an_empty_list_is_the_start() {
         let (mut tool, _, _) = tool(None);
+        for arguments in [r#"{"playing_as": "white"}"#, r#"{"moves": null, "playing_as": "white"}"#] {
+            let report = tool.answer(arguments, &never);
+            assert!(report.starts_with("No game of yours"), "{arguments}: {report}");
+        }
         for arguments in [
-            r#"{"playing_as": "white"}"#,
-            r#"{"moves": null, "playing_as": "white"}"#,
             r#"{"moves": "", "playing_as": "white"}"#,
             r#"{"moves": "   ", "playing_as": "white"}"#,
             r#"{"moves": "1-0", "playing_as": "white"}"#,
@@ -1307,7 +1576,7 @@ mod tests {
         let exactly = "e4 ".repeat(MAX_MOVES);
         let request =
             Request::parse(&format!(r#"{{"moves": "{exactly}", "playing_as": "white"}}"#)).expect("valid");
-        assert_eq!(request.moves.len(), MAX_MOVES);
+        assert_eq!(request.moves.map(|moves| moves.len()), Some(MAX_MOVES));
     }
 
     /// A long legal game: knights shuffle for 96 plies, then a pawn pair resets the clock.
@@ -1668,7 +1937,7 @@ mod tests {
         let (description, parameters) = spec(Opponents::ComputersOnly);
         assert!(description.contains("never in a game against a person"));
         assert_eq!(TOOL_NAME, "chess_move");
-        assert_eq!(parameters["required"], json!(["moves", "playing_as"]));
+        assert_eq!(parameters["required"], json!(["playing_as"]));
         assert_eq!(parameters["additionalProperties"], json!(false));
         assert_eq!(parameters["properties"]["playing_as"]["enum"], json!(["white", "black"]));
         assert_eq!(parameters["properties"]["seconds"]["minimum"], json!(0.2));
@@ -1684,9 +1953,9 @@ mod tests {
         assert!(note.contains("say so and play without it"), "{note}");
         assert!(!note.contains("Stockfish is helping"), "{note}");
         assert!(note.contains("`play: true`"), "{note}");
-        assert!(note.contains("never stop to wait: run `wait until changed up to 30000`"), "{note}");
+        assert!(note.contains("never stop to wait for the opponent: call again"), "{note}");
         assert!(note.contains("Do not measure the board or set a grid yourself"), "{note}");
-        assert!(note.contains("keep calling until it ends"), "{note}");
+        assert!(note.contains("call it again without `moves`: it remembers the game"), "{note}");
     }
 
     #[test]
