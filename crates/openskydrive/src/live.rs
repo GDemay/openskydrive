@@ -18,6 +18,7 @@ use crate::doctor::{MicrophoneAccess, microphone_access};
 use crate::gate;
 use crate::runner::{self, IS_SHUTTING_DOWN, SharedExecutor, lock};
 use crate::session_log;
+use crate::waiting;
 use anyhow::Context;
 use core_graphics::display::CGDisplay;
 use objc2::MainThreadMarker;
@@ -339,6 +340,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         overlay,
         shared: Arc::clone(&shared),
         picture_width: options.picture_width,
+        grids: std::cell::RefCell::default(),
         locator,
     };
     std::thread::spawn(move || worker.run(work_queue));
@@ -577,6 +579,23 @@ fn spawn_cursor_mood(overlay: OverlayHandle, shared: Arc<Shared>, playback: Opti
             }
         }
     });
+}
+
+/// What the model is told when it names a grid: how it reads, so it can check it once.
+fn grid_note(name: &str, grid: &osd_command::grid::Grid) -> String {
+    let corner = if grid.is_flipped { "top-right" } else { "bottom-left" };
+    let center = |cell: &str| {
+        grid.cell_center(cell).map_or_else(String::new, |point| format!("{:.0},{:.0}", point.x, point.y))
+    };
+    let last_letter = char::from_u32(u32::from('a') + grid.columns.saturating_sub(1)).unwrap_or('z');
+    let last = format!("{last_letter}{}", grid.rows);
+    format!(
+        "Grid {name} set: {} columns by {} rows; a1 is the {corner} cell, at {}, and {last} is at {}. Use its cells as {name}:a1.",
+        grid.columns,
+        grid.rows,
+        center("a1"),
+        center(&last)
+    )
 }
 
 /// Asks the worker at regular intervals to check whether the screen changed. One check at
@@ -1208,6 +1227,8 @@ struct Worker {
     overlay: OverlayHandle,
     shared: Arc<Shared>,
     picture_width: u32,
+    /// The grids the model has named this session, so `board:e4` needs no lookup.
+    grids: std::cell::RefCell<osd_command::grid::Grids>,
 }
 
 impl Worker {
@@ -1225,6 +1246,10 @@ impl Worker {
                 Work::Picture => {
                     if let Some(frame) = self.capture(&mut capturer) {
                         detector.remember(&frame);
+                        // The model's picture is what a `wait until changed` compares with.
+                        for log in calls.values_mut() {
+                            log.set_before(detector.last());
+                        }
                         self.shared.send(EngineInput::Picture(frame.jpeg));
                     }
                 }
@@ -1262,11 +1287,15 @@ impl Worker {
                     self.shared.send(EngineInput::Remind(text));
                 }
                 Work::Line { call_id, line, turn } => {
-                    if !calls.contains_key(&call_id) {
+                    let is_new_call = !calls.contains_key(&call_id);
+                    if is_new_call {
                         // Keys pressed before this batch began say nothing about it.
                         self.shared.has_person_typed.store(false, Ordering::SeqCst);
                     }
                     let log = calls.entry(call_id).or_default();
+                    if is_new_call {
+                        log.set_before(detector.last());
+                    }
                     self.wait_while_held(turn);
                     // Asleep, nothing acts on the screen, whatever asked for it.
                     if self.is_stale(turn) || self.shared.is_asleep.load(Ordering::SeqCst) {
@@ -1515,7 +1544,7 @@ impl Worker {
         if self.shared.is_asleep.load(Ordering::SeqCst) || protected_frontmost_app().is_some() {
             return None;
         }
-        match capturer.as_ref()?.capture_region(region) {
+        match capturer.as_ref()?.capture_region(region, true) {
             Ok(frame) => Some(frame),
             Err(error) => {
                 tracing::error!(%error, "could not take an enlarged picture");
@@ -1603,7 +1632,16 @@ impl Worker {
         if log.has_failed() {
             return;
         }
-        let parsed = parse_line(line);
+        // Cells of a named grid become positions before anything else looks at the line.
+        let parsed = match self.grids.borrow().resolve(line) {
+            Ok(resolved) => parse_line(&resolved),
+            Err(error) => {
+                session_log::record("command", &batch::loggable(line));
+                session_log::record("failed", "unknown grid or cell");
+                release(&self.executor);
+                return log.fail(&format!("`{line}`: {error}"));
+            }
+        };
         // After a find only lines that act on nothing may follow: drawing around what was found
         // is what find is for, but an input line would act on a guess.
         let is_safe_after_find = matches!(&parsed,
@@ -1676,6 +1714,9 @@ impl Worker {
             return Ok(());
         }
         refuse_protected_app()?;
+        if let Command::Wait { condition, up_to_milliseconds } = command {
+            return self.wait(condition, Duration::from_millis(*up_to_milliseconds), turn, log, capturer);
+        }
         if let Command::Window(action) = command {
             if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
                 return Err(batch::INTERRUPTED.to_owned());
@@ -1684,6 +1725,11 @@ impl Worker {
                 return Err(batch::PERSON_TYPED.to_owned());
             }
             log.add_note(&runner::arrange_window(*action)?);
+            return Ok(());
+        }
+        if let Command::Grid { name, grid } = command {
+            self.grids.borrow_mut().set(name, *grid).map_err(|error| error.to_string())?;
+            log.add_note(&grid_note(name, grid));
             return Ok(());
         }
         if matches!(command, Command::Inspect) {
@@ -1719,6 +1765,134 @@ impl Worker {
             return self.press_row(chords, *times, turn, log);
         }
         self.act(command, turn, log, Duration::ZERO)
+    }
+
+    /// Carries out a `wait` line: looks at the screen or the front window's text again and
+    /// again until what it waits for happens, or fails the line when it does not in time.
+    /// Interrupted like any other line: a new turn, the person typing, or Esc Esc end it.
+    fn wait(
+        &self,
+        condition: &osd_command::WaitCondition,
+        up_to: Duration,
+        turn: u64,
+        log: &mut CallLog,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Result<(), String> {
+        let _executing = ExecutingGuard::new(&self.shared.is_executing);
+        self.shared.cancel.store(false, Ordering::SeqCst);
+        // A change is a change from the picture the model had, so one that the lines
+        // before this one already caused counts. A region is compared from when this starts.
+        let mut watch = waiting::Watch::new(condition, up_to, log.before());
+        let region = match condition {
+            osd_command::WaitCondition::Changed { region: Some((top_left, bottom_right)) } => {
+                Some(osd_capture::Region {
+                    left: top_left.x.min(self.geometry.width),
+                    top: top_left.y.min(self.geometry.height),
+                    right: bottom_right.x.min(self.geometry.width),
+                    bottom: bottom_right.y.min(self.geometry.height),
+                })
+            }
+            _ => None,
+        };
+        if region.is_some_and(|region| region.right <= region.left || region.bottom <= region.top) {
+            return Err("the region is outside the picture".to_owned());
+        }
+        let started = Instant::now();
+        // Time spent paused for a sound is not part of the wait.
+        let mut held = Duration::ZERO;
+        let mut read_failures = 0;
+        let mut latest = Vec::new();
+        loop {
+            self.check_waiting(turn)?;
+            held += self.wait_while_held(turn);
+            self.check_waiting(turn)?;
+            let elapsed = started.elapsed().saturating_sub(held);
+            let outcome = match watch.need() {
+                waiting::Need::Picture => {
+                    latest = self.wait_picture(region, capturer);
+                    watch.observe_picture(elapsed, &latest)
+                }
+                waiting::Need::Text => {
+                    refuse_protected_app()?;
+                    let text = match runner::shown_text() {
+                        Ok(text) => {
+                            read_failures = 0;
+                            Some(text)
+                        }
+                        Err(error) => {
+                            read_failures += 1;
+                            tracing::warn!(%error, "could not read the front window while waiting");
+                            // Said plainly, instead of a time-out that blames the page.
+                            if read_failures >= WAIT_READ_FAILURES {
+                                return Err(format!("could not read the front window: {error}"));
+                            }
+                            None
+                        }
+                    };
+                    watch.observe_text(elapsed, text.as_deref())
+                }
+            };
+            match outcome {
+                waiting::Outcome::Waiting => {}
+                waiting::Outcome::Met(note) => {
+                    // A later wait in the same call starts from the screen as it is now.
+                    if region.is_none() && !latest.is_empty() {
+                        log.set_before(&latest);
+                    }
+                    log.add_note(&note);
+                    return Ok(());
+                }
+                waiting::Outcome::TimedOut(reason) => return Err(reason),
+            }
+            // Short naps, so that an interruption is noticed quickly.
+            let nap_until = Instant::now() + watch.poll();
+            while Instant::now() < nap_until {
+                self.check_waiting(turn)?;
+                std::thread::sleep(WAIT_NAP);
+            }
+        }
+    }
+
+    /// Why a wait must end now, if it must.
+    fn check_waiting(&self, turn: u64) -> Result<(), String> {
+        if self.is_stale(turn)
+            || IS_SHUTTING_DOWN.load(Ordering::SeqCst)
+            || self.shared.cancel.load(Ordering::SeqCst)
+        {
+            return Err(batch::INTERRUPTED.to_owned());
+        }
+        if self.shared.has_person_typed.load(Ordering::SeqCst) {
+            return Err(batch::PERSON_TYPED.to_owned());
+        }
+        Ok(())
+    }
+
+    /// The thumbnail of a picture of the screen, or of `region` of it; empty when none could
+    /// be taken (a protected app in front, or capture failing), which tells the wait nothing.
+    fn wait_picture(
+        &self,
+        region: Option<osd_capture::Region>,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Vec<u8> {
+        let Some(region) = region else {
+            return self.capture(capturer).map(|frame| frame.thumbnail).unwrap_or_default();
+        };
+        if protected_frontmost_app().is_some() || self.shared.is_asleep.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        if capturer.is_none() {
+            // The full capture sets the capturer up, with all its checks.
+            return self.capture(capturer).map(|_| Vec::new()).unwrap_or_default();
+        }
+        match capturer.as_ref().map(|capturer| capturer.capture_region(region, false)) {
+            Some(Ok(frame)) => frame.thumbnail,
+            Some(Err(error)) => {
+                tracing::error!(%error, "could not take a picture of the region");
+                *capturer = None;
+                Vec::new()
+            }
+            None => Vec::new(),
+        }
     }
 
     /// Presses a row of keys one press at a time, with everything that happens between two
@@ -1800,6 +1974,11 @@ impl Worker {
         Ok(())
     }
 }
+
+/// The longest nap between two checks for an interruption while a `wait` line waits.
+const WAIT_NAP: Duration = Duration::from_millis(25);
+/// Failed reads of the front window in a row after which a `wait for` gives the reason.
+const WAIT_READ_FAILURES: u32 = 3;
 
 /// Marks something as going on (a command, a lookup) for as long as it lives.
 struct ExecutingGuard<'a>(&'a AtomicBool);
