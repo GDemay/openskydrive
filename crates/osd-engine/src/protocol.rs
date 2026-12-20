@@ -14,6 +14,42 @@ pub struct Usage {
     pub input: u64,
     /// Tokens written.
     pub output: u64,
+    /// How `input` and `output` split by kind, for pricing. Each input count includes its
+    /// cached part; all are 0 when the service gave no details.
+    pub details: UsageDetails,
+}
+
+/// The tokens of one reply by kind, as `response.done` reports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UsageDetails {
+    /// Text tokens read.
+    pub text_in: u64,
+    /// Of `text_in`, the tokens read from the cache.
+    pub cached_text_in: u64,
+    /// Audio tokens heard.
+    pub audio_in: u64,
+    /// Of `audio_in`, the tokens read from the cache.
+    pub cached_audio_in: u64,
+    /// Picture tokens seen.
+    pub image_in: u64,
+    /// Of `image_in`, the tokens read from the cache.
+    pub cached_image_in: u64,
+    /// Text tokens written.
+    pub text_out: u64,
+    /// Audio tokens spoken.
+    pub audio_out: u64,
+}
+
+/// The tokens the transcription of one piece of speech used. It runs on its own model, so it
+/// is priced apart from the replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TranscriptionUsage {
+    /// Audio tokens heard.
+    pub audio_in: u64,
+    /// Text tokens read.
+    pub text_in: u64,
+    /// Text tokens written.
+    pub text_out: u64,
 }
 
 /// Settings for a session.
@@ -239,6 +275,8 @@ pub enum ServerEvent {
         item_id: String,
         /// The words.
         text: String,
+        /// The tokens the transcription used, when the service counted them in tokens.
+        usage: Option<TranscriptionUsage>,
     },
     /// A reply started.
     ResponseCreated,
@@ -290,6 +328,7 @@ pub fn parse_server_event(text: &str) -> Option<ServerEvent> {
     let value: Value = serde_json::from_str(text).ok()?;
     let str_at = |pointer: &str| value.pointer(pointer).and_then(Value::as_str);
     let string = |pointer: &str| str_at(pointer).map(str::to_owned);
+    let count = |pointer: &str| value.pointer(pointer).and_then(Value::as_u64).unwrap_or(0);
     let event = match value.get("type").and_then(Value::as_str)? {
         "session.created" => ServerEvent::SessionCreated,
         "session.updated" => ServerEvent::SessionUpdated,
@@ -300,6 +339,12 @@ pub fn parse_server_event(text: &str) -> Option<ServerEvent> {
         "conversation.item.input_audio_transcription.completed" => ServerEvent::InputTranscript {
             item_id: string("/item_id").unwrap_or_default(),
             text: string("/transcript").unwrap_or_default(),
+            // A usage given in seconds instead of tokens is left out.
+            usage: (str_at("/usage/type") == Some("tokens")).then(|| TranscriptionUsage {
+                audio_in: count("/usage/input_token_details/audio_tokens"),
+                text_in: count("/usage/input_token_details/text_tokens"),
+                text_out: count("/usage/output_tokens"),
+            }),
         },
         "response.created" => ServerEvent::ResponseCreated,
         "response.output_audio.delta" => match str_at("/delta").and_then(decode_audio) {
@@ -334,7 +379,26 @@ pub fn parse_server_event(text: &str) -> Option<ServerEvent> {
                 value.pointer("/response/usage/input_tokens").and_then(Value::as_u64),
                 value.pointer("/response/usage/output_tokens").and_then(Value::as_u64),
             ) {
-                (Some(input), Some(output)) => Some(Usage { input, output }),
+                (Some(input), Some(output)) => Some(Usage {
+                    input,
+                    output,
+                    details: UsageDetails {
+                        text_in: count("/response/usage/input_token_details/text_tokens"),
+                        cached_text_in: count(
+                            "/response/usage/input_token_details/cached_tokens_details/text_tokens",
+                        ),
+                        audio_in: count("/response/usage/input_token_details/audio_tokens"),
+                        cached_audio_in: count(
+                            "/response/usage/input_token_details/cached_tokens_details/audio_tokens",
+                        ),
+                        image_in: count("/response/usage/input_token_details/image_tokens"),
+                        cached_image_in: count(
+                            "/response/usage/input_token_details/cached_tokens_details/image_tokens",
+                        ),
+                        text_out: count("/response/usage/output_token_details/text_tokens"),
+                        audio_out: count("/response/usage/output_token_details/audio_tokens"),
+                    },
+                }),
                 _ => None,
             },
         },
@@ -527,8 +591,28 @@ mod tests {
             parse_server_event(done),
             Some(ServerEvent::ResponseDone {
                 status: "completed".to_owned(),
-                usage: Some(Usage { input: 120, output: 30 })
+                usage: Some(Usage { input: 120, output: 30, ..Usage::default() })
             })
+        );
+        let detailed = r#"{"type":"response.done","response":{"status":"completed","usage":{"input_tokens":300,"output_tokens":40,
+            "input_token_details":{"text_tokens":100,"audio_tokens":150,"image_tokens":50,
+                "cached_tokens_details":{"text_tokens":60,"audio_tokens":10,"image_tokens":0}},
+            "output_token_details":{"text_tokens":15,"audio_tokens":25}}}}"#;
+        let Some(ServerEvent::ResponseDone { usage: Some(usage), .. }) = parse_server_event(detailed) else {
+            panic!("no usage read");
+        };
+        assert_eq!(
+            usage.details,
+            UsageDetails {
+                text_in: 100,
+                cached_text_in: 60,
+                audio_in: 150,
+                cached_audio_in: 10,
+                image_in: 50,
+                cached_image_in: 0,
+                text_out: 15,
+                audio_out: 25,
+            }
         );
         let bare = r#"{"type":"response.done","response":{"status":"completed"}}"#;
         assert_eq!(
