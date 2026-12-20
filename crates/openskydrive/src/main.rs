@@ -217,10 +217,11 @@ struct StartOptions {
     /// installed (`brew install stockfish`); the model then chooses chess moves itself.
     #[arg(long)]
     no_chess_engine: bool,
-    /// Let the chess tool help in every game of this session, games against people
-    /// included, such as a game with a friend who knows. The model says aloud at the start
-    /// of each game that Stockfish is helping. Engine help against a person who does not
-    /// know is cheating, and sites ban accounts for it: use unrated games.
+    /// Also let the chess tool help, for this session, in games against a person who knows
+    /// and agreed, such as a friend on a stream; never rated, arena or tournament games, or
+    /// strangers. The model says aloud that Stockfish is helping and offers to write it in
+    /// the game chat. Lichess and chess.com forbid engine help against people in any game,
+    /// casual ones included, so an account can still be closed for it.
     #[arg(long, conflicts_with = "no_chess_engine")]
     chess_engine_everywhere: bool,
     /// Exit once the model finishes a reply without asking to act.
