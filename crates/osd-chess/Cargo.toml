@@ -1,0 +1,18 @@
+[package]
+name = "osd-chess"
+description = "Chess moves from a local Stockfish, for OpenSkyDrive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cozy-chess = "0.3.4"
+serde_json = "1.0.157"
+
+[dev-dependencies]
+osd-engine = { path = "../osd-engine" }
+tokio = { version = "1.54.2", features = ["macros", "rt", "sync", "time"] }

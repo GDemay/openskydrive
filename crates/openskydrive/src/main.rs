@@ -213,6 +213,10 @@ struct StartOptions {
     /// `examples/mcp-playwright.json` in the repository.
     #[arg(long)]
     mcp_config: Option<std::path::PathBuf>,
+    /// Do not offer the chess tool, which asks a local Stockfish for moves when one is
+    /// installed (`brew install stockfish`); the model then chooses chess moves itself.
+    #[arg(long)]
+    no_chess_engine: bool,
     /// Exit once the model finishes a reply without asking to act.
     #[arg(long)]
     exit_when_idle: bool,
