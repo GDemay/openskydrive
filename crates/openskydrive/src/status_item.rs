@@ -15,6 +15,29 @@ use std::sync::{Arc, OnceLock};
 
 /// Marks the menu line that tells of a newer version, so it can be found again.
 const UPDATE_ITEM_TAG: isize = 1;
+/// Marks the menu lines for the task.
+const TASK_TOGGLE_TAG: isize = 2;
+const TASK_STOP_TAG: isize = 3;
+
+/// What the menu shows of the task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskShown {
+    /// No task, or it has ended: the task lines are hidden.
+    None,
+    /// A task runs: it can be paused or stopped.
+    Running,
+    /// A task is paused: it can be resumed or stopped.
+    Paused,
+}
+
+/// The title of the line that pauses or resumes the task, if it is shown.
+pub fn task_toggle_title(shown: TaskShown) -> Option<&'static str> {
+    match shown {
+        TaskShown::None => None,
+        TaskShown::Running => Some("Pause Task"),
+        TaskShown::Paused => Some("Resume Task"),
+    }
+}
 
 /// The menu line for a newer version.
 pub fn update_title(version: &str) -> String {
@@ -31,6 +54,18 @@ pub struct Actions {
     pub on_stop: Box<dyn Fn()>,
     /// End the session and the app.
     pub on_quit: Box<dyn Fn()>,
+    /// Pause a running task, or resume a paused one, as the menu showed it when it opened.
+    pub on_task_toggle: Box<dyn Fn(TaskShown)>,
+    /// How the task stood when the menu last opened. Clicking the menu is itself the person's
+    /// input, which may change the task before the choice arrives.
+    pub task_shown_at_open: Cell<TaskShown>,
+    /// Stop the task.
+    pub on_task_stop: Box<dyn Fn()>,
+    /// Told when the menu opens (true) and closes (false): a click that opened it is not the
+    /// person taking over a task.
+    pub on_menu_shown: Box<dyn Fn(bool)>,
+    /// How the task stands, read each time the menu opens.
+    pub task_shown: Box<dyn Fn() -> TaskShown>,
     /// The newer version, once it is known. Filled in from another thread; the menu reads
     /// it each time it opens.
     pub newer_version: Arc<OnceLock<String>>,
@@ -62,6 +97,17 @@ define_class!(
             (actions.on_cursor_shown)(is_shown);
         }
 
+        #[unsafe(method(toggleTask:))]
+        fn toggle_task(&self, _sender: Option<&AnyObject>) {
+            let actions = self.ivars();
+            (actions.on_task_toggle)(actions.task_shown_at_open.get());
+        }
+
+        #[unsafe(method(stopTask:))]
+        fn stop_task(&self, _sender: Option<&AnyObject>) {
+            (self.ivars().on_task_stop)();
+        }
+
         #[unsafe(method(quit:))]
         fn quit(&self, _sender: Option<&AnyObject>) {
             (self.ivars().on_quit)();
@@ -79,8 +125,28 @@ define_class!(
     unsafe impl NSObjectProtocol for MenuTarget {}
 
     unsafe impl NSMenuDelegate for MenuTarget {
+        #[unsafe(method(menuWillOpen:))]
+        fn menu_will_open(&self, _menu: &NSMenu) {
+            (self.ivars().on_menu_shown)(true);
+        }
+
+        #[unsafe(method(menuDidClose:))]
+        fn menu_did_close(&self, _menu: &NSMenu) {
+            (self.ivars().on_menu_shown)(false);
+        }
+
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
+            let shown = (self.ivars().task_shown)();
+            self.ivars().task_shown_at_open.set(shown);
+            let title = task_toggle_title(shown);
+            if let Some(item) = menu.itemWithTag(TASK_TOGGLE_TAG) {
+                item.setTitle(&NSString::from_str(title.unwrap_or_default()));
+                item.setHidden(title.is_none());
+            }
+            if let Some(item) = menu.itemWithTag(TASK_STOP_TAG) {
+                item.setHidden(title.is_none());
+            }
             let Some(version) = self.ivars().newer_version.get() else { return };
             if let Some(item) = menu.itemWithTag(UPDATE_ITEM_TAG) {
                 item.setTitle(&NSString::from_str(&update_title(version)));
@@ -126,6 +192,15 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     menu.addItem(&header);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&menu_item(mtm, ns_string!("Stop (Esc Esc)"), Some(sel!(stop:)), &target));
+    // Hidden until a task is open; see `menu_needs_update`.
+    let task_toggle = menu_item(mtm, ns_string!("Pause Task"), Some(sel!(toggleTask:)), &target);
+    task_toggle.setTag(TASK_TOGGLE_TAG);
+    task_toggle.setHidden(true);
+    menu.addItem(&task_toggle);
+    let task_stop = menu_item(mtm, ns_string!("Stop Task"), Some(sel!(stopTask:)), &target);
+    task_stop.setTag(TASK_STOP_TAG);
+    task_stop.setHidden(true);
+    menu.addItem(&task_stop);
     let cursor = menu_item(mtm, ns_string!("Show Cursor"), Some(sel!(toggleCursor:)), &target);
     cursor.setState(tick(target.ivars().is_cursor_shown.get()));
     menu.addItem(&cursor);
@@ -169,7 +244,14 @@ fn menu_item(
 
 #[cfg(test)]
 mod tests {
-    use super::update_title;
+    use super::{TaskShown, task_toggle_title, update_title};
+
+    #[test]
+    fn the_task_line_says_what_it_will_do() {
+        assert_eq!(task_toggle_title(TaskShown::None), None);
+        assert_eq!(task_toggle_title(TaskShown::Running), Some("Pause Task"));
+        assert_eq!(task_toggle_title(TaskShown::Paused), Some("Resume Task"));
+    }
 
     #[test]
     fn the_update_line_names_the_version() {

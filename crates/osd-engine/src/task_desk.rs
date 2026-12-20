@@ -73,6 +73,8 @@ pub struct TaskDesk {
     is_paused_for_sound: bool,
     /// While the task waits for the person, the model was asked to decide about it.
     is_decision_asked: bool,
+    /// The model asked the person a question and the task waits for the answer.
+    is_awaiting_answer: bool,
     /// When the task was planned, for [`MAX_SPAN`].
     planned_at: Duration,
 }
@@ -81,6 +83,72 @@ impl TaskDesk {
     /// The task, if there is one.
     pub fn task(&self) -> Option<&Task> {
         self.task.as_ref()
+    }
+
+    /// True while there is a task that has not ended: running or paused.
+    pub fn is_open(&self) -> bool {
+        self.task.as_ref().is_some_and(Task::is_open)
+    }
+
+    /// True while the task is paused, for whatever reason.
+    pub fn is_paused(&self) -> bool {
+        self.task.as_ref().is_some_and(|task| matches!(task.state(), TaskState::Paused(_)))
+    }
+
+    /// The person said "pause" or used the menu at `now`. Returns whether the task was
+    /// newly held. A task already paused for another reason (a sound, a takeover) is held
+    /// too: only the person resumes it now, and the model is not asked to decide about it.
+    pub fn pause_by_word(&mut self, now: Duration) -> bool {
+        let Some(task) = self.task.as_mut().filter(|task| task.is_open()) else {
+            return false;
+        };
+        match task.state() {
+            TaskState::Paused(PauseReason::Held) => return false,
+            TaskState::Paused(_) => task.resume(now),
+            _ => {}
+        }
+        task.pause(PauseReason::Held, now);
+        self.is_paused_for_sound = false;
+        self.is_awaiting_answer = false;
+        true
+    }
+
+    /// The person's words after a question were handed to the model: the question is
+    /// answered, and their next "stop" or "pause" is a command again.
+    pub fn answer_heard(&mut self) {
+        self.is_awaiting_answer = false;
+    }
+
+    /// True while the model has asked the person something and the task waits for the
+    /// answer: a one-word answer such as "Cancel" is for the model then, not a task command.
+    pub fn is_awaiting_answer(&self) -> bool {
+        self.is_awaiting_answer
+            && self.task.as_ref().is_some_and(|task| *task.state() == TaskState::Paused(PauseReason::Asked))
+    }
+
+    /// The person said "continue" or used the menu at `now`. Returns whether a paused task
+    /// was resumed, whatever paused it.
+    pub fn resume_by_person(&mut self, now: Duration) -> bool {
+        let Some(task) = self.task.as_mut().filter(|task| matches!(task.state(), TaskState::Paused(_)))
+        else {
+            return false;
+        };
+        task.resume(now);
+        self.is_paused_for_sound = false;
+        self.is_decision_asked = false;
+        self.is_awaiting_answer = false;
+        self.nudges = 0;
+        true
+    }
+
+    /// The person typed or clicked at `now` while the task runs: they took over, and the task
+    /// waits until they say to continue. Returns whether a running task was paused.
+    pub fn take_over(&mut self, now: Duration) -> bool {
+        let Some(task) = self.task.as_mut().filter(|task| *task.state() == TaskState::Running) else {
+            return false;
+        };
+        task.pause(PauseReason::TakenOver, now);
+        true
     }
 
     /// True while a task runs (not paused or ended).
@@ -160,7 +228,11 @@ impl TaskDesk {
             // The model answered the person in words while the task waits. A question waits
             // for their answer; otherwise the model is asked, once, to decide what happens to
             // the task, so it is neither left waiting unseen nor carried on unasked.
-            if is_question || std::mem::replace(&mut self.is_decision_asked, true) {
+            if is_question {
+                self.is_awaiting_answer = true;
+                return Nudge::Nothing;
+            }
+            if std::mem::replace(&mut self.is_decision_asked, true) {
                 return Nudge::Nothing;
             }
             return Nudge::Tell(DECIDE.to_owned());
@@ -174,6 +246,7 @@ impl TaskDesk {
         let is_between_rounds = self.task.as_ref().is_some_and(|task| task.repeats() && task.is_plan_done());
         if is_question && !is_between_rounds {
             self.pause_for_person(now);
+            self.is_awaiting_answer = true;
             return Nudge::Nothing;
         }
         self.after_idle_reply(now)
@@ -324,6 +397,13 @@ impl TaskDesk {
     }
 
     fn plan(&mut self, fields: &Map<String, Value>, now: Duration) -> Result<String, String> {
+        // A task the person holds is not swapped for a new one behind their back.
+        let is_held_by_person = self.task.as_ref().is_some_and(|task| {
+            matches!(task.state(), TaskState::Paused(PauseReason::Held | PauseReason::TakenOver))
+        });
+        if is_held_by_person {
+            return Err("the person paused the task: do nothing for it until they say to continue".to_owned());
+        }
         let goal = text_field(fields, "goal")?.ok_or("give the goal")?;
         let steps = match fields.get("steps") {
             Some(Value::Array(steps)) => steps
@@ -384,6 +464,13 @@ impl TaskDesk {
         }
         self.is_paused_for_sound = false;
         self.is_decision_asked = false;
+        if matches!(task.state(), TaskState::Paused(_)) {
+            // The person holds the task: nothing more is done for it until they say so.
+            return Ok(format!(
+                "Step {number} is {}. The person paused this task: do nothing for it until they say to continue.",
+                state.name()
+            ));
+        }
         let next = if task.repeats() && task.is_plan_done() {
             "This round is done. Wait: the next round is started for you.".to_owned()
         } else if task.is_plan_done() {
@@ -409,8 +496,10 @@ impl TaskDesk {
 
     /// Counts a call and stops the task when that reached a limit.
     fn count_call(&mut self, now: Duration) {
-        // The model answered with a call: whatever sound came before was meant for it.
+        // The model answered with a call: whatever sound came before was meant for it, and
+        // any question it asked was answered.
         self.is_paused_for_sound = false;
+        self.is_awaiting_answer = false;
         let Some(task) = self.task.as_mut().filter(|task| *task.state() == TaskState::Running) else {
             return;
         };
@@ -883,6 +972,85 @@ mod tests {
         let mut desk = planned(r#"{"goal":"g","steps":["a"],"until":"u"}"#);
         desk.answer(STEP_TOOL, Some(r#"{"number":1,"state":"done"}"#), seconds(1));
         assert_eq!(desk.after_idle_reply(seconds(2)), Nudge::WaitUntil(seconds(30)));
+    }
+
+    #[test]
+    fn the_persons_words_pause_resume_and_take_over() {
+        let mut desk = planned(TWO_STEPS);
+        assert!(desk.pause_by_word(seconds(1)));
+        assert!(desk.is_paused() && desk.is_open());
+        assert!(!desk.pause_by_word(seconds(2)), "already paused");
+        assert_eq!(desk.after_spoken_reply(seconds(3), false), Nudge::Nothing, "no decision is asked for");
+        assert!(desk.resume_by_person(seconds(4)));
+        assert!(desk.is_running());
+        assert!(!desk.resume_by_person(seconds(5)), "already running");
+        assert!(desk.take_over(seconds(6)));
+        assert!(!desk.take_over(seconds(7)));
+        // A step from the model does not take the task back from the person.
+        desk.answer(STEP_TOOL, Some(r#"{"number":1,"state":"doing"}"#), seconds(8));
+        assert!(desk.is_paused());
+        assert!(desk.resume_by_person(seconds(9)));
+        assert!(desk.is_running());
+        desk.stop_by_person(seconds(10));
+        assert!(!desk.resume_by_person(seconds(11)) && !desk.is_open());
+    }
+
+    #[test]
+    fn a_held_task_is_resumed_only_by_the_person() {
+        let mut desk = planned(TWO_STEPS);
+        desk.pause_for_sound(seconds(1));
+        assert!(desk.pause_by_word(seconds(2)), "a task paused for a sound is held at the word");
+        assert_eq!(desk.after_idle_reply(seconds(3)), Nudge::Nothing, "silence does not bring it back");
+        desk.pause_for_sound(seconds(4));
+        assert_eq!(desk.after_spoken_reply(seconds(5), false), Nudge::Nothing, "no decision is asked for");
+        desk.answer(STEP_TOOL, Some(r#"{"number":1,"state":"doing"}"#), seconds(6));
+        assert!(desk.is_paused(), "the model cannot lift the person's pause");
+        assert!(!desk.pause_by_word(seconds(7)), "already held");
+        assert!(desk.resume_by_person(seconds(8)));
+        assert!(desk.is_running());
+    }
+
+    #[test]
+    fn a_question_from_the_model_waits_for_an_answer_until_it_acts() {
+        let mut desk = planned(TWO_STEPS);
+        assert_eq!(desk.after_spoken_reply(seconds(1), true), Nudge::Nothing);
+        assert!(desk.is_awaiting_answer());
+        desk.record_act(seconds(2));
+        assert!(!desk.is_awaiting_answer());
+    }
+
+    #[test]
+    fn a_question_while_the_person_holds_the_floor_also_waits_for_the_answer_once() {
+        let mut desk = planned(TWO_STEPS);
+        desk.pause_for_person(seconds(1));
+        assert_eq!(desk.after_spoken_reply(seconds(2), true), Nudge::Nothing);
+        assert!(desk.is_awaiting_answer());
+        desk.answer_heard();
+        assert!(!desk.is_awaiting_answer(), "after the answer, a stop is a command again");
+    }
+
+    #[test]
+    fn a_new_plan_does_not_replace_a_task_the_person_holds() {
+        let mut desk = planned(TWO_STEPS);
+        assert!(desk.take_over(seconds(1)));
+        let answer = desk.answer(PLAN_TOOL, Some(TWO_STEPS), seconds(2));
+        assert!(answer.contains("the person paused the task"), "{answer}");
+        assert!(desk.is_paused());
+        assert!(desk.pause_by_word(seconds(3)));
+        let answer = desk.answer(PLAN_TOOL, Some(TWO_STEPS), seconds(4));
+        assert!(answer.contains("the person paused the task"), "{answer}");
+        assert!(desk.resume_by_person(seconds(5)));
+        desk.answer(PLAN_TOOL, Some(TWO_STEPS), seconds(6));
+        assert!(desk.is_running(), "once resumed, a new plan may replace it");
+    }
+
+    #[test]
+    fn a_step_on_a_task_the_person_holds_tells_the_model_to_wait() {
+        let mut desk = planned(TWO_STEPS);
+        assert!(desk.pause_by_word(seconds(1)));
+        let answer = desk.answer(STEP_TOOL, Some(r#"{"number":1,"state":"doing"}"#), seconds(2));
+        assert!(answer.contains("do nothing for it"), "{answer}");
+        assert!(!answer.contains("Now step"), "{answer}");
     }
 
     #[test]
