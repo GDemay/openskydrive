@@ -10,6 +10,14 @@ the version and date.
 ## [Unreleased]
 
 ### Added
+- **Approval before risky steps:** a click on a control that pays, buys, orders, enrolls,
+  subscribes, sends, deletes, transfers or donates, and the send and delete key
+  combinations, first show an Allow / Don't chip at the top of the screen. The same goes
+  for Return or Space on such a focused button (or Return on a dialog whose default button
+  is one), a drag on one, keys pressed while Command is held, and a click whose target
+  could not be read, Return in a chat app's message box, and a plain Delete outside a text box. Holding the mouse button down on such a control is refused. Only a click
+  on Allow lets it through; no answer in 15 s, a stop, or Don't means no. `run` refuses
+  these steps, since it has no one to ask.
 - **`open https://…`:** opens a web page in the default browser in one line and waits for
   it to come forward and settle, instead of clicking the address bar and typing. Only http
   and https addresses with a plain host are accepted, and logs keep only the host.
