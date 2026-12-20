@@ -10,6 +10,10 @@ the version and date.
 ## [Unreleased]
 
 ### Added
+- **Task display:** while a long task is open, a pill at the top of the screen and the
+  first line of the menu show its goal, the step it is on, how long it has run and how to
+  stop it (`Paused · … · say "continue"` while paused), and the ring around the cursor
+  fills as steps are done.
 - **Tasks of several steps:** the model plans a task (`plan`), records each step
   (`step`) and ends it (`finish`). Every result carries the task card. A silent stall
   gets up to two reminders, then the task pauses. A repeating task waits for its next
