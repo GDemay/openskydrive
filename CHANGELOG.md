@@ -10,6 +10,10 @@ the version and date.
 ## [Unreleased]
 
 ### Added
+- **Tasks survive a session renewal:** when the connection is renewed during a task, the
+  new session is handed the task card (goal, steps and notes) with the recent
+  conversation, then the screen, and is told to carry on from the current step, or to
+  wait if the task is paused.
 - **Task display:** while a long task is open, a pill at the top of the screen and the
   first line of the menu show its goal, the step it is on, how long it has run and how to
   stop it (`Paused · … · say "continue"` while paused), and the ring around the cursor
