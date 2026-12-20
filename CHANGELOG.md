@@ -15,6 +15,10 @@ the version and date.
   gets up to two reminders, then the task pauses. A repeating task waits for its next
   round on the Mac. Esc Esc, sleep and the person's own words stop or pause it, and a
   task lasts at most two hours by the clock (#88).
+- Stop, pause and carry on with a long task by voice ("stop", "pause", "continue"), at once and
+  without waiting for the model, or from the menu bar (Pause Task, Resume Task, Stop Task).
+  Typing or clicking while the assistant acts takes the Mac back and pauses the task; a task the
+  person paused is resumed only by them.
 - **Named grids:** `grid board X1,Y1 X2,Y2 8x8 [flipped]` names a chess board or tile
   game once; its cells are then positions (`drag board:e2 board:e4`) and
   `wait until changed board` watches it, so a game needs no lookup per move.

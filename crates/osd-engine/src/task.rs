@@ -134,6 +134,8 @@ pub enum PauseReason {
     TakenOver,
     /// The assistant stopped making progress and is waiting for the person.
     Stuck,
+    /// The person said "pause" or chose it from the menu: only they can resume it.
+    Held,
 }
 
 /// Why a task stopped before it was finished.
@@ -557,6 +559,9 @@ impl Task {
             TaskState::Paused(PauseReason::Asked) => "paused by the person".to_owned(),
             TaskState::Paused(PauseReason::TakenOver) => "paused: the person took over".to_owned(),
             TaskState::Paused(PauseReason::Stuck) => "paused: no progress, waiting for the person".to_owned(),
+            TaskState::Paused(PauseReason::Held) => {
+                "paused by the person until they say to continue".to_owned()
+            }
             TaskState::Finished(summary) => format!("finished: {}", cut(summary, CARD_LINE)),
             TaskState::Stopped(StopReason::Person) => "stopped by the person".to_owned(),
             TaskState::Stopped(StopReason::Replaced) => "replaced by a new plan".to_owned(),

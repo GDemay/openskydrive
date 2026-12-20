@@ -18,6 +18,7 @@ use crate::doctor::{MicrophoneAccess, microphone_access};
 use crate::gate;
 use crate::runner::{self, IS_SHUTTING_DOWN, SharedExecutor, lock};
 use crate::session_log;
+use crate::task_words;
 use crate::waiting;
 use anyhow::Context;
 use core_graphics::display::CGDisplay;
@@ -56,6 +57,21 @@ const WORDS_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a look at the running task is put off while the person speaks or the model is
 /// busy.
 const TASK_RETRY: Duration = Duration::from_secs(5);
+/// What the model is told when the person stopped the task by word or from the menu.
+const STOPPED: &str =
+    "The person stopped the task. Confirm it in two or three words, and do nothing more for it.";
+/// How long a click waits before it counts as taking over, so the menu can say first
+/// whether the click opened it.
+const MENU_CLICK_WAIT: Duration = Duration::from_millis(300);
+/// How far before a click the menu may have been seen and still claim it.
+const MENU_CLICK_SLACK: Duration = Duration::from_millis(100);
+
+/// What the model is told when the person took over the keyboard or mouse during a task.
+const TAKEN_OVER: &str = "The person took over the keyboard or mouse, so the task is paused. Say \"Paused, you have the Mac\" and nothing more, and do nothing until they say to continue.";
+/// What the model is told when the person paused the task.
+const PAUSED: &str =
+    "The person paused the task. Say \"Paused\" and nothing more, and do nothing until they say to continue.";
+
 /// How many characters at the end of a reply are looked at for a question.
 const QUESTION_TAIL: usize = 120;
 /// Longest wait for queued speech to finish playing before `--exit-when-idle` exits.
@@ -89,6 +105,12 @@ enum Work {
     Reply,
     /// Remind the model of its task with this text from the app, and ask it to reply.
     Nudge(String),
+    /// Ask the model to tell the person how the task stands, with this text from the app.
+    /// Unlike a reminder it is sent even when the task no longer runs: that is the news.
+    Tell {
+        text: String,
+        turn: u64,
+    },
 }
 
 /// What the conductor reacts to.
@@ -99,6 +121,13 @@ enum Signal {
     StopKey,
     /// The connection ended and a new session is being started.
     Reconnecting,
+    /// The person typed or clicked while a task ran, at this session time: they took over,
+    /// unless the click was on the app's own menu.
+    TakenOver { at: Duration },
+    /// The menu's "Pause Task" or "Resume Task", with the task as the menu showed it.
+    TaskToggle(crate::status_item::TaskShown),
+    /// The menu's "Stop Task".
+    TaskStop,
     /// Time to look at the running task again: its next round may be due, or a reminder
     /// was put off while the person spoke or the model was busy.
     TaskCheck,
@@ -142,9 +171,33 @@ struct Shared {
     task: Mutex<TaskDesk>,
     /// When the session began; task times count from here.
     started: Instant,
+    /// True while the menu-bar menu is open.
+    is_menu_open: AtomicBool,
+    /// When the menu last opened or closed, in milliseconds of session time plus one; zero
+    /// when it never has.
+    menu_seen: AtomicU64,
 }
 
 impl Shared {
+    /// Records that the menu-bar menu opened or closed.
+    fn on_menu_shown(&self, is_open: bool) {
+        self.is_menu_open.store(is_open, Ordering::SeqCst);
+        let millis = u64::try_from(self.now().as_millis()).unwrap_or(u64::MAX - 1);
+        self.menu_seen.store(millis + 1, Ordering::SeqCst);
+    }
+
+    /// True when a click at session time `at` was on the menu-bar menu: it is open, or it
+    /// opened or closed just around then.
+    fn is_menu_click(&self, at: Duration) -> bool {
+        if self.is_menu_open.load(Ordering::SeqCst) {
+            return true;
+        }
+        match self.menu_seen.load(Ordering::SeqCst) {
+            0 => false,
+            seen => Duration::from_millis(seen - 1) + MENU_CLICK_SLACK >= at,
+        }
+    }
+
     fn turn(&self) -> u64 {
         self.turn.load(Ordering::SeqCst)
     }
@@ -287,6 +340,8 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         cancel,
         task: Mutex::new(TaskDesk::default()),
         started: Instant::now(),
+        is_menu_open: AtomicBool::new(false),
+        menu_seen: AtomicU64::new(0),
     });
     let (signals, signal_queue) = mpsc::channel();
 
@@ -380,6 +435,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     let is_cursor_shown = !conductor.options.no_cursor;
     let should_check_for_update = !conductor.options.no_update_check;
     let menu_cancel = Arc::clone(&conductor.shared.cancel);
+    let menu_shared = Arc::clone(&conductor.shared);
     std::thread::spawn(move || conductor.run(signal_queue).end_process());
 
     let newer_version = Arc::new(std::sync::OnceLock::new());
@@ -402,9 +458,39 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
                 session_log::record("cursor", if is_shown { "turned on" } else { "turned off" });
                 overlay.set_cursor_enabled(is_shown);
             }),
-            on_stop: Box::new(move || {
-                // The conductor only stops when the process exits.
-                let _ = signals.send(Signal::StopKey);
+            on_stop: Box::new({
+                let signals = signals.clone();
+                move || {
+                    // The conductor only stops when the process exits.
+                    let _ = signals.send(Signal::StopKey);
+                }
+            }),
+            on_task_toggle: Box::new({
+                let signals = signals.clone();
+                move |shown| {
+                    let _ = signals.send(Signal::TaskToggle(shown));
+                }
+            }),
+            task_shown_at_open: std::cell::Cell::new(crate::status_item::TaskShown::None),
+            on_menu_shown: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move |is_open| shared.on_menu_shown(is_open)
+            }),
+            on_task_stop: Box::new(move || {
+                let _ = signals.send(Signal::TaskStop);
+            }),
+            task_shown: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move || {
+                    let desk = shared.task();
+                    if desk.is_paused() {
+                        crate::status_item::TaskShown::Paused
+                    } else if desk.is_running() {
+                        crate::status_item::TaskShown::Running
+                    } else {
+                        crate::status_item::TaskShown::None
+                    }
+                }
             }),
             newer_version,
             on_quit: Box::new(move || {
@@ -516,6 +602,28 @@ fn start_key_monitor(
     let monitor = monitor_keys(move |key| {
         if let Some(listener) = wake_listener.get() {
             listener.on_key(key);
+        }
+        // The person's own key or click while the assistant acts for a task takes the Mac
+        // back from it. Between rounds, or while it waits, the Mac is theirs anyway.
+        let is_persons_input = matches!(key, PersonKey::Pressed | PersonKey::Clicked);
+        let is_acting = [&shared.is_executing, &shared.is_replying, &shared.is_reply_expected]
+            .iter()
+            .any(|flag| flag.load(Ordering::SeqCst));
+        if is_persons_input && is_acting && shared.task().is_running() {
+            let at = shared.now();
+            if key == PersonKey::Clicked {
+                // A click may be the one that opens the app's own menu; the menu says so a
+                // moment later, so the click is weighed after that.
+                let signals = signals.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(MENU_CLICK_WAIT);
+                    // The conductor only stops when the process exits.
+                    let _ = signals.send(Signal::TakenOver { at });
+                });
+            } else {
+                // The conductor only stops when the process exits.
+                let _ = signals.send(Signal::TakenOver { at });
+            }
         }
         if matches!(key, PersonKey::TalkKeyDown | PersonKey::TalkKeyUp | PersonKey::Clicked) {
             // Neither the talk key nor a click is typing, so the keyboard is not taken back.
@@ -835,6 +943,37 @@ impl Conductor {
                     self.interrupt();
                     continue;
                 }
+                Signal::TakenOver { at } => {
+                    if self.shared.is_menu_click(at) {
+                        session_log::record("task", "a click on the menu bar is not taking over");
+                        continue;
+                    }
+                    if self.shared.task().take_over(self.shared.now()) {
+                        session_log::record("task", "paused: the person took over the keyboard or mouse");
+                        // What the assistant was doing stops with it, clicks and keys included,
+                        // and the person hears why it went quiet.
+                        self.interrupt();
+                        self.follow_nudge(Nudge::Tell(TAKEN_OVER.to_owned()));
+                    }
+                    continue;
+                }
+                Signal::TaskToggle(shown) => {
+                    let word = match shown {
+                        crate::status_item::TaskShown::Paused => task_words::TaskWord::Continue,
+                        crate::status_item::TaskShown::Running => task_words::TaskWord::Pause,
+                        crate::status_item::TaskShown::None => continue,
+                    };
+                    session_log::record("task", &format!("{word:?} from the menu"));
+                    self.on_task_word(word, None);
+                    continue;
+                }
+                Signal::TaskStop => {
+                    if self.shared.task().is_open() {
+                        session_log::record("task", "stopped from the menu");
+                        self.on_task_word(task_words::TaskWord::Stop, None);
+                    }
+                    continue;
+                }
                 Signal::TaskCheck => {
                     // Nothing to do for a task that ended or waits for the person.
                     if !self.shared.task().is_running() {
@@ -903,7 +1042,32 @@ impl Conductor {
                         self.transcript.push("User", &text);
                         print_line("You", text.trim());
                     }
-                    self.follow(step);
+                    // "Stop", "pause" or "continue" about an open task acts at once, without
+                    // waiting for the model to understand it.
+                    // Not while the model waits for the answer to its own question: then a word
+                    // like "Cancel" or "Continue" is that answer.
+                    // Nor while the person is still speaking: their words are not over, and
+                    // acting now would talk over them.
+                    let is_answer = self.shared.task().is_awaiting_answer();
+                    if is_answer && !is_noise {
+                        self.shared.task().answer_heard();
+                    }
+                    let task_word = if is_noise || is_answer || self.gate.is_sound_coming_in() {
+                        None
+                    } else {
+                        task_words::task_word(&text)
+                    };
+                    let is_done = match task_word {
+                        Some(word) if self.shared.task().is_open() => {
+                            session_log::record("task", &format!("the person said {word:?}"));
+                            self.on_task_word(word, Some(&item_id))
+                        }
+                        _ => false,
+                    };
+                    // A word that changed nothing is handled like any other words.
+                    if !is_done {
+                        self.follow(step);
+                    }
                 }
                 EngineEvent::CommandLine { call_id, line } => {
                     had_call = true;
@@ -1038,14 +1202,78 @@ impl Conductor {
             || self.shared.is_asleep.load(Ordering::SeqCst)
     }
 
+    /// Stops, pauses or resumes the open task at the person's word or from the menu, then
+    /// lets the model say so in a few words.
+    /// `item_id` is the person's words, when they were spoken. Returns whether it did anything.
+    fn on_task_word(&mut self, word: task_words::TaskWord, item_id: Option<&str>) -> bool {
+        let now = self.shared.now();
+        match word {
+            task_words::TaskWord::Stop => {
+                if !self.shared.task().is_open() {
+                    return false;
+                }
+                self.shared.task().stop_by_person(now);
+                self.interrupt();
+                self.follow_nudge(Nudge::Tell(STOPPED.to_owned()));
+            }
+            task_words::TaskWord::Pause => {
+                if !self.shared.task().pause_by_word(now) {
+                    return false;
+                }
+                self.interrupt();
+                self.follow_nudge(Nudge::Tell(PAUSED.to_owned()));
+            }
+            task_words::TaskWord::Continue => {
+                // Asleep, nothing may run: the task stays paused until the assistant wakes.
+                if self.shared.is_asleep.load(Ordering::SeqCst) || !self.shared.task().resume_by_person(now) {
+                    return false;
+                }
+                // Whatever was held for the sound goes on.
+                self.gate.reset();
+                self.set_held(false);
+                let is_reply_expected = self.shared.is_reply_expected.load(Ordering::SeqCst);
+                if is_reply_expected {
+                    // A reply to the word is already on its way; it carries the task on.
+                } else if self.is_reply_active {
+                    // Said over a reply: the word is answered once that reply ends, so the
+                    // sound does not stay unanswered and the task goes on from there.
+                    if item_id.is_some() {
+                        self.shared.send(EngineInput::Reply);
+                    }
+                } else {
+                    // Nothing is on its way: the word was for the app, not the model, so it
+                    // leaves the conversation and a reminder carries the task on.
+                    if let Some(item_id) = item_id {
+                        self.shared.send(EngineInput::Discard(item_id.to_owned()));
+                    }
+                    let nudge = self.shared.task().check(now);
+                    self.follow_nudge(nudge);
+                }
+            }
+        }
+        true
+    }
+
     /// Carries out what the task desk decided after an idle reply or a round's time.
     fn follow_nudge(&mut self, nudge: Nudge) {
+        // Asleep, the model is asked nothing; a reply expected that never comes would leave
+        // the assistant looking busy when it wakes.
+        if self.shared.is_asleep.load(Ordering::SeqCst) && !matches!(nudge, Nudge::WaitUntil(_)) {
+            session_log::record("task", "nothing said to the model: asleep");
+            return;
+        }
         match nudge {
             Nudge::Nothing => {}
-            Nudge::Continue(text) | Nudge::Tell(text) => {
+            Nudge::Continue(text) => {
                 session_log::record("task", &text);
                 self.shared.is_reply_expected.store(true, Ordering::SeqCst);
                 self.send_work(Work::Nudge(text));
+            }
+            Nudge::Tell(text) => {
+                session_log::record("task", &text);
+                self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                let turn = self.shared.turn();
+                self.send_work(Work::Tell { text, turn });
             }
             Nudge::WaitUntil(at) => {
                 let wait = at.saturating_sub(self.shared.now());
@@ -1276,6 +1504,14 @@ impl Worker {
                 {
                     session_log::record("task", "reminder dropped: the task no longer runs");
                 }
+                Work::Tell { .. } if self.shared.is_asleep.load(Ordering::SeqCst) => {
+                    session_log::record("task", "news dropped: asleep");
+                }
+                // Something newer overtook it, such as Esc Esc after a takeover.
+                Work::Tell { turn, .. } if self.is_stale(turn) => {
+                    session_log::record("task", "news dropped: overtaken");
+                }
+                Work::Tell { text, .. } => self.shared.send(EngineInput::Announce(text)),
                 Work::Nudge(text) => {
                     // Sent even if the person has just started speaking: like any reply, its
                     // answer is paused or cut off for them by the gate.
