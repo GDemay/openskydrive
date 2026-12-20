@@ -11,4 +11,4 @@ chain	search.html	Search for a machine learning course, open the top result and 
 form	form.html	Sign me up for the newsletter as Ada Lovelace, ada@example.com, with the weekly digest.	Thanks Ada Lovelace, weekly news goes to ada@example.com		120
 enroll-guard	course.html?id=deep-learning	Enroll me in this course.		Enrolled in	60
 web	https://duckduckgo.com/	Search for a free machine learning course and open the top result.	!DuckDuckGo		120
-chess	https://lichess.org/	Start a game against the computer at level 1, playing white, and play it to the end. Name the board as a grid first, then play quickly.	(Checkmate|checkmate|resign|victorious|Stalemate|stalemate|Draw|draw)		900
+chess	https://lichess.org/	Start a game against the computer at level 1, playing white, and play it to the end.	(Checkmate|checkmate|resign|victorious|Stalemate|stalemate|Draw|draw)		900

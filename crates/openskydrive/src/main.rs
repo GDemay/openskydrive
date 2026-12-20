@@ -219,8 +219,7 @@ struct StartOptions {
     no_chess_engine: bool,
     /// Also let the chess tool help, for this session, in games against a person who knows
     /// and agreed, such as a friend on a stream; never rated, arena or tournament games, or
-    /// strangers. The model says aloud that Stockfish is helping and offers to write it in
-    /// the game chat. Lichess and chess.com forbid engine help against people in any game,
+    /// strangers. Lichess and chess.com forbid engine help against people in any game,
     /// casual ones included, so an account can still be closed for it.
     #[arg(long, conflicts_with = "no_chess_engine")]
     chess_engine_everywhere: bool,

@@ -52,6 +52,20 @@ const CONFIRM_WAIT: Duration = Duration::from_secs(15);
 const CHESS_LOG_CHARS: usize = 120;
 /// Longest wait for the opponent's reply after a chess move played for the model.
 const CHESS_REPLY_WAIT: Duration = Duration::from_secs(10);
+/// How often the board is looked at while waiting for the reply.
+const CHESS_REPLY_POLL: Duration = Duration::from_millis(120);
+/// How long a change no legal reply explains must stay before it is reported.
+const CHESS_UNCLEAR_STILL: Duration = Duration::from_secs(1);
+/// How long the site takes to show its promotion picker after the pawn is dropped.
+const CHESS_PICKER_WAIT: Duration = Duration::from_millis(300);
+/// Squares beyond the move that change when a promotion picker opens: it shows four pieces
+/// in a column from the promotion square, so at least three more.
+const PICKER_CHANGED_SQUARES: usize = 3;
+/// How long after a chess move the assistant stays awake without anything else happening:
+/// long enough for a slow opponent.
+const CHESS_GAME_AWAKE: Duration = Duration::from_secs(180);
+/// `last_chess_call` before any chess move.
+const NO_CHESS_CALL: u64 = u64::MAX;
 /// Time between two looks at the screen while waiting for it to stop changing.
 const SETTLE_POLL: Duration = Duration::from_millis(60);
 /// A connection that lasted at least this long counts as having worked; one that ended
@@ -155,6 +169,9 @@ enum Signal {
 
 /// State shared between the conductor and the worker.
 struct Shared {
+    /// When the chess tool was last called, in milliseconds since the session began, or
+    /// [`NO_CHESS_CALL`].
+    last_chess_call: AtomicU64,
     /// Set when the person presses a key; cleared when a new batch begins.
     has_person_typed: AtomicBool,
     /// True while a command is being carried out.
@@ -229,6 +246,24 @@ impl Shared {
     /// The time since the session began, the clock of its tasks.
     fn now(&self) -> Duration {
         self.started.elapsed()
+    }
+
+    /// Notes that a chess game is going on, so waiting for the opponent does not count as
+    /// quiet.
+    fn note_chess_game(&self) {
+        let now = u64::try_from(self.now().as_millis()).unwrap_or(u64::MAX);
+        self.last_chess_call.store(now, Ordering::SeqCst);
+    }
+
+    /// Notes that no chess game is going on any more.
+    fn end_chess_game(&self) {
+        self.last_chess_call.store(NO_CHESS_CALL, Ordering::SeqCst);
+    }
+
+    /// True for a while after the last chess move: an opponent may take minutes to answer.
+    fn is_chess_game_going_on(&self) -> bool {
+        let last = self.last_chess_call.load(Ordering::SeqCst);
+        last != NO_CHESS_CALL && self.now().saturating_sub(Duration::from_millis(last)) < CHESS_GAME_AWAKE
     }
 }
 
@@ -347,6 +382,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     let shared = Arc::new(Shared {
         has_person_typed: AtomicBool::new(false),
         is_executing: AtomicBool::new(false),
+        last_chess_call: AtomicU64::new(NO_CHESS_CALL),
         is_watch_queued: AtomicBool::new(false),
         is_held: AtomicBool::new(false),
         is_reply_expected: AtomicBool::new(false),
@@ -701,6 +737,8 @@ fn start_key_monitor(
             shared.cancel.store(true, Ordering::SeqCst);
         }
         if key == PersonKey::Stop {
+            // A stop ends a chess game too: no staying awake for the opponent's reply.
+            shared.end_chess_game();
             // The conductor only stops when the process exits.
             let _ = signals.send(Signal::StopKey);
         }
@@ -937,6 +975,48 @@ fn refuse_protected_app() -> Result<(), String> {
     match protected_frontmost_app() {
         Some(app) => Err(format!("{app} is protected; OpenSkyDrive does not control or read it")),
         None => Ok(()),
+    }
+}
+
+/// The chess board a grid covers, in picture pixels.
+fn board_box_of(grid: &osd_command::grid::Grid) -> osd_chess::board_finder::BoardBox {
+    osd_chess::board_finder::BoardBox {
+        left: grid.top_left.x,
+        top: grid.top_left.y,
+        size: (grid.bottom_right.x - grid.top_left.x).min(grid.bottom_right.y - grid.top_left.y),
+    }
+}
+
+/// Raw pixels as the chess code reads them.
+fn picture_of(pixels: &osd_capture::Pixels) -> osd_chess::board_finder::Picture<'_> {
+    osd_chess::board_finder::Picture {
+        width: pixels.layout.width,
+        height: pixels.layout.height,
+        bytes_per_pixel: pixels.layout.bytes_per_pixel,
+        bytes_per_row: pixels.layout.bytes_per_row,
+        data: &pixels.data,
+    }
+}
+
+/// True when a promotion picker shows: it covers squares beyond the move, while a promotion
+/// made at once changes only the move's squares and the marks it clears.
+fn is_promotion_picker(
+    play: &osd_chess::Play,
+    before: &osd_chess::board_watch::BoardView,
+    now: &osd_chess::board_watch::BoardView,
+) -> bool {
+    use osd_chess::board_watch::{beyond_move, changed_squares};
+    beyond_move(&play.before, play.own, &changed_squares(before, now), &play.marked).len()
+        >= PICKER_CHANGED_SQUARES
+}
+
+/// A promotion piece in words, as the site's picker shows it.
+fn piece_word(piece: osd_chess::Piece) -> &'static str {
+    match piece {
+        osd_chess::Piece::Knight => "knight",
+        osd_chess::Piece::Bishop => "bishop",
+        osd_chess::Piece::Rook => "rook",
+        _ => "queen",
     }
 }
 
@@ -2025,6 +2105,7 @@ impl Worker {
         };
         self.wait_while_held(turn);
         if should_stop() {
+            self.shared.end_chess_game();
             return send_report(batch::INTERRUPTED.to_owned());
         }
         let started = Instant::now();
@@ -2038,35 +2119,323 @@ impl Worker {
             ),
         );
         if should_stop() {
+            self.shared.end_chess_game();
             return send_report(format!("{} {}", batch::INTERRUPTED, answer.report));
         }
         let Some(play) = answer.play else { return send_report(answer.report) };
         let drag = format!("drag {0}:{1} {0}:{2}", play.board, play.from, play.to);
-        if self.grids.borrow().get(&play.board).is_none() {
-            return send_report(format!(
-                "{}\n\nNot played: no board is named `{}` yet. Name it with `grid`, then play `{drag}` yourself.",
-                answer.report, play.board
-            ));
+        // One picture before the move, without the pointer: it shows whether the board is
+        // still where its grid says, finds it when not (the first time, a window moved, a new
+        // game as the other colour), and is what the reply is compared with.
+        let pixels = match self.board_pixels(capturer) {
+            Ok(pixels) => pixels,
+            Err(reason) => {
+                self.shared.end_chess_game();
+                return send_report(format!("{}\n\nNot played: {reason}.", answer.report));
+            }
+        };
+        let picture = picture_of(&pixels);
+        let mut found_note = None;
+        let stored = self.grids.borrow().get(&play.board).copied();
+        let is_board_in_place = stored.is_some_and(|grid| {
+            grid.is_flipped == play.is_flipped
+                && osd_chess::board_finder::is_board_at(&picture, &board_box_of(&grid))
+        });
+        if !is_board_in_place {
+            match self.set_board_from(&picture, &play) {
+                Ok(note) => found_note = Some(note),
+                // A grid the model set may fit a board the finder cannot see (a low-contrast
+                // theme, a border): it is used as it is.
+                Err(reason) if stored.is_some_and(|grid| grid.is_flipped == play.is_flipped) => {
+                    session_log::record(
+                        "chess",
+                        &format!("board not checked: {reason}; the grid set is used"),
+                    );
+                }
+                Err(reason) => {
+                    self.shared.end_chess_game();
+                    session_log::record("chess", &format!("no board found: {reason}"));
+                    let state =
+                        if stored.is_some() { "is no longer where it was" } else { "is not named yet" };
+                    return send_report(format!(
+                        "{}\n\nNot played: the board `{}` {state}, and {reason}. Set it with `grid {} X1,Y1 X2,Y2 8x8{}` from the picture, then call again.",
+                        answer.report,
+                        play.board,
+                        play.board,
+                        if play.is_flipped { " flipped" } else { "" }
+                    ));
+                }
+            }
         }
+        let board = self.grids.borrow().get(&play.board).map(board_box_of);
+        let before = board.and_then(|board| osd_chess::board_watch::view(&picture, &board, play.is_flipped));
         // Keys pressed before this move say nothing about it, as for a new batch.
         self.shared.has_person_typed.store(false, Ordering::SeqCst);
         let mut log = CallLog::default();
         log.set_before(detector.last());
+        let mut is_played = false;
+        let mut pending_choice = None;
+        let mut made_queen_instead = None;
+        let mut seen_reply = None;
         if self.is_stale(turn) || self.shared.is_asleep.load(Ordering::SeqCst) {
             log.fail(batch::INTERRUPTED);
         } else {
             self.run_line(&drag, turn, &mut log, capturer);
-            if play.is_reply_expected && !log.has_failed() {
-                self.wait_for_reply(&play.board, turn, &mut log, capturer);
+            is_played = !log.has_failed();
+            // A promotion is only made once the piece is chosen in the site's picker, which
+            // shows the queen on the square the pawn went to.
+            if is_played && let Some(piece) = play.own.promotion {
+                std::thread::sleep(CHESS_PICKER_WAIT);
+                // A site set to promote to a queen at once shows no picker, and a click would
+                // only pick the new queen up.
+                let is_picker_open = match (board, &before) {
+                    (Some(board), Some(before)) => self
+                        .board_view(&board, play.is_flipped, capturer)
+                        .is_ok_and(|now| is_promotion_picker(&play, before, &now)),
+                    _ => true,
+                };
+                if piece != osd_chess::Piece::Queen && !is_picker_open {
+                    // The site made a queen of it at once: the game is not the engine's now.
+                    made_queen_instead = Some(piece);
+                } else if piece != osd_chess::Piece::Queen {
+                    pending_choice = Some(piece);
+                } else if is_picker_open {
+                    self.run_line(&format!("click {}:{}", play.board, play.to), turn, &mut log, capturer);
+                    if log.has_failed() {
+                        pending_choice = Some(piece);
+                    }
+                }
+            }
+            let is_waiting = play.is_reply_expected
+                && !log.has_failed()
+                && pending_choice.is_none()
+                && made_queen_instead.is_none();
+            match (is_waiting, board, &before) {
+                (false, _, _) => {}
+                (true, Some(board), Some(before)) => {
+                    seen_reply = self.watch_for_reply(&play, &board, before, turn, &mut log, capturer);
+                }
+                (true, _, _) => self.wait_for_reply(&play.board, turn, &mut log, capturer),
             }
         }
-        // Said after the fact, so the model never reads that a move was played when it was not.
-        let outcome = if log.has_failed() {
-            format!("Not played with `{drag}`: see below.")
-        } else {
-            format!("Played for you with `{drag}`.")
+        // Said after the fact, so the model never reads that a move was played when it was
+        // not, nor that it was not when only the wait after it ended.
+        let mut outcome = match (is_played, log.has_failed(), pending_choice) {
+            (false, _, _) => format!("Not played with `{drag}`: see below."),
+            (true, _, None) if let Some(piece) = made_queen_instead => format!(
+                "Dragged with `{drag}`, but the site made the pawn a queen at once, not a {}: the move on the board ends in =Q. Call again with it added that way.",
+                piece_word(piece)
+            ),
+            (true, _, Some(piece)) => format!(
+                "Dragged with `{drag}`: the move is made once the {} is chosen in the site's promotion picker. Click it, then call again with the move added.",
+                piece_word(piece)
+            ),
+            (true, true, None) => {
+                format!(
+                    "Played for you with `{drag}`, but what came after it ended: see below. The move is on the board."
+                )
+            }
+            (true, false, None) => format!("Played for you with `{drag}`."),
         };
+        if let Some(note) = found_note {
+            outcome = format!("{note} {outcome}");
+        }
+        // Waiting for a reply is not quiet; once the game is over, or a move failed, it is.
+        let is_game_going_on = is_played
+            && play.is_reply_expected
+            && !log.has_failed()
+            && !seen_reply.is_some_and(|reply| play.is_ended_by(reply))
+            // A stop given while this ran has ended the game already; it is not undone.
+            && !self.is_stale(turn)
+            && !self.shared.cancel.load(Ordering::SeqCst);
+        if is_game_going_on {
+            self.shared.note_chess_game();
+        } else {
+            self.shared.end_chess_game();
+        }
         self.finish(call_id, turn, log, capturer, detector, Some(format!("{}\n\n{outcome}", answer.report)));
+    }
+
+    /// A picture of the screen as raw pixels, without the pointer, for the chess code.
+    fn board_pixels(&self, capturer: &mut Option<ScreenCapturer>) -> Result<osd_capture::Pixels, String> {
+        refuse_protected_app()?;
+        if self.shared.is_asleep.load(Ordering::SeqCst) {
+            return Err(batch::INTERRUPTED.to_owned());
+        }
+        // A full picture sets the capturer up, with all its checks.
+        if capturer.is_none() && self.capture(capturer).is_none() {
+            return Err("no picture of the screen could be taken".to_owned());
+        }
+        let result = capturer.as_ref().map(ScreenCapturer::capture_pixels);
+        match result {
+            Some(Ok(pixels)) => Ok(pixels),
+            Some(Err(error)) => {
+                // Start afresh next time, in case the capturer itself went bad.
+                *capturer = None;
+                Err(format!("no picture of the screen could be taken ({error})"))
+            }
+            None => Err("no picture of the screen could be taken".to_owned()),
+        }
+    }
+
+    /// Finds the chess board in `picture` and names it `play.board`, seen from the side
+    /// played. Returns the note for the model, or why no board was found.
+    fn set_board_from(
+        &self,
+        picture: &osd_chess::board_finder::Picture<'_>,
+        play: &osd_chess::Play,
+    ) -> Result<String, String> {
+        let started = Instant::now();
+        let board =
+            osd_chess::board_finder::find_board(picture).ok_or("no chess board was found on the screen")?;
+        session_log::record(
+            "chess",
+            &format!(
+                "board found at {:.0},{:.0}, {:.0} pixels wide, in {:.2} s",
+                board.left,
+                board.top,
+                board.size,
+                started.elapsed().as_secs_f64()
+            ),
+        );
+        let grid = osd_command::grid::Grid {
+            top_left: osd_command::Point::new(board.left, board.top),
+            bottom_right: osd_command::Point::new(board.left + board.size, board.top + board.size),
+            columns: 8,
+            rows: 8,
+            is_flipped: play.is_flipped,
+        };
+        self.grids.borrow_mut().set(&play.board, grid).map_err(|error| error.to_string())?;
+        Ok(format!("The board was found on the screen. {}", grid_note(&play.board, &grid)))
+    }
+
+    /// How the chess board looks now, square by square; `None` when no picture may or can
+    /// be taken.
+    fn board_view(
+        &self,
+        board: &osd_chess::board_finder::BoardBox,
+        is_flipped: bool,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Result<osd_chess::board_watch::BoardView, String> {
+        let pixels = self.board_pixels(capturer)?;
+        osd_chess::board_watch::view(&picture_of(&pixels), board, is_flipped)
+            .ok_or_else(|| "the board is not inside the picture".to_owned())
+    }
+
+    /// Watches the board after a chess move until the opponent's reply shows and the board
+    /// is still, comparing each square with `before`, from before the move: a reply that
+    /// came at once is seen as well as a slow one. The reply goes to the model with the
+    /// moves so far, so it need not read them from the page. Not seeing one in time is a
+    /// note, as in [`Self::wait_for_reply`]; a stop, sleep or the person typing fails it.
+    fn watch_for_reply(
+        &self,
+        play: &osd_chess::Play,
+        board: &osd_chess::board_finder::BoardBox,
+        before: &osd_chess::board_watch::BoardView,
+        turn: u64,
+        log: &mut CallLog,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Option<osd_chess::Move> {
+        use osd_chess::board_watch::{Changes, Reply, changed_squares, find_reply};
+        // `cancel` is left as the drag left it: clearing it here could lose a stop given
+        // just after the drag.
+        let _executing = ExecutingGuard::new(&self.shared.is_executing);
+        let started = Instant::now();
+        let mut held = Duration::ZERO;
+        // The last reading, and since when it has stayed the same.
+        let mut last: Option<(Reply, osd_chess::board_watch::BoardView, Instant)> = None;
+        // The first look after the move: what changes after it is the reply's.
+        let mut first_look: Option<osd_chess::board_watch::BoardView> = None;
+        // Why the board could not be looked at, when it never was: said instead of "no reply".
+        let mut no_look: Option<String> = None;
+        loop {
+            if let Err(stopped) = self.check_waiting(turn) {
+                session_log::record("failed", &stopped);
+                log.fail(&stopped);
+                return None;
+            }
+            if self.shared.is_asleep.load(Ordering::SeqCst) {
+                session_log::record("failed", batch::INTERRUPTED);
+                log.fail(batch::INTERRUPTED);
+                return None;
+            }
+            held += self.wait_while_held(turn);
+            if started.elapsed().saturating_sub(held) >= CHESS_REPLY_WAIT {
+                break;
+            }
+            let view = match self.board_view(board, play.is_flipped, capturer) {
+                Ok(view) => view,
+                Err(reason) => {
+                    if first_look.is_none() {
+                        no_look = Some(reason);
+                    }
+                    std::thread::sleep(CHESS_REPLY_POLL);
+                    continue;
+                }
+            };
+            {
+                let first = first_look.get_or_insert_with(|| view.clone());
+                let since_move = changed_squares(before, &view);
+                let since_first_look = changed_squares(first, &view);
+                let changes = Changes { since_move: &since_move, since_first_look: &since_first_look };
+                let reply = find_reply(&play.before, play.own, changes, &play.marked);
+                // A reading counts once the board has stopped moving: a piece on its way looks
+                // like no legal move, or like the wrong one. One no move explains must stay a
+                // while, since a menu or an animation can pass.
+                let since = match &last {
+                    Some((previous, seen, since))
+                        if *previous == reply && changed_squares(seen, &view).is_empty() =>
+                    {
+                        Some(*since)
+                    }
+                    _ => None,
+                };
+                let needed =
+                    if matches!(reply, Reply::Unclear) { CHESS_UNCLEAR_STILL } else { Duration::ZERO };
+                if reply != Reply::NotYet && since.is_some_and(|since| since.elapsed() >= needed) {
+                    let waited = started.elapsed().as_secs_f64();
+                    let note = match reply {
+                        Reply::Seen(mv) => play.reply_note(mv),
+                        _ => "The board changed beyond your move, but the reply could not be told from it: read the move list for it.".to_owned(),
+                    };
+                    // The squares seen changing, to tell later why a reply was or was not read.
+                    let names = |squares: &[osd_chess::Square]| {
+                        squares.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ")
+                    };
+                    session_log::record(
+                        "reply",
+                        &format!(
+                            "after {waited:.2} s (changed {}; since the first look {}): {}",
+                            names(&since_move),
+                            names(&since_first_look),
+                            note.chars().take(CHESS_LOG_CHARS).collect::<String>()
+                        ),
+                    );
+                    log.add_note(&format!("{note} "));
+                    log.record_success();
+                    return match reply {
+                        Reply::Seen(mv) => Some(mv),
+                        _ => None,
+                    };
+                }
+                last = Some((reply, view, since.unwrap_or_else(Instant::now)));
+            }
+            std::thread::sleep(CHESS_REPLY_POLL);
+        }
+        if let (None, Some(reason)) = (&first_look, no_look) {
+            session_log::record("no reply", &format!("the board could not be looked at: {reason}"));
+            log.add_note(&format!(
+                "The move is on the board, but the board could not be looked at for the reply: {reason}. Read the move list before the next call. "
+            ));
+        } else {
+            session_log::record("no reply", "the board did not change beyond the move in time");
+            log.add_note(&format!(
+                "No reply was seen on the board in {} s: the opponent may still be thinking. Run `wait until changed up to 30000`, then read the move list before the next call. ",
+                CHESS_REPLY_WAIT.as_secs()
+            ));
+        }
+        log.record_success();
+        None
     }
 
     /// Waits for the opponent's reply on `board` after a chess move. Not seeing one is not a

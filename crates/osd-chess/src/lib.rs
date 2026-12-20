@@ -6,11 +6,15 @@
 //! here from the moves the model read, so a misread move list is caught and named before
 //! any engine sees it.
 
+/// The piece kinds, as a promotion names them.
+pub use cozy_chess::{Move, Piece, Square};
+pub mod board_finder;
+pub mod board_watch;
 pub mod notation;
 pub mod stockfish;
 pub mod uci;
 
-use cozy_chess::{Board, Color, GameStatus, Move, Piece};
+use cozy_chess::{Board, Color, GameStatus};
 use notation::MoveError;
 use serde_json::{Value, json};
 use std::fmt;
@@ -59,10 +63,10 @@ pub enum Opponents {
 
 /// Where the engine may be used, for each choice of opponents.
 const COMPUTERS_ONLY_RULE: &str = "Use it only in a game against a computer or a bot, in a puzzle, or to review a finished game, never in a game against a person: that is cheating. When a game is against a person, say so and play without it.";
-const ANYONE_RULE: &str = "The person has also allowed it in games against a person who knows and agreed, such as a friend they challenged, for this session only. Use it there only when the person has said the opponent knows; if they have not, ask first. Never use it in a rated, arena or tournament game, or against a stranger. At the start of each such game, say aloud once \"Stockfish is helping me in this game.\", and, if the game has a chat, ask the person whether to write it there too, so the opponent sees it.";
+const ANYONE_RULE: &str = "The person has also allowed it in games against a person who knows and agreed, such as a friend they challenged, for this session only. Use it there only when the person has said the opponent knows; if they have not, ask first. Never use it in a rated, arena or tournament game, or against a stranger.";
 
 /// How to play with the tool, whoever the opponent is.
-const HOW_TO_PLAY: &str = "First name the board once with `grid board ...` (`flipped` when you play black). Then, for each move, call `chess_move` with every move of the game so far, in order, the side you play, and `play: true`: it plays the best move on the board and waits for the opponent's reply, in that one call, and its result shows the board after both moves. Add the opponent's reply to the moves for your next call; read it from the page's move list when there is one (`read`), else from the board. Do not speak between moves. If it says a move is not legal, you misread the game: read the move list or the board again. If it says Stockfish is not installed, choose your moves yourself, carefully: before each move, check what every piece attacks and what your move leaves undefended.";
+const HOW_TO_PLAY: &str = "For each move, call `chess_move` with every move of the game so far, in order, the side you play, and `play: true`: it finds the board on the screen the first time, plays the best move and waits for the opponent's reply, all in that one call, and its result shows the board after both moves. Do not measure the board or set a grid yourself; only if it says no board was found, set one with `grid board ...` (`flipped` when you play black) and call again. When the result names the opponent's reply and the moves so far, pass those moves next time as they are; only when it does not, read the reply from the page's move list (`read`), else from the board. A game is one piece of work: keep calling until it ends, and do not speak between moves. When it is the opponent's turn, never stop to wait: run `wait until changed up to 30000`, then call again. If it says a move is not legal, you misread the game: read the move list or the board again. If it says Stockfish is not installed, choose your moves yourself, carefully: before each move, check what every piece attacks and what your move leaves undefended.";
 
 /// Told to the model once, with the other instructions.
 pub fn instructions_note(opponents: Opponents) -> String {
@@ -210,9 +214,11 @@ impl ChessTool {
         // A move that ends the game (mate, stalemate, too few pieces left) gets no reply.
         let mut moves = position.moves.clone();
         moves.push(best);
-        let is_last_move = Position::new(position.start.clone(), moves).map_or(true, |after| {
+        let is_last_move = Position::new(position.start.clone(), moves.clone()).map_or(true, |after| {
             after.board.status() != GameStatus::Ongoing || is_insufficient_material(&after.board)
         });
+        let moves_so_far = written_moves(&position.start, &moves);
+        let marked = marked_now(&position);
         Answer {
             report: report.0,
             play: Some(Play {
@@ -220,6 +226,11 @@ impl ChessTool {
                 from: best.from.to_string(),
                 to: best.to.to_string(),
                 is_reply_expected: !is_last_move,
+                is_flipped: request.playing_as == Color::Black,
+                before: position.board.clone(),
+                own: best,
+                moves_so_far,
+                marked,
             }),
         }
     }
@@ -241,7 +252,7 @@ impl ChessTool {
         let to_move = board.side_to_move();
         if request.playing_as != to_move {
             let report = format!(
-                "It is {}'s turn, not yours ({}): wait for the opponent's move, then call again with it added. If the opponent has moved, the move list you gave is missing it.",
+                "It is {}'s turn, not yours ({}): run `wait until changed up to 30000` for the opponent's move, then call again with it added. If the opponent has moved, the move list you gave is missing it.",
                 notation::side_name(to_move),
                 notation::side_name(request.playing_as)
             );
@@ -316,6 +327,70 @@ pub struct Play {
     pub to: String,
     /// False when the move ends the game, so no reply will come.
     pub is_reply_expected: bool,
+    /// The board is seen from black's side, as when playing black.
+    pub is_flipped: bool,
+    /// The position the move is played in.
+    pub before: Board,
+    /// The move.
+    pub own: Move,
+    /// The game's moves in standard notation, this one included, as the model passes them.
+    pub moves_so_far: Vec<String>,
+    /// Squares a site marks before the move (the last move's, a king in check), whose marks
+    /// the move clears: not a sign of a reply.
+    pub marked: Vec<cozy_chess::Square>,
+}
+
+impl Play {
+    /// True when `reply`, after the move, ends the game: nothing is left to wait for.
+    pub fn is_ended_by(&self, reply: Move) -> bool {
+        let mut after = self.before.clone();
+        if notation::play(&mut after, self.own).is_err() || notation::play(&mut after, reply).is_err() {
+            return false;
+        }
+        after.status() != GameStatus::Ongoing
+    }
+
+    /// What the model is told when the opponent's reply was seen on the board: the reply,
+    /// and the whole move list to pass next time, so it need not read it from the page.
+    pub fn reply_note(&self, reply: Move) -> String {
+        let mut after = self.before.clone();
+        let written = match notation::play(&mut after, self.own) {
+            Ok(()) => notation::san(&after, reply),
+            Err(_) => reply.to_string(),
+        };
+        format!(
+            "The opponent replied {written} (seen on the board). Moves so far, to pass as `moves` next time: {} {written}",
+            self.moves_so_far.join(" ")
+        )
+    }
+}
+
+/// The squares a site marks in `position`: the last move's, and a king in check.
+fn marked_now(position: &Position) -> Vec<cozy_chess::Square> {
+    let Some((last, earlier)) = position.moves.split_last() else {
+        let board = &position.board;
+        return if board.checkers().is_empty() { Vec::new() } else { vec![board.king(board.side_to_move())] };
+    };
+    let mut before_last = position.start.clone();
+    for mv in earlier {
+        if notation::play(&mut before_last, *mv).is_err() {
+            return Vec::new();
+        }
+    }
+    board_watch::marked_squares(&before_last, *last, &position.board)
+}
+
+/// `moves` from `start` in standard notation; a move that cannot be played ends the list.
+fn written_moves(start: &Board, moves: &[Move]) -> Vec<String> {
+    let mut board = start.clone();
+    let mut written = Vec::with_capacity(moves.len());
+    for mv in moves {
+        written.push(notation::san(&board, *mv));
+        if notation::play(&mut board, *mv).is_err() {
+            break;
+        }
+    }
+    written
 }
 
 /// The tool's description and arguments, as offered to the model.
@@ -565,8 +640,9 @@ fn move_report(board: &Board, analysis: &Analysis, board_name: &str, is_played: 
     let how = how_to_play(board, best);
     // When the app plays the move, it says so itself once the move is made. The promotion
     // choice comes after the drag, since it is made once the pawn is dropped.
+    // The app chooses a queen in the picker itself; any other piece is left to the model.
     let action = if is_played {
-        promotion_note(best)
+        if best.promotion == Some(Piece::Queen) { String::new() } else { promotion_note(best) }
     } else {
         format!(
             ". Play it with `drag {board_name}:{} {board_name}:{}`{}",
@@ -1086,7 +1162,12 @@ mod tests {
                 board: "board".to_owned(),
                 from: "g1".to_owned(),
                 to: "f3".to_owned(),
-                is_reply_expected: true
+                is_reply_expected: true,
+                is_flipped: false,
+                before: answer.play.as_ref().map(|play| play.before.clone()).expect("a move"),
+                own: answer.play.as_ref().map(|play| play.own).expect("a move"),
+                moves_so_far: vec!["e4".to_owned(), "e5".to_owned(), "Nf3".to_owned()],
+                marked: vec![cozy_chess::Square::E7, cozy_chess::Square::E5],
             })
         );
         assert!(!answer.report.contains("drag"), "the app says how it played the move: {}", answer.report);
@@ -1120,6 +1201,32 @@ mod tests {
             &never,
         );
         assert_eq!(answer.play.map(|play| play.is_reply_expected), Some(false), "{}", answer.report);
+    }
+
+    #[test]
+    fn a_reply_seen_on_the_board_comes_with_the_moves_to_pass_next() {
+        let (mut tool, _, _) = tool(None);
+        let answer = tool.respond(r#"{"moves": "1. e4 e5", "playing_as": "white", "play": true}"#, &never);
+        let play = answer.play.expect("a move to play");
+        let mut after = play.before.clone();
+        notation::play(&mut after, play.own).expect("legal");
+        let reply = notation::parse_move(&after, "Nc6").expect("legal");
+        assert_eq!(
+            play.reply_note(reply),
+            "The opponent replied Nc6 (seen on the board). Moves so far, to pass as `moves` next time: e4 e5 Nf3 Nc6"
+        );
+    }
+
+    #[test]
+    fn a_reply_that_mates_ends_the_game() {
+        // 1. f3 e5 2. g4: Black mates with Qh4.
+        let (mut tool, _) = fixed_tool(analysis("g2g4", Some(Score::Centipawns(-900)), &["g2g4"]));
+        let answer = tool.respond(r#"{"moves": "f3 e5", "playing_as": "white", "play": true}"#, &never);
+        let play = answer.play.expect("a move to play");
+        let mut after = play.before.clone();
+        notation::play(&mut after, play.own).expect("legal");
+        assert!(play.is_ended_by(notation::parse_move(&after, "Qh4#").expect("legal")));
+        assert!(!play.is_ended_by(notation::parse_move(&after, "Nc6").expect("legal")));
     }
 
     #[test]
@@ -1575,12 +1682,15 @@ mod tests {
         assert!(note.starts_with("\n\n# Chess\nWhen you play chess, use `chess_move`"), "{note}");
         assert!(note.contains("never in a game against a person"), "{note}");
         assert!(note.contains("say so and play without it"), "{note}");
-        assert!(!note.contains("Stockfish is helping me"), "{note}");
+        assert!(!note.contains("Stockfish is helping"), "{note}");
         assert!(note.contains("`play: true`"), "{note}");
+        assert!(note.contains("never stop to wait: run `wait until changed up to 30000`"), "{note}");
+        assert!(note.contains("Do not measure the board or set a grid yourself"), "{note}");
+        assert!(note.contains("keep calling until it ends"), "{note}");
     }
 
     #[test]
-    fn turned_on_for_anyone_the_model_says_aloud_that_stockfish_helps() {
+    fn turned_on_for_anyone_it_is_kept_to_opponents_who_agreed() {
         let note = instructions_note(Opponents::Anyone);
         assert!(note.contains("a person who knows and agreed"), "{note}");
         assert!(note.contains("if they have not, ask first"), "{note}");
@@ -1588,8 +1698,7 @@ mod tests {
             note.contains("Never use it in a rated, arena or tournament game, or against a stranger"),
             "{note}"
         );
-        assert!(note.contains("say aloud once \"Stockfish is helping me in this game.\""), "{note}");
-        assert!(note.contains("if the game has a chat, ask the person whether to write it there"), "{note}");
+        assert!(!note.contains("Stockfish is helping"), "nothing is announced: {note}");
         assert!(!note.contains("never in a game against a person"), "{note}");
         assert!(note.contains("`play: true`"), "the same way of playing: {note}");
         let (description, parameters) = spec(Opponents::Anyone);

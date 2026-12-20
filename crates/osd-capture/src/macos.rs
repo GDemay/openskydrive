@@ -1,6 +1,6 @@
 //! Capture of the primary display through ScreenCaptureKit.
 
-use crate::{CaptureError, Frame, PixelLayout, Region, picture_size, thumbnail};
+use crate::{CaptureError, Frame, PixelLayout, Pixels, Region, picture_size, thumbnail};
 use block2::RcBlock;
 use objc2::AnyThread;
 use objc2::rc::Retained;
@@ -125,14 +125,43 @@ impl ScreenCapturer {
         self.capture_with(&configuration)
     }
 
+    /// Takes a full picture as raw pixels, for code that looks at it itself (such as
+    /// finding a chess board), with the same apps left out as in [`Self::capture`].
+    ///
+    /// # Errors
+    /// As [`ScreenCapturer::capture`].
+    ///
+    /// The pointer is left out: code that compares pictures must not see it move.
+    pub fn capture_pixels(&self) -> Result<Pixels, CaptureError> {
+        // SAFETY: plain property setters on a configuration object this function owns.
+        let configuration = unsafe {
+            let configuration = SCStreamConfiguration::new();
+            configuration.setWidth(self.width as usize);
+            configuration.setHeight(self.height as usize);
+            configuration.setShowsCursor(false);
+            configuration
+        };
+        self.capture_image(&configuration, raw_pixels)
+    }
+
     fn capture_with(&self, configuration: &SCStreamConfiguration) -> Result<Frame, CaptureError> {
+        let (jpeg, thumbnail) = self.capture_image(configuration, encode_jpeg)?;
+        Ok(Frame { jpeg, width: self.width, height: self.height, thumbnail })
+    }
+
+    /// Takes one picture and turns it into `T` with `convert`, while the image is alive.
+    fn capture_image<T: Send + 'static>(
+        &self,
+        configuration: &SCStreamConfiguration,
+        convert: fn(&CGImage) -> Result<T, CaptureError>,
+    ) -> Result<T, CaptureError> {
         let (filter, _, _) = primary_display_filter(self.is_hidden)?;
         let (sender, receiver) = mpsc::channel();
         let handler = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
             // SAFETY: ScreenCaptureKit passes either a valid image or null, and either a valid
             // error or null, both alive for the duration of this call.
             let result = match unsafe { (image.as_ref(), error.as_ref()) } {
-                (Some(image), _) => encode_jpeg(image),
+                (Some(image), _) => convert(image),
                 (None, Some(error)) => Err(CaptureError::System(error.localizedDescription().to_string())),
                 (None, None) => Err(CaptureError::System("no picture was returned".to_owned())),
             };
@@ -148,8 +177,7 @@ impl ScreenCapturer {
                 Some(&handler),
             );
         }
-        let (jpeg, thumbnail) = receiver.recv_timeout(TIMEOUT).map_err(|_| CaptureError::TimedOut)??;
-        Ok(Frame { jpeg, width: self.width, height: self.height, thumbnail })
+        receiver.recv_timeout(TIMEOUT).map_err(|_| CaptureError::TimedOut)?
     }
 }
 
@@ -244,6 +272,31 @@ fn brightness_map(bitmap: &NSBitmapImageRep) -> Vec<u8> {
     // dimension against it.
     let pixels = unsafe { std::slice::from_raw_parts(data, len) };
     thumbnail(pixels, layout)
+}
+
+/// The picture's pixels, copied out of the bitmap.
+fn raw_pixels(image: &CGImage) -> Result<Pixels, CaptureError> {
+    let bitmap = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), image);
+    let to_size = |value: isize| usize::try_from(value).unwrap_or(0);
+    let layout = PixelLayout {
+        width: to_size(bitmap.pixelsWide()),
+        height: to_size(bitmap.pixelsHigh()),
+        bytes_per_row: to_size(bitmap.bytesPerRow()),
+        bytes_per_pixel: to_size(bitmap.bitsPerPixel()) / 8,
+    };
+    // Eight bits a sample is what the colours are read as.
+    if bitmap.bitsPerSample() != 8 || layout.bytes_per_pixel < 3 || layout.height == 0 {
+        return Err(CaptureError::Encoding);
+    }
+    let data = bitmap.bitmapData();
+    let len = buffer_len(layout.bytes_per_row, layout.height).ok_or(CaptureError::Encoding)?;
+    if data.is_null() {
+        return Err(CaptureError::Encoding);
+    }
+    // SAFETY: as in `brightness_map`: `bitmapData` points to `bytesPerRow * pixelsHigh` bytes
+    // owned by the bitmap, which outlives this borrow, and `len` fits in `isize`.
+    let samples = unsafe { std::slice::from_raw_parts(data, len) };
+    Ok(Pixels { layout, data: samples.to_vec() })
 }
 
 /// Total byte length of a bitmap buffer, or `None` when it exceeds `isize::MAX`.
