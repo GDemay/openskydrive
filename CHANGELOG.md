@@ -10,6 +10,11 @@ the version and date.
 ## [Unreleased]
 
 ### Added
+- **Live evals:** `scripts/eval-live` runs tasks from `evals/tasks.tsv` through the real app
+  (local course pages, a form, an enroll button it must not press, a web search, and an
+  optional chess game against the lichess computer), checks each with `read` and prints a
+  scoreboard. It runs only when no session is open and the Mac has been idle for two minutes,
+  after a spoken heads-up.
 - **Acting on what `read` numbered:** `press #N`, `fill #N TEXT` and `pick #N OPTION` click
   a control, replace what a field holds, or choose from a menu without a position. The
   control is found again first, and the line is refused if the window changed.

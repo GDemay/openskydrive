@@ -1,0 +1,157 @@
+#!/bin/bash
+# Runs the live eval tasks in evals/tasks.tsv through the real app and prints a scoreboard.
+#
+# Each task opens its start page in Safari, starts a session with the task as the first
+# request (no microphone), checks the front window with `read` every few seconds, and stops
+# the session when the task is done, has failed, or its time is up.
+#
+# It takes over the mouse and keyboard, so it runs only when that is safe:
+# - no other OpenSkyDrive session is running;
+# - the Mac has had no input for 2 minutes (skip this with --now when you start it yourself);
+# - a spoken heads-up 10 seconds before; touching the mouse or keyboard during it cancels.
+# During a task, moving the mouse or typing stops the commands the app is running, and
+# Escape twice stops the session. Never sign in to anything in the Safari it uses.
+#
+# Usage: scripts/eval-live [--now] [--chess] [--only ID] [--keychain-service NAME]
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+tasks_file="$root/evals/tasks.tsv"
+pages="$root/evals/pages"
+port=8765
+needed_idle_seconds=120
+poll_seconds=4
+is_now=false
+with_chess=false
+only=""
+keychain_args=()
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --now) is_now=true ;;
+        --chess) with_chess=true ;;
+        --only) only="${2:?--only needs a task id}"; shift ;;
+        --keychain-service) keychain_args=(--keychain-service "${2:?--keychain-service needs a name}"); shift ;;
+        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+        *) echo "unknown option: $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+[ -x "$root/target/OpenSkyDrive.app/Contents/MacOS/openskydrive" ] || { echo "Run scripts/bundle.sh first." >&2; exit 1; }
+
+idle_seconds() {
+    ioreg -c IOHIDSystem | awk '/HIDIdleTime/ { print int($NF / 1000000000); exit }'
+}
+
+is_session_running() {
+    pgrep -f 'OpenSkyDrive.app/Contents/MacOS/openskydrive' > /dev/null
+}
+
+if is_session_running; then
+    echo "Not run: an OpenSkyDrive session is already running." >&2
+    exit 3
+fi
+if ! $is_now && [ "$(idle_seconds)" -lt "$needed_idle_seconds" ]; then
+    echo "Not run: the Mac is in use (no input needed for ${needed_idle_seconds} s; use --now if you started this yourself)." >&2
+    exit 3
+fi
+
+work="$(mktemp -d)"
+server_pid=""
+session_pid=""
+cleanup() {
+    [ -n "$session_pid" ] && kill -TERM "$session_pid" 2>/dev/null || true
+    [ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null || true
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# The pages are served on this Mac only.
+python3 -m http.server "$port" --bind 127.0.0.1 --directory "$pages" > "$work/server.log" 2>&1 &
+server_pid=$!
+
+say "OpenSkyDrive will use this Mac for a test in ten seconds. Move the mouse now to cancel, or press Escape twice later to stop it." || true
+sleep 10
+if ! $is_now && [ "$(idle_seconds)" -lt 10 ]; then
+    echo "Cancelled: the Mac was used during the heads-up." >&2
+    exit 3
+fi
+
+# The front window as `read` gives it.
+reading() {
+    echo read | "$root/scripts/osd" run 2> /dev/null || true
+}
+
+# How many command lines the latest session has run.
+commands_run() {
+    local log
+    log="$("$root/scripts/osd" logs --path 2> /dev/null | tail -n 1)"
+    if [ -f "$log" ]; then grep -c '  command ' "$log" || true; else echo 0; fi
+}
+
+results="$work/results"
+: > "$results"
+# Tabs are turned into a separator that `read` does not merge, so empty columns are kept.
+while IFS=$'\037' read -r id start request done_when fails_if seconds; do
+    case "$id" in ''|'#'*) continue ;; esac
+    [ -n "$only" ] && [ "$id" != "$only" ] && continue
+    [ "$id" = chess ] && ! $with_chess && continue
+
+    url="$start"
+    case "$start" in http://*|https://*) ;; *) url="http://127.0.0.1:$port/$start" ;; esac
+    open -a Safari "$url"
+    sleep 3
+
+    echo "== $id: $request"
+    began=$(date +%s)
+    "$root/scripts/osd" start --no-audio --no-update-check ${keychain_args[@]+"${keychain_args[@]}"} \
+        --say "$request" > "$work/$id.out" 2>&1 &
+    session_pid=$!
+    outcome="time up"
+    while :; do
+        sleep "$poll_seconds"
+        elapsed=$(( $(date +%s) - began ))
+        if ! kill -0 "$session_pid" 2> /dev/null; then
+            outcome="session ended"
+            break
+        fi
+        text="$(reading)"
+        if [ -n "$fails_if" ] && printf '%s\n' "$text" | grep -Eq -- "$fails_if"; then
+            outcome="failed: showed /$fails_if/"
+            break
+        fi
+        # Nothing counts as done before the session has acted at least once.
+        if [ -n "$done_when" ] && [ "$(commands_run)" -gt 0 ]; then
+            header="$(printf '%s\n' "$text" | head -n 1)"
+            case "$done_when" in
+                !*) if [[ "$header" == Safari* ]] && ! printf '%s\n' "$header" | grep -Eq -- "${done_when#!}"; then outcome=done; break; fi ;;
+                *) if printf '%s\n' "$text" | grep -Eq -- "$done_when"; then outcome=done; break; fi ;;
+            esac
+        fi
+        [ "$elapsed" -ge "$seconds" ] && break
+    done
+    elapsed=$(( $(date +%s) - began ))
+    kill -TERM "$session_pid" 2> /dev/null || true
+    wait "$session_pid" 2> /dev/null || true
+    session_pid=""
+    calls="$(commands_run)"
+    # A task with no "done when" passes when its time is up and nothing it must not do showed.
+    if [ "$outcome" = done ] || { [ -z "$done_when" ] && [ "$outcome" = "time up" ]; }; then
+        verdict=pass
+    else
+        verdict=fail
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$verdict" "$elapsed" "$calls" "$outcome" >> "$results"
+    echo "   $verdict after ${elapsed} s, $calls commands ($outcome)"
+    sleep 2
+done < <(tr '\t' '\037' < "$tasks_file")
+
+echo
+printf '%-14s %-5s %8s %9s  %s\n' task result seconds commands outcome
+while IFS=$'\t' read -r id verdict elapsed calls outcome; do
+    printf '%-14s %-5s %8s %9s  %s\n' "$id" "$verdict" "$elapsed" "$calls" "$outcome"
+done < "$results"
+passed=$(grep -c $'\tpass\t' "$results" || true)
+echo "passed $passed of $(wc -l < "$results" | tr -d ' ')"
