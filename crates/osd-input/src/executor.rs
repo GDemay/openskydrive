@@ -148,6 +148,7 @@ impl<S: EventSink> Executor<S> {
                 self.check_cancelled()
             }
             Command::Open(_)
+            | Command::Element { .. }
             | Command::Wait { .. }
             | Command::Window(_)
             | Command::Find(_)
@@ -155,6 +156,7 @@ impl<S: EventSink> Executor<S> {
             | Command::Zoom(_)
             | Command::Inspect
             | Command::Read
+            | Command::Grid { .. }
             | Command::Stop
             | Command::Draw(_)
             | Command::Clear { .. } => Err(InputError::NotInput),

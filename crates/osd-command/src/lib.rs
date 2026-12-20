@@ -16,6 +16,7 @@
 
 mod color;
 mod draw;
+pub mod grid;
 mod key;
 mod parse;
 
@@ -37,7 +38,10 @@ pub enum WindowAction {
     Close,
 }
 
-pub use parse::{MAX_KEY_PRESSES, MAX_TARGETS, MAX_WAIT_TEXT_CHARS, ParseError, parse_batch, parse_line};
+pub use parse::{
+    MAX_ELEMENT_TEXT_CHARS, MAX_KEY_PRESSES, MAX_TARGETS, MAX_WAIT_TEXT_CHARS, ParseError, parse_batch,
+    parse_line,
+};
 
 /// What a `wait` line waits for.
 #[derive(Debug, Clone, PartialEq)]
@@ -222,6 +226,20 @@ pub enum Command {
     Inspect,
     /// Ask for the front window as a short page of text, with its controls numbered.
     Read,
+    /// Act on a control numbered by the last `read`.
+    Element {
+        /// The control's number, `#N`.
+        number: usize,
+        /// What to do with it.
+        action: ElementAction,
+    },
+    /// Name a grid of cells on the screen, so its cells can be used as positions.
+    Grid {
+        /// The grid's name, used as `NAME:e4`.
+        name: String,
+        /// Where it is and how it is cut.
+        grid: grid::Grid,
+    },
     /// End the current turn.
     Stop,
     /// Draw or replace an annotation on the overlay.
@@ -231,6 +249,17 @@ pub enum Command {
         /// The annotation to remove; `None` removes all of them.
         id: Option<String>,
     },
+}
+
+/// What to do with a control numbered by `read`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElementAction {
+    /// Click it.
+    Press,
+    /// Click it, select what it holds, and type this text in its place.
+    Fill(String),
+    /// Click it to open its list, then choose the option with this name.
+    Pick(String),
 }
 
 impl Command {

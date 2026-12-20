@@ -293,7 +293,7 @@ mod tests {
     }
 
     fn settings() -> SessionSettings {
-        SessionSettings { instructions: "test".to_owned(), voice: "marin".to_owned() }
+        SessionSettings { instructions: "test".to_owned(), voice: "marin".to_owned(), is_text_only: false }
     }
 
     #[tokio::test]
