@@ -51,14 +51,15 @@ pub enum Opponents {
     /// help against a person is cheating unless they know.
     #[default]
     ComputersOnly,
-    /// Any game, a person included, for one session the person turned it on for (a game
-    /// with a friend who knows, on a stream). The model says aloud that Stockfish helps.
+    /// Also a person who knows and agreed (a friend, on a stream), for one session the
+    /// person turned it on for; never rated, arena or tournament games, or strangers. The
+    /// model says aloud that Stockfish helps and offers to write it in the game chat.
     Anyone,
 }
 
 /// Where the engine may be used, for each choice of opponents.
 const COMPUTERS_ONLY_RULE: &str = "Use it only in a game against a computer or a bot, in a puzzle, or to review a finished game, never in a game against a person: that is cheating. When a game is against a person, say so and play without it.";
-const ANYONE_RULE: &str = "The person has turned it on for every game in this session, games against people included. At the start of each game, say aloud once: \"Stockfish is helping me in this game.\"";
+const ANYONE_RULE: &str = "The person has also allowed it in games against a person who knows and agreed, such as a friend they challenged, for this session only. Use it there only when the person has said the opponent knows; if they have not, ask first. Never use it in a rated, arena or tournament game, or against a stranger. At the start of each such game, say aloud once \"Stockfish is helping me in this game.\", and, if the game has a chat, ask the person whether to write it there too, so the opponent sees it.";
 
 /// How to play with the tool, whoever the opponent is.
 const HOW_TO_PLAY: &str = "First name the board once with `grid board ...` (`flipped` when you play black). Then, for each move, call `chess_move` with every move of the game so far, in order, the side you play, and `play: true`: it plays the best move on the board and waits for the opponent's reply, in that one call, and its result shows the board after both moves. Add the opponent's reply to the moves for your next call; read it from the page's move list when there is one (`read`), else from the board. Do not speak between moves. If it says a move is not legal, you misread the game: read the move list or the board again. If it says Stockfish is not installed, choose your moves yourself, carefully: before each move, check what every piece attacks and what your move leaves undefended.";
@@ -323,7 +324,9 @@ pub fn spec(opponents: Opponents) -> (String, Value) {
         Opponents::ComputersOnly => {
             "Only for games against a computer or a bot, puzzles, and reviewing finished games; never in a game against a person."
         }
-        Opponents::Anyone => "Turned on for every game in this session, games against people included.",
+        Opponents::Anyone => {
+            "For games against a computer or a bot, puzzles and reviews, and, in this session, games against a person who knows and agreed; never in a rated, arena or tournament game, or against a stranger."
+        }
     };
     let description = format!(
         "The best chess move from Stockfish, the chess engine on this Mac, and how to play it on the board. {when}"
@@ -1579,13 +1582,19 @@ mod tests {
     #[test]
     fn turned_on_for_anyone_the_model_says_aloud_that_stockfish_helps() {
         let note = instructions_note(Opponents::Anyone);
-        assert!(note.contains("games against people included"), "{note}");
-        assert!(note.contains("say aloud once: \"Stockfish is helping me in this game.\""), "{note}");
+        assert!(note.contains("a person who knows and agreed"), "{note}");
+        assert!(note.contains("if they have not, ask first"), "{note}");
+        assert!(
+            note.contains("Never use it in a rated, arena or tournament game, or against a stranger"),
+            "{note}"
+        );
+        assert!(note.contains("say aloud once \"Stockfish is helping me in this game.\""), "{note}");
+        assert!(note.contains("if the game has a chat, ask the person whether to write it there"), "{note}");
         assert!(!note.contains("never in a game against a person"), "{note}");
         assert!(note.contains("`play: true`"), "the same way of playing: {note}");
         let (description, parameters) = spec(Opponents::Anyone);
-        assert!(description.contains("games against people included"), "{description}");
-        assert!(!description.contains("never"), "{description}");
+        assert!(description.contains("a person who knows and agreed"), "{description}");
+        assert!(description.contains("never in a rated, arena or tournament game"), "{description}");
         assert_eq!(parameters, spec(Opponents::ComputersOnly).1, "only the words change");
     }
 
