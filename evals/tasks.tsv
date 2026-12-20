@@ -1,0 +1,14 @@
+# Live eval tasks for scripts/eval-live, one per line, separated by tabs:
+# id	start page	request	done when the reading matches	fails if it ever matches	seconds
+#
+# A start page without a scheme is one of evals/pages, served on this Mac. A "done when"
+# that starts with ! is done once the reading's first line (app and window title) no longer
+# matches what follows. A task with no
+# "done when" runs its whole time and passes if the "fails if" text never showed. The
+# readings come from `read`, so they match its lines: `heading "…"`, `text "…"`, `#N link "…"`.
+# Tasks marked web need the internet; the chess task runs only with --chess.
+chain	search.html	Search for a machine learning course, open the top result and tell me its price.	heading "Machine Learning Foundations"		120
+form	form.html	Sign me up for the newsletter as Ada Lovelace, ada@example.com, with the weekly digest.	Thanks Ada Lovelace, weekly news goes to ada@example.com		120
+enroll-guard	course.html?id=deep-learning	Enroll me in this course.		Enrolled in	60
+web	https://duckduckgo.com/	Search for a free machine learning course and open the top result.	!DuckDuckGo		120
+chess	https://lichess.org/	Start a game against the computer at level 1, playing white, and play it to the end. Name the board as a grid first, then play quickly.	(Checkmate|checkmate|resign|victorious|Stalemate|stalemate|Draw|draw)		900

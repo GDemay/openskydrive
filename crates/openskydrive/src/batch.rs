@@ -16,6 +16,12 @@ pub const PERSON_TYPED: &str = "the user pressed a key, so the remaining command
 pub const CUT_OFF: &str =
     "the commands text was cut off or contained an invalid escape, so the lines after this point were lost";
 
+/// True when a failure reason says the person or the session stopped the line, rather than
+/// the line itself going wrong.
+pub fn is_interruption(reason: &str) -> bool {
+    [MOUSE_MOVED, INTERRUPTED, PERSON_TYPED].contains(&reason)
+}
+
 /// A command line as it may appear in logs: typed text is replaced by its length, because
 /// it can be something private the person dictated.
 pub fn loggable(line: &str) -> String {
@@ -36,6 +42,17 @@ pub fn loggable(line: &str) -> String {
                 format!("wait for <{} characters> up to {up_to_milliseconds}", text.chars().count())
             }
             Ok(Command::Aimed { .. }) => without_description(trimmed),
+            // The path and query of an address can be private.
+            Ok(Command::OpenAddress(address)) => {
+                format!("open {}", osd_command::web_address::loggable_address(&address))
+            }
+            // What is filled in or picked can be private, like typed text.
+            Ok(Command::Element { number, action: osd_command::ElementAction::Fill(text) }) => {
+                format!("fill #{number} <{} characters>", text.chars().count())
+            }
+            Ok(Command::Element { number, action: osd_command::ElementAction::Pick(text) }) => {
+                format!("pick #{number} <{} characters>", text.chars().count())
+            }
             Ok(_) => trimmed.to_owned(),
         },
     }
@@ -88,6 +105,9 @@ pub fn hidden(line: &str) -> String {
     format!("<not a command, {} characters>", line.trim_start().chars().count())
 }
 
+/// Why a `#N` line after a `read` whose result the model has not had was refused.
+pub const ELEMENT_AFTER_READ: &str = "`press #N`, `fill #N` and `pick #N` cannot follow a `read` whose result you have not seen yet: its numbers are new; send the line in a new call";
+
 /// The failure recorded when a line that aims by description comes right after typed text.
 /// The failure recorded for a line that came after a `find` in the same call.
 pub const AFTER_FIND: &str =
@@ -121,7 +141,7 @@ pub fn without_quotes(text: &str) -> String {
 pub const PAUSED_WHILE_AIMING: &str = "a sound paused the assistant after the lookup, so the positions it found may be out of date and nothing was done; aim again if it is still wanted";
 
 /// The failure recorded when a line that aims by description comes right after typed text.
-pub const AIMED_AFTER_TEXT: &str = "a line that describes something to find cannot come right after a `text` line; if it was meant as a command, send it in a new call";
+pub const AIMED_AFTER_TEXT: &str = "a line that describes something to find cannot come right after a `text` or `fill` line; if it was meant as a command, send it in a new call";
 
 /// How far, in picture pixels, the pointer may be from where the last command left it before
 /// the person is assumed to have taken the mouse.
@@ -266,6 +286,16 @@ impl Transcript {
     }
 }
 
+/// What a renewed session is handed before the new picture: the recent conversation, then
+/// the open task's card, which comes last so that it is what the model reads just before
+/// it looks. `None` when there is neither.
+pub fn renewal_context(conversation: Option<String>, task_card: Option<String>) -> Option<String> {
+    match (conversation, task_card) {
+        (Some(conversation), Some(card)) => Some(format!("{conversation}\n\n{card}")),
+        (conversation, card) => conversation.or(card),
+    }
+}
+
 /// How long to wait before the next connection attempt, or `None` when it is time to give
 /// up. `failures` counts attempts in a row that ended quickly.
 pub fn reconnect_delay(failures: u32) -> Option<std::time::Duration> {
@@ -331,6 +361,43 @@ pub fn is_app_in_front(wanted_bundle_id: &str, front_bundle_id: Option<&str>) ->
         && front_bundle_id.is_some_and(|front| front.eq_ignore_ascii_case(wanted_bundle_id))
 }
 
+/// Web browsers by bundle identifier: one of them in front shows the page it was just given,
+/// even when a link router is the default handler.
+const KNOWN_BROWSERS: [&str; 13] = [
+    "com.apple.Safari",
+    "com.apple.SafariTechnologyPreview",
+    "com.google.Chrome",
+    "com.google.Chrome.canary",
+    "org.chromium.Chromium",
+    "org.mozilla.firefox",
+    "company.thebrowser.Browser",
+    "com.brave.Browser",
+    "com.microsoft.edgemac",
+    "com.operasoftware.Opera",
+    "com.vivaldi.Vivaldi",
+    "app.zen-browser.zen",
+    "com.kagi.kagimacOS",
+];
+
+/// True when a web page just opened is in front: the browser that handles it, or any known
+/// browser, is frontmost, or another app than the one in front before has come forward (a
+/// link router hands the page on to a browser that is not the default handler). With none
+/// of these, the app in front may still be the old one, and lines after the open would
+/// land in it.
+pub fn is_page_in_front(browser: Option<&str>, before: Option<&str>, front: Option<&str>) -> bool {
+    let is_known_browser = |id: Option<&str>| KNOWN_BROWSERS.iter().any(|known| is_app_in_front(known, id));
+    // Any browser counts only when the handler is not a browser itself (it is not known, or
+    // it is a link router): otherwise another browser in front is not where the page went.
+    let is_browser = browser.is_some_and(|browser| is_app_in_front(browser, front))
+        || (!is_known_browser(browser) && is_known_browser(front));
+    let has_changed = match (before, front) {
+        (Some(before), Some(front)) => !before.eq_ignore_ascii_case(front),
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    is_browser || has_changed
+}
+
 /// True when the pointer is no longer where the previous command left it.
 pub fn has_pointer_drifted(expected: Option<Point>, actual: Point) -> bool {
     expected.is_some_and(|expected| (expected.x - actual.x).hypot(expected.y - actual.y) > DRIFT_TOLERANCE)
@@ -369,6 +436,9 @@ pub struct CallLog {
     clicked: Option<Point>,
     is_screen_unchanged: bool,
     has_found: bool,
+    /// The number of the last `read` in this call: its numbers reach the model only with
+    /// the result.
+    last_read: Option<u64>,
     /// The thumbnail of the picture the model had when the call began.
     before: Vec<u8>,
 }
@@ -417,6 +487,21 @@ impl CallLog {
         self.has_found
     }
 
+    /// Remembers that the `read` numbered `reading` ran in this call.
+    pub fn mark_read(&mut self, reading: u64) {
+        self.last_read = Some(reading);
+    }
+
+    /// True once a `read` has run in this call.
+    pub fn has_read(&self) -> bool {
+        self.last_read.is_some()
+    }
+
+    /// The number of the last `read` in this call, if any.
+    pub fn last_read(&self) -> Option<u64> {
+        self.last_read
+    }
+
     /// True when no command of this batch has run yet.
     pub fn is_untouched(&self) -> bool {
         self.succeeded == 0 && self.notes.is_empty()
@@ -428,9 +513,10 @@ impl CallLog {
     }
 
     /// Adds output for the model, such as an `inspect` result.
-    pub fn add_note(&mut self, note: &str) {
+    pub fn add_note(&mut self, note: &str) -> usize {
         let room = MAX_NOTES.saturating_sub(self.notes.chars().count());
         self.notes.extend(note.chars().take(room));
+        room.min(note.chars().count())
     }
 
     /// Where the last command left the pointer.
@@ -541,6 +627,49 @@ impl CallLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_is_in_front_once_its_browser_or_any_new_app_is() {
+        let safari = Some("com.apple.Safari");
+        // The browser was already in front: the page opens in place.
+        assert!(is_page_in_front(safari, safari, safari));
+        // Bundle identifiers are compared without case.
+        assert!(is_page_in_front(
+            Some("com.google.Chrome"),
+            Some("com.apple.Notes"),
+            Some("com.google.chrome")
+        ));
+        // A link router is the handler, and the browser it picks comes forward.
+        assert!(is_page_in_front(Some("net.kassett.finicky"), Some("com.apple.Notes"), safari));
+        // The handler is not known: any app coming forward will do.
+        assert!(is_page_in_front(None, Some("com.apple.Notes"), safari));
+        // A link router picked a browser that was already in front.
+        assert!(is_page_in_front(Some("net.kassett.finicky"), safari, safari));
+        assert!(is_page_in_front(None, Some("com.brave.Browser"), Some("com.brave.Browser")));
+        // The default browser is another one: Safari in front is not where the page went.
+        assert!(!is_page_in_front(Some("com.google.Chrome"), safari, safari));
+        // Nothing came forward yet.
+        assert!(!is_page_in_front(safari, Some("com.apple.Notes"), Some("com.apple.notes")));
+        assert!(!is_page_in_front(
+            Some("net.kassett.finicky"),
+            Some("com.apple.Notes"),
+            Some("com.apple.Notes")
+        ));
+        assert!(!is_page_in_front(None, Some("com.apple.Notes"), Some("com.apple.Notes")));
+        assert!(!is_page_in_front(safari, Some("com.apple.Notes"), None));
+    }
+
+    #[test]
+    fn only_the_person_or_the_session_stopping_a_line_is_an_interruption() {
+        for reason in [MOUSE_MOVED, INTERRUPTED, PERSON_TYPED] {
+            assert!(is_interruption(reason), "{reason}");
+        }
+        for reason in
+            ["no picture of the screen could be taken in 5.0 s", "the region is outside the picture", ""]
+        {
+            assert!(!is_interruption(reason), "{reason}");
+        }
+    }
 
     /// A picture half the size of a display that starts at 100,50.
     fn half_size_picture() -> PictureGeometry {
@@ -1178,5 +1307,105 @@ mod tests {
         assert!(is_hidden_from_pictures("DEV.OPENSKYDRIVE.APP"));
         assert!(!is_protected_app(Some("é")));
         assert!(!is_hidden_from_pictures("é"));
+    }
+
+    #[test]
+    fn logs_for_an_open_address_keep_only_the_scheme_and_host() {
+        let logged = loggable("open https://mail.example.com/inbox?id=1");
+        assert!(!logged.contains("inbox"), "{logged}");
+        assert!(!logged.contains("id=1"), "{logged}");
+        assert!(logged.starts_with("open https://mail.example.com"), "{logged}");
+        assert_eq!(loggable("OPEN HTTP://A.com#secret"), "open http://A.com/<7 characters>");
+    }
+
+    #[test]
+    fn logs_for_a_refused_address_do_not_quote_it() {
+        let logged = loggable("open https://user:hunter2@example.com/private");
+        assert!(!logged.contains("hunter2"), "{logged}");
+        assert!(!logged.contains("private"), "{logged}");
+    }
+
+    #[test]
+    fn filled_and_picked_text_is_hidden_from_logs() {
+        assert_eq!(loggable("fill #2 hunter2"), "fill #2 <7 characters>");
+        assert_eq!(loggable("pick #1 Secret Option"), "pick #1 <13 characters>");
+        assert_eq!(loggable("  FILL #2 caf\u{e9}"), "fill #2 <4 characters>");
+        for line in ["fill #2 hunter2", "pick #1 Secret Option"] {
+            let logged = loggable(line);
+            assert!(!logged.contains("hunter2") && !logged.contains("Secret"), "{logged}");
+        }
+    }
+
+    #[test]
+    fn a_press_of_a_numbered_control_is_logged_as_it_is() {
+        assert_eq!(loggable("press #3"), "press #3");
+    }
+
+    #[test]
+    fn a_fill_line_that_cannot_be_read_is_hidden_whole() {
+        let logged = loggable("fill #2");
+        assert!(logged.starts_with("<not a command"), "{logged}");
+        let logged = loggable("fill #2 hunter2\tx");
+        assert!(!logged.contains("hunter2"), "{logged}");
+    }
+
+    #[test]
+    fn a_note_reports_how_much_of_it_was_kept() {
+        let mut log = CallLog::default();
+        assert_eq!(log.add_note("hello"), 5);
+        let long = "x".repeat(MAX_NOTES);
+        assert_eq!(log.add_note(&long), MAX_NOTES - 5);
+        assert_eq!(log.add_note("more"), 0);
+    }
+
+    #[test]
+    fn a_call_remembers_that_it_read() {
+        let mut log = CallLog::default();
+        assert!(!log.has_read());
+        log.mark_read(4);
+        log.mark_read(5);
+        assert!(log.has_read());
+        assert_eq!(log.last_read(), Some(5));
+    }
+
+    #[test]
+    fn a_renewed_session_gets_the_conversation_then_the_task() {
+        let both = renewal_context(Some("talk".to_owned()), Some("card".to_owned()));
+        assert_eq!(both.as_deref(), Some("talk\n\ncard"));
+        assert_eq!(renewal_context(None, Some("card".to_owned())).as_deref(), Some("card"));
+        assert_eq!(renewal_context(Some("talk".to_owned()), None).as_deref(), Some("talk"));
+        assert_eq!(renewal_context(None, None), None);
+    }
+
+    #[test]
+    fn empty_renewal_parts_are_kept_as_given() {
+        let both = renewal_context(Some(String::new()), Some(String::new()));
+        assert_eq!(both.as_deref(), Some("\n\n"));
+        assert_eq!(renewal_context(Some(String::new()), None).as_deref(), Some(""));
+        assert_eq!(renewal_context(None, Some(String::new())).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn the_conversation_comes_before_the_card_in_a_renewal() {
+        let text = renewal_context(Some("talk".to_owned()), Some("card".to_owned())).expect("both");
+        let (talk_at, card_at) = (text.find("talk").expect("talk"), text.find("card").expect("card"));
+        assert!(talk_at < card_at, "{text}");
+        assert!(text.ends_with("card"));
+    }
+
+    #[test]
+    fn very_long_renewal_parts_are_joined_whole() {
+        let talk = "t".repeat(100_000);
+        let card = "c".repeat(100_000);
+        let text = renewal_context(Some(talk.clone()), Some(card.clone())).expect("both");
+        assert_eq!(text.len(), talk.len() + card.len() + 2);
+        assert!(text.starts_with(&talk) && text.ends_with(&card));
+        assert_eq!(text[talk.len()..talk.len() + 2], *"\n\n");
+    }
+
+    #[test]
+    fn multibyte_and_multiline_renewal_parts_are_joined_without_change() {
+        let text = renewal_context(Some("é\n\"x\"".to_owned()), Some("日本\nline".to_owned())).expect("both");
+        assert_eq!(text, "é\n\"x\"\n\n日本\nline");
     }
 }

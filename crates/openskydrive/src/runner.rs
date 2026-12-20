@@ -195,6 +195,52 @@ pub fn open_app(name: &str) -> Result<String, String> {
     }
 }
 
+/// Opens `address` (already checked to be an http or https address) in the default browser.
+/// The open tool returns before the browser comes forward, so this waits up to
+/// [`ADDRESS_FRONT_WAIT`] for the page to be in front (see [`crate::batch::is_page_in_front`]),
+/// checking `should_stop` as it goes. Returns the name of the app then in front.
+///
+/// # Errors
+/// Returns a description when the system's open tool fails, when nothing came forward in
+/// time, or `should_stop`'s reason; after the page was opened, each says so.
+pub fn open_address(address: &str, should_stop: impl Fn() -> Result<(), String>) -> Result<String, String> {
+    should_stop()?;
+    let before = osd_inspect::macos::frontmost_app().and_then(|app| app.bundle_id);
+    let browser = osd_inspect::macos::default_browser_id(address);
+    // No shell: the address is one argument, and it starts with http, so it is never read
+    // as an option.
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg(address)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|error| format!("could not run the system's open tool: {error}"))?;
+    if !status.success() {
+        return Err("the web page could not be opened".to_owned());
+    }
+    let deadline = std::time::Instant::now() + ADDRESS_FRONT_WAIT;
+    loop {
+        should_stop().map_err(|reason| format!("{reason}; the web page was already opened"))?;
+        let now = osd_inspect::macos::frontmost_app();
+        let front = now.as_ref().and_then(|app| app.bundle_id.as_deref());
+        let name = now.as_ref().map_or_else(|| "unknown".to_owned(), |app| app.name.clone());
+        if crate::batch::is_page_in_front(browser.as_deref(), before.as_deref(), front) {
+            return Ok(name);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "the web page was opened, but the browser is not in front yet (it may still be starting); the frontmost app is {name}. Check a new picture before clicking or typing"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// How long `open_address` waits for the browser to come forward: as long as `open APP`
+/// waits, since a browser that is not running starts the same way.
+pub const ADDRESS_FRONT_WAIT: Duration = OPEN_TIMEOUT;
+
 /// Refuses to go on while an app that holds secrets is frontmost.
 ///
 /// # Errors
@@ -371,7 +417,76 @@ pub fn inspect_text(geometry: PictureGeometry) -> anyhow::Result<String> {
     if crate::batch::is_protected_app(snapshot.bundle_id.as_deref()) {
         return Err(InputError::ProtectedApp(snapshot.app_name).into());
     }
-    let to_picture = |frame: osd_inspect::Frame| {
+    Ok(osd_inspect::render(&snapshot, picture_box(geometry), osd_inspect::RenderLimits::default()))
+}
+
+/// The front window as a short page of text with its controls numbered, for `read`.
+///
+/// # Errors
+/// As [`inspect_text`].
+pub fn read_text(geometry: PictureGeometry) -> anyhow::Result<String> {
+    Ok(reading(geometry)?.0.text)
+}
+
+/// The front window as `read` gives it, with its numbered controls, and the process id of
+/// the window it was read from.
+///
+/// # Errors
+/// Fails when a protected app is in front or the window cannot be read.
+pub fn reading(geometry: PictureGeometry) -> anyhow::Result<(osd_inspect::read::Reading, ReadFrom)> {
+    refuse_protected_app()?;
+    let snapshot = osd_inspect::macos::snapshot_frontmost()?;
+    if crate::batch::is_protected_app(snapshot.bundle_id.as_deref()) {
+        return Err(InputError::ProtectedApp(snapshot.app_name).into());
+    }
+    let document = osd_inspect::macos::front_window_document().ok().flatten();
+    let read_from = ReadFrom {
+        process_id: snapshot.process_id,
+        document,
+        frame: snapshot.root.frame,
+        title: snapshot.root.title.clone(),
+    };
+    Ok((osd_inspect::read::read(&snapshot, picture_box(geometry)), read_from))
+}
+
+/// The window a reading was taken from: its app's process and the window's document (a
+/// file, or in a browser the page's address), so another page or tab reads as another
+/// window while an edited title does not.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReadFrom {
+    /// The app's process id.
+    pub process_id: i32,
+    /// The window's document, if it has one.
+    pub document: Option<String>,
+    /// The window's frame, which with its title tells apart windows that have no document.
+    pub frame: Option<osd_inspect::Frame>,
+    /// The window's title; in a browser that gives no address, the page's title.
+    pub title: Option<String>,
+}
+
+impl ReadFrom {
+    /// True when both come from the same window: the same app, and the same document, or
+    /// with no document the same place, size and title. An untitled document whose title
+    /// changes as it is edited then reads as another window: the safe side.
+    pub fn is_same_window(&self, other: &Self) -> bool {
+        self.process_id == other.process_id
+            && self.document == other.document
+            && (self.document.is_some()
+                || (self.frame.is_some_and(|frame| other.frame == Some(frame)) && self.title == other.title))
+    }
+}
+
+/// The middle of a box on the screen in picture pixels, with the box first cut to the
+/// picture, as `read` shows it in `at X,Y`. `None` when it lies outside the picture.
+pub fn picture_middle(geometry: PictureGeometry, frame: osd_inspect::Frame) -> Option<osd_command::Point> {
+    let [left, top, right, bottom] = picture_box(geometry)(frame)?;
+    Some(osd_command::Point::new(((left + right) / 2) as f64, ((top + bottom) / 2) as f64))
+}
+
+/// Turns a box on the screen into picture pixels (left, top, right, bottom), or `None` when
+/// it lies outside the picture.
+fn picture_box(geometry: PictureGeometry) -> impl Fn(osd_inspect::Frame) -> Option<[i64; 4]> {
+    move |frame: osd_inspect::Frame| {
         let top_left = geometry.to_picture(ScreenPoint { x: frame.x, y: frame.y });
         let bottom_right =
             geometry.to_picture(ScreenPoint { x: frame.x + frame.width, y: frame.y + frame.height });
@@ -379,11 +494,18 @@ pub fn inspect_text(geometry: PictureGeometry) -> anyhow::Result<String> {
             && bottom_right.y > 0.0
             && top_left.x < geometry.width
             && top_left.y < geometry.height;
+        // Clipped to the picture, so the middle of a box that runs off the screen is still a
+        // point on it.
         is_inside.then(|| {
-            [top_left.x, top_left.y, bottom_right.x, bottom_right.y].map(|value| value.round() as i64)
+            [
+                top_left.x.max(0.0),
+                top_left.y.max(0.0),
+                bottom_right.x.min(geometry.width),
+                bottom_right.y.min(geometry.height),
+            ]
+            .map(|value| value.round() as i64)
         })
-    };
-    Ok(osd_inspect::render(&snapshot, to_picture, osd_inspect::RenderLimits::default()))
+    }
 }
 
 /// Geometry for the `inspect` subcommand and other one-off uses.
@@ -419,14 +541,27 @@ impl Worker {
             self.overlay.apply(command.clone());
             return Ok(());
         }
-        if matches!(command, Command::Inspect) {
-            match inspect_text(self.geometry) {
+        if matches!(command, Command::Inspect | Command::Read) {
+            let text = if matches!(command, Command::Read) {
+                read_text(self.geometry)
+            } else {
+                inspect_text(self.geometry)
+            };
+            match text {
                 Ok(text) => {
                     use std::io::Write;
                     // A closed stdout only loses this report; the run itself can continue.
                     let _ = std::io::stdout().lock().write_all(text.as_bytes());
                 }
-                Err(error) => tracing::error!(%error, "inspect failed"),
+                Err(error) => tracing::error!(%error, "reading the window failed"),
+            }
+            return Ok(());
+        }
+        if let Command::OpenAddress(address) = command {
+            if self.executor.is_some() {
+                let app = open_address(address, || Ok(())).map_err(InputError::Other)?;
+                tracing::info!(app, "opened a web page");
+                std::thread::sleep(OPEN_SETTLE);
             }
             return Ok(());
         }
@@ -444,6 +579,12 @@ impl Worker {
                 tracing::info!(note, "window");
             }
             return Ok(());
+        }
+        if matches!(command, Command::Element { .. }) {
+            return Err(InputError::Other(
+                "press #N, fill #N and pick #N act on a live session's last read; they are not available in run"
+                    .to_owned(),
+            ));
         }
         if matches!(command, Command::Find(_) | Command::Aimed { .. }) {
             return Err(InputError::Other(
@@ -582,6 +723,21 @@ where
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn a_box_that_runs_off_the_screen_is_clipped_to_the_picture() {
+        let geometry = PictureGeometry {
+            display_origin: ScreenPoint { x: 0.0, y: 0.0 },
+            points_per_pixel: 1.0,
+            width: 1000.0,
+            height: 600.0,
+        };
+        let to_picture = picture_box(geometry);
+        let tall = osd_inspect::Frame { x: -50.0, y: 400.0, width: 200.0, height: 1000.0 };
+        assert_eq!(to_picture(tall), Some([0, 400, 150, 600]));
+        let below = osd_inspect::Frame { x: 10.0, y: 700.0, width: 20.0, height: 20.0 };
+        assert_eq!(to_picture(below), None);
+    }
 
     #[derive(Clone, Default)]
     struct SharedWriter(Arc<Mutex<Vec<u8>>>);
@@ -795,5 +951,35 @@ mod tests {
                 up_to_milliseconds: 500,
             }]
         );
+    }
+}
+
+#[cfg(test)]
+mod read_from_tests {
+    use super::ReadFrom;
+    use osd_inspect::Frame;
+
+    #[test]
+    fn a_window_is_the_same_by_document_or_with_none_by_frame() {
+        let frame = Some(Frame { x: 0.0, y: 0.0, width: 800.0, height: 600.0 });
+        let moved = Some(Frame { x: 22.0, y: 22.0, width: 800.0, height: 600.0 });
+        let page = |document: &str, frame| ReadFrom {
+            process_id: 7,
+            document: Some(document.to_owned()),
+            frame,
+            title: None,
+        };
+        let untitled =
+            |frame| ReadFrom { process_id: 7, document: None, frame, title: Some("Tab A".to_owned()) };
+        assert!(page("https://a.test/", frame).is_same_window(&page("https://a.test/", moved)));
+        assert!(!page("https://a.test/", frame).is_same_window(&page("https://b.test/", frame)));
+        assert!(untitled(frame).is_same_window(&untitled(frame)));
+        assert!(!untitled(frame).is_same_window(&untitled(moved)), "another untitled window");
+        assert!(!untitled(None).is_same_window(&untitled(None)), "cannot be told");
+        assert!(!untitled(frame).is_same_window(&ReadFrom { process_id: 8, ..untitled(frame) }));
+        let other_tab = ReadFrom { title: Some("Tab B".to_owned()), ..untitled(frame) };
+        assert!(!untitled(frame).is_same_window(&other_tab), "another tab in a browser with no address");
+        let edited = ReadFrom { title: Some("Edited".to_owned()), ..page("https://a.test/", frame) };
+        assert!(page("https://a.test/", frame).is_same_window(&edited), "a document's title may change");
     }
 }
