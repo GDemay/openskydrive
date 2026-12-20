@@ -360,6 +360,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     };
     let playback = audio.as_ref().map(osd_audio::AudioIo::playback);
     spawn_cursor_mood(overlay, Arc::clone(&shared), audio.as_ref().map(osd_audio::AudioIo::playback));
+    spawn_task_hud(overlay, Arc::clone(&shared));
 
     let locator = (!options.locator_model.trim().is_empty()).then(|| Locator {
         api_key: api_key.clone(),
@@ -472,6 +473,10 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
                 }
             }),
             task_shown_at_open: std::cell::Cell::new(crate::status_item::TaskShown::None),
+            task_line: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move || osd_engine::task_hud::hud(&shared.task(), shared.now()).map(|hud| hud.line)
+            }),
             on_menu_shown: Box::new({
                 let shared = Arc::clone(&menu_shared);
                 move |is_open| shared.on_menu_shown(is_open)
@@ -688,6 +693,32 @@ fn spawn_cursor_mood(overlay: OverlayHandle, shared: Arc<Shared>, playback: Opti
         }
     });
 }
+
+/// Keeps the task pill and the arc around the cursor up to date while a task is open, and
+/// takes them away when it ends.
+fn spawn_task_hud(overlay: OverlayHandle, shared: Arc<Shared>) {
+    std::thread::spawn(move || {
+        let mut shown: Option<osd_engine::task_hud::Hud> = None;
+        loop {
+            std::thread::sleep(HUD_INTERVAL);
+            let hud = osd_engine::task_hud::hud(&shared.task(), shared.now());
+            if hud == shown {
+                continue;
+            }
+            if hud.as_ref().map(|hud| &hud.line) != shown.as_ref().map(|hud| &hud.line) {
+                overlay.set_hud(hud.as_ref().map(|hud| hud.line.clone()));
+            }
+            let progress = hud.as_ref().and_then(|hud| hud.progress);
+            if progress != shown.as_ref().and_then(|hud| hud.progress) {
+                overlay.set_cursor_progress(progress);
+            }
+            shown = hud;
+        }
+    });
+}
+
+/// How often the task pill is brought up to date: its clock shows seconds.
+const HUD_INTERVAL: Duration = Duration::from_millis(500);
 
 /// What the model is told when it names a grid: how it reads, so it can check it once.
 fn grid_note(name: &str, grid: &osd_command::grid::Grid) -> String {
