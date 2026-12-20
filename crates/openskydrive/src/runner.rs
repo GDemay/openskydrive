@@ -251,6 +251,17 @@ pub fn refuse_protected_window(places: &[ScreenPoint]) -> Result<(), InputError>
     Ok(())
 }
 
+/// The text the front window shows (titles and values, typed fields left out), for `wait
+/// for`. Refuses protected apps like [`inspect_text`].
+pub fn shown_text() -> anyhow::Result<String> {
+    refuse_protected_app()?;
+    let snapshot = osd_inspect::macos::snapshot_frontmost()?;
+    if crate::batch::is_protected_app(snapshot.bundle_id.as_deref()) {
+        return Err(InputError::ProtectedApp(snapshot.app_name).into());
+    }
+    Ok(osd_inspect::shown_text(&snapshot.root))
+}
+
 /// The frontmost app's interface as a text outline, with frames in picture pixels.
 ///
 /// # Errors
@@ -343,6 +354,11 @@ impl Worker {
                 "finding things by description needs a live session; it is not available in run".to_owned(),
             ));
         }
+        if matches!(command, Command::Wait { .. }) {
+            return Err(InputError::Other(
+                "waiting for the screen needs a live session; it is not available in run".to_owned(),
+            ));
+        }
         self.show_cursor_target(command);
         let Some(executor) = &self.executor else {
             if let Command::Sleep { milliseconds } = command {
@@ -408,6 +424,7 @@ where
     R: BufRead,
     F: FnMut(&Command) -> Result<(), InputError>,
 {
+    let mut grids = osd_command::grid::Grids::default();
     for line in reader.lines() {
         let line = match line {
             Ok(line) => line,
@@ -419,8 +436,22 @@ where
         if line.trim().is_empty() {
             continue;
         }
+        let line = match grids.resolve(&line) {
+            Ok(line) => line,
+            Err(error) => {
+                tracing::error!(%error, "stopped: invalid cell");
+                return false;
+            }
+        };
         let command = match parse_line(&line) {
             Ok(Command::Stop) => return true,
+            Ok(Command::Grid { name, grid }) => {
+                if let Err(error) = grids.set(&name, grid) {
+                    tracing::error!(%error, "stopped: grid not set");
+                    return false;
+                }
+                continue;
+            }
             Ok(command) => command,
             Err(error) => {
                 let reason = crate::batch::loggable_error(&error);
@@ -533,5 +564,125 @@ mod tests {
         assert!(bad.into_iter().all(|w| geometry_size(1280.0, 800.0, Some(w)) == (1280.0, 800.0)));
         assert_eq!(geometry_size(0.0, 0.0, Some(640.0)), (640.0, 400.0));
         assert_eq!(geometry_size(1920.0, 1080.0, Some(960.0)), (960.0, 540.0));
+    }
+
+    fn run_collecting(input: &str) -> (bool, Vec<Command>) {
+        let mut seen: Vec<Command> = Vec::new();
+        let ok = execute_lines(std::io::Cursor::new(input.to_owned()), |command: &Command| {
+            seen.push(command.clone());
+            Ok(())
+        });
+        (ok, seen)
+    }
+
+    #[test]
+    fn a_grid_line_then_a_click_on_a_cell_clicks_the_resolved_point() {
+        let (ok, seen) = run_collecting("grid board 100,50 900,850 8x8\nclick board:a1\n");
+        assert!(ok);
+        assert_eq!(
+            seen,
+            vec![Command::Click {
+                button: osd_command::MouseButton::Left,
+                count: 1,
+                at: Some(osd_command::Point::new(150.0, 800.0)),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_grid_line_alone_runs_nothing_and_the_name_is_not_case_sensitive() {
+        let (ok, seen) = run_collecting("grid BOARD 100,50 900,850 8x8\n");
+        assert!(ok);
+        assert!(seen.is_empty());
+
+        let (ok, seen) = run_collecting("grid Board 100,50 900,850 8x8 flipped\nmove BOARD:a1\n");
+        assert!(ok);
+        assert_eq!(
+            seen,
+            vec![Command::Move {
+                target: MoveTarget::Absolute(osd_command::Point::new(850.0, 100.0)),
+                speed: None
+            }]
+        );
+    }
+
+    #[test]
+    fn a_grid_set_again_replaces_the_old_one() {
+        let (ok, seen) =
+            run_collecting("grid g 0,0 80,80 8x8\nclick g:a1\ngrid g 0,0 160,160 8x8\nclick g:a1\n");
+        assert!(ok);
+        let points: Vec<Option<osd_command::Point>> = seen
+            .iter()
+            .map(|command| match command {
+                Command::Click { at, .. } => *at,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            points,
+            vec![Some(osd_command::Point::new(5.0, 75.0)), Some(osd_command::Point::new(10.0, 150.0))]
+        );
+    }
+
+    #[test]
+    fn an_unknown_cell_stops_the_run_without_calling_the_closure() {
+        let (ok, seen) = run_collecting("grid board 100,50 900,850 8x8\nclick board:z9\nclick 1,2\n");
+        assert!(!ok);
+        assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn an_unknown_grid_stops_the_run_without_calling_the_closure() {
+        let (ok, seen) = run_collecting("click nowhere:a1\nclick 1,2\n");
+        assert!(!ok);
+        assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn commands_before_a_bad_cell_still_run() {
+        let (ok, seen) = run_collecting("click 1,2\nclick nowhere:a1\nclick 3,4\n");
+        assert!(!ok);
+        assert_eq!(seen.len(), 1);
+    }
+
+    #[test]
+    fn a_bad_grid_line_stops_the_run() {
+        let (ok, seen) = run_collecting("grid board 900,850 100,50 8x8\nclick 1,2\n");
+        assert!(!ok);
+        assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn a_ninth_grid_stops_the_run_but_a_reused_name_does_not() {
+        let mut input = String::new();
+        for index in 0..8 {
+            input.push_str(&format!("grid g{index} 0,0 80,80 8x8\n"));
+        }
+        input.push_str("grid g0 0,0 80,80 4x4\n");
+        let (ok, _) = run_collecting(&input);
+        assert!(ok);
+        input.push_str("grid g8 0,0 80,80 8x8\nclick 1,2\n");
+        let (ok, seen) = run_collecting(&input);
+        assert!(!ok);
+        assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn a_wait_on_a_grid_reaches_the_closure_as_its_corners() {
+        let (ok, seen) =
+            run_collecting("grid board 100,50 900,850 8x8\nwait until changed board up to 500\n");
+        assert!(ok);
+        assert_eq!(
+            seen,
+            vec![Command::Wait {
+                condition: osd_command::WaitCondition::Changed {
+                    region: Some((
+                        osd_command::Point::new(100.0, 50.0),
+                        osd_command::Point::new(900.0, 850.0)
+                    )),
+                },
+                up_to_milliseconds: 500,
+            }]
+        );
     }
 }
