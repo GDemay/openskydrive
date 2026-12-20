@@ -48,6 +48,10 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 const SETTLE: Duration = Duration::from_millis(350);
 /// How long the confirm chip waits for the person before no answer counts as no.
 const CONFIRM_WAIT: Duration = Duration::from_secs(15);
+/// How much of a chess answer goes into the session log: the move and how to play it.
+const CHESS_LOG_CHARS: usize = 120;
+/// Longest wait for the opponent's reply after a chess move played for the model.
+const CHESS_REPLY_WAIT: Duration = Duration::from_secs(10);
 /// Time between two looks at the screen while waiting for it to stop changing.
 const SETTLE_POLL: Duration = Duration::from_millis(60);
 /// A connection that lasted at least this long counts as having worked; one that ended
@@ -386,7 +390,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         refusals: AtomicU32::new(0),
     });
     // Started before the session, which offers their tools from its first message.
-    let (toolbox, tools) = match options.mcp_config.as_deref() {
+    let (toolbox, mut tools) = match options.mcp_config.as_deref() {
         Some(path) => {
             let (toolbox, tools, notes) = crate::toolbox::Toolbox::start(path)?;
             for note in &notes {
@@ -402,6 +406,18 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     if !tools.is_empty() {
         model_instructions.push_str(crate::toolbox::INSTRUCTIONS_NOTE);
     }
+    // Always offered unless turned off: Stockfish is only looked for when the tool is used,
+    // and without it the tool tells the model to choose moves itself.
+    let chess = (!options.no_chess_engine).then(|| {
+        let (description, parameters) = osd_chess::spec();
+        tools.push(osd_engine::protocol::ToolSpec {
+            name: osd_chess::TOOL_NAME.to_owned(),
+            description,
+            parameters,
+        });
+        model_instructions.push_str(osd_chess::INSTRUCTIONS_NOTE);
+        std::cell::RefCell::new(osd_chess::ChessTool::with_stockfish())
+    });
     let config = RealtimeConfig {
         api_key,
         model: options.model.clone(),
@@ -437,6 +453,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         grids: std::cell::RefCell::default(),
         locator,
         toolbox: toolbox.map(std::cell::RefCell::new),
+        chess,
     };
     std::thread::spawn(move || worker.run(work_queue));
     if let Some(phrase) = wake_phrase {
@@ -1563,6 +1580,8 @@ struct Worker {
     grids: std::cell::RefCell<osd_command::grid::Grids>,
     /// The MCP servers the person added, if any.
     toolbox: Option<std::cell::RefCell<crate::toolbox::Toolbox>>,
+    /// The chess tool, unless `--no-chess-engine`; it starts Stockfish at its first use.
+    chess: Option<std::cell::RefCell<osd_chess::ChessTool>>,
 }
 
 impl Worker {
@@ -1603,6 +1622,11 @@ impl Worker {
                 }
                 Work::Say(text) => self.shared.send(EngineInput::Text(text)),
                 Work::Reply => self.shared.send(EngineInput::Reply),
+                Work::Tool { call_id, name, arguments, turn }
+                    if name == osd_chess::TOOL_NAME && self.chess.is_some() =>
+                {
+                    self.chess_move(call_id, &arguments, turn, &mut capturer, &mut detector);
+                }
                 Work::Tool { call_id, name, arguments, turn } => {
                     let report = self.use_tool(&name, &arguments, turn);
                     // Like a batch, a call from before the person spoke gets no reply of its own.
@@ -1680,7 +1704,7 @@ impl Worker {
                     if !is_complete {
                         log.fail(batch::CUT_OFF);
                     }
-                    self.finish(call_id, turn, log, &mut capturer, &mut detector);
+                    self.finish(call_id, turn, log, &mut capturer, &mut detector, None);
                 }
             }
         }
@@ -1694,6 +1718,7 @@ impl Worker {
         mut log: CallLog,
         capturer: &mut Option<ScreenCapturer>,
         detector: &mut ChangeDetector,
+        heading: Option<String>,
     ) {
         release(&self.executor);
         let waited = Instant::now();
@@ -1735,6 +1760,9 @@ impl Worker {
             ),
         );
         let mut report = log.report(pointer, picture.is_some(), frontmost.as_deref());
+        if let Some(heading) = heading {
+            report = format!("{heading}\n\n{report}");
+        }
         if let Some(card) = self.shared.task().card_for_result(self.shared.now()) {
             report.push_str("\n\n");
             report.push_str(&card);
@@ -1963,6 +1991,107 @@ impl Worker {
             return format!("{} {report}", batch::INTERRUPTED);
         }
         report
+    }
+
+    /// Answers a call of the chess tool, which reads the moves and asks the local engine:
+    /// nothing is asked of the person, and a stop or their words end the search early. With
+    /// `play`, the move is then played like an `act` line, with every check one has, the
+    /// opponent's reply is waited for on the board, and the result goes back as a batch's
+    /// does, with a picture: one call per move instead of two.
+    fn chess_move(
+        &self,
+        call_id: String,
+        arguments: &str,
+        turn: u64,
+        capturer: &mut Option<ScreenCapturer>,
+        detector: &mut ChangeDetector,
+    ) {
+        let Some(chess) = &self.chess else { return };
+        let should_stop = || self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst);
+        let send_report = |report: String| {
+            self.shared.send(EngineInput::CallResult {
+                call_id: call_id.clone(),
+                report,
+                picture: None,
+                zoom: None,
+                should_reply: !self.is_stale(turn),
+            });
+        };
+        self.wait_while_held(turn);
+        if should_stop() {
+            return send_report(batch::INTERRUPTED.to_owned());
+        }
+        let started = Instant::now();
+        let answer = chess.borrow_mut().respond(arguments, &should_stop);
+        session_log::record(
+            "chess",
+            &format!(
+                "answered in {:.2} s: {}",
+                started.elapsed().as_secs_f64(),
+                answer.report.chars().take(CHESS_LOG_CHARS).collect::<String>()
+            ),
+        );
+        if should_stop() {
+            return send_report(format!("{} {}", batch::INTERRUPTED, answer.report));
+        }
+        let Some(play) = answer.play else { return send_report(answer.report) };
+        let drag = format!("drag {0}:{1} {0}:{2}", play.board, play.from, play.to);
+        if self.grids.borrow().get(&play.board).is_none() {
+            return send_report(format!(
+                "{}\n\nNot played: no board is named `{}` yet. Name it with `grid`, then play `{drag}` yourself.",
+                answer.report, play.board
+            ));
+        }
+        // Keys pressed before this move say nothing about it, as for a new batch.
+        self.shared.has_person_typed.store(false, Ordering::SeqCst);
+        let mut log = CallLog::default();
+        log.set_before(detector.last());
+        if self.is_stale(turn) || self.shared.is_asleep.load(Ordering::SeqCst) {
+            log.fail(batch::INTERRUPTED);
+        } else {
+            self.run_line(&drag, turn, &mut log, capturer);
+            if play.is_reply_expected && !log.has_failed() {
+                self.wait_for_reply(&play.board, turn, &mut log, capturer);
+            }
+        }
+        // Said after the fact, so the model never reads that a move was played when it was not.
+        let outcome = if log.has_failed() {
+            format!("Not played with `{drag}`: see below.")
+        } else {
+            format!("Played for you with `{drag}`.")
+        };
+        self.finish(call_id, turn, log, capturer, detector, Some(format!("{}\n\n{outcome}", answer.report)));
+    }
+
+    /// Waits for the opponent's reply on `board` after a chess move. Not seeing one is not a
+    /// failure: a slow opponent may still be thinking, and one that answers at once may have
+    /// moved before the first look, so the model is told to read the move list. Being stopped
+    /// or the person typing fails the move as it fails any batch.
+    fn wait_for_reply(
+        &self,
+        board: &str,
+        turn: u64,
+        log: &mut CallLog,
+        capturer: &mut Option<ScreenCapturer>,
+    ) {
+        let line = format!("wait until changed {board} up to {}", CHESS_REPLY_WAIT.as_millis());
+        session_log::record("command", &line);
+        let command = match self.grids.borrow().resolve(&line).map(|resolved| parse_line(&resolved)) {
+            Ok(Ok(command)) => command,
+            Ok(Err(error)) => return log.fail(&format!("`{line}`: {error}")),
+            Err(error) => return log.fail(&format!("`{line}`: {error}")),
+        };
+        let Err(reason) = self.execute(&command, turn, log, capturer) else {
+            return log.record_success();
+        };
+        if let Err(stopped) = self.check_waiting(turn) {
+            session_log::record("failed", &stopped);
+            return log.fail(&format!("`{line}`: {stopped}"));
+        }
+        session_log::record("no reply", &batch::without_quotes(&reason));
+        log.add_note(&format!(
+            "No reply was seen on the board ({reason}): the opponent may still be thinking, or answered before the first look. Read the move list before the next call. "
+        ));
     }
 
     /// Takes a picture, unless an app that holds secrets is frontmost: its window must never
