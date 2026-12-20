@@ -93,6 +93,11 @@ pub struct Gate {
 }
 
 impl Gate {
+    /// True while the person is still making a sound: what they say is not over yet.
+    pub fn is_sound_coming_in(&self) -> bool {
+        self.is_sound_coming_in
+    }
+
     /// True while the assistant is paused, waiting to learn what a sound was.
     #[cfg(test)]
     pub fn is_holding(&self) -> bool {
