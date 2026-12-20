@@ -31,6 +31,10 @@ pub fn loggable(line: &str) -> String {
             Err(_) => hidden(trimmed),
             // A description names what is on the screen, which can be private too.
             Ok(Command::Find(text)) => format!("find <{} characters>", text.chars().count()),
+            // The text waited for is what is on the screen, which can be private too.
+            Ok(Command::Wait { condition: osd_command::WaitCondition::Text(text), up_to_milliseconds }) => {
+                format!("wait for <{} characters> up to {up_to_milliseconds}", text.chars().count())
+            }
             Ok(Command::Aimed { .. }) => without_description(trimmed),
             Ok(_) => trimmed.to_owned(),
         },
@@ -375,6 +379,8 @@ pub struct CallLog {
     clicked: Option<Point>,
     is_screen_unchanged: bool,
     has_found: bool,
+    /// The thumbnail of the picture the model had when the call began.
+    before: Vec<u8>,
 }
 
 impl CallLog {
@@ -388,6 +394,17 @@ impl CallLog {
         if self.failure.is_none() {
             self.failure = Some(reason.to_owned());
         }
+    }
+
+    /// Keeps the thumbnail of the picture the model had when the call began: what a
+    /// `wait until changed` compares with.
+    pub fn set_before(&mut self, thumbnail: &[u8]) {
+        self.before = thumbnail.to_vec();
+    }
+
+    /// The thumbnail kept by [`CallLog::set_before`]; empty when there was none.
+    pub fn before(&self) -> &[u8] {
+        &self.before
     }
 
     /// True when the line before this one typed text.
@@ -1015,6 +1032,42 @@ mod tests {
         assert_eq!(loggable("\ttext  secret"), "text <7 characters>");
         assert_eq!(loggable(""), "");
         assert_eq!(loggable("   "), "");
+    }
+
+    #[test]
+    fn the_text_waited_for_is_not_logged_but_its_length_and_time_limit_are() {
+        assert_eq!(loggable("wait for \"secret words\" up to 900"), "wait for <12 characters> up to 900");
+        assert_eq!(loggable("wait for \"secret\""), "wait for <6 characters> up to 5000");
+        assert_eq!(
+            loggable("  WAIT FOR \u{201c}caf\u{e9}\u{201d} UP TO 7"),
+            "wait for <4 characters> up to 7"
+        );
+        assert_eq!(loggable("wait\tfor\t\"a  b\""), "wait for <4 characters> up to 5000");
+        for line in ["wait for \"secret words\" up to 900", "wait for \"up to 5 secret\""] {
+            assert!(!loggable(line).contains("secret"), "{line}");
+        }
+    }
+
+    #[test]
+    fn waits_that_name_no_text_are_logged_as_written() {
+        for line in [
+            "wait until changed",
+            "wait until changed 10,20,300,400 up to 3000",
+            "wait until still",
+            "wait until still up to 800",
+        ] {
+            assert_eq!(loggable(line), line);
+        }
+        assert_eq!(loggable("  wait until still"), "wait until still", "only leading space is trimmed");
+    }
+
+    #[test]
+    fn a_wait_line_that_cannot_be_read_is_hidden_whole() {
+        for line in ["wait for \"secret", "wait for secret", "wait for \"secret\" up to 0", "wait for \"\""] {
+            let logged = loggable(line);
+            assert!(!logged.contains("secret"), "{line}: {logged}");
+            assert!(logged.starts_with("<not a command"), "{line}: {logged}");
+        }
     }
 
     #[test]

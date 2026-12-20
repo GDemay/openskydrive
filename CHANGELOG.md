@@ -32,6 +32,13 @@ the version and date.
   without waiting for the model, or from the menu bar (Pause Task, Resume Task, Stop Task).
   Typing or clicking while the assistant acts takes the Mac back and pauses the task; a task the
   person paused is resumed only by them.
+- **Named grids:** `grid board X1,Y1 X2,Y2 8x8 [flipped]` names a chess board or tile
+  game once; its cells are then positions (`drag board:e2 board:e4`) and
+  `wait until changed board` watches it, so a game needs no lookup per move.
+- **Waiting for the screen:** `wait until still`, `wait until changed` (all of it, or one
+  part) and `wait for "TEXT"` let a chain of steps go on as soon as a page has loaded or a
+  text shows, instead of a fixed `sleep` and a new call. A change or a text that does not
+  come in time stops the rest of the chain.
 
 ### Changed
 - **A livelier cursor:** at rest the wing hovers, breathes and drifts a little. A long
