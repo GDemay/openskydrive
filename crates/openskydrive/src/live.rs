@@ -105,6 +105,13 @@ enum Work {
     Say(String),
     /// Ask for a reply to what the person said, after any picture queued before it.
     Reply,
+    /// Call a tool of an added app.
+    Tool {
+        call_id: String,
+        name: String,
+        arguments: String,
+        turn: u64,
+    },
     /// Remind the model of its task with this text from the app, and ask it to reply.
     Nudge(String),
     /// Ask the model to tell the person how the task stands, with this text from the app.
@@ -249,7 +256,14 @@ fn exit_on_failure(reason: &str) -> ! {
     if let Some(show) = FAILURE_DIALOG.get() {
         show(batch::without_key(reason));
     }
-    std::process::exit(1)
+    exit_process(1)
+}
+
+/// Ends the app, and with it the added MCP servers: they run in their own process groups,
+/// so they would otherwise live on.
+fn exit_process(status: i32) -> ! {
+    osd_mcp::kill_all();
+    std::process::exit(status)
 }
 
 pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()> {
@@ -371,12 +385,30 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         is_broken: AtomicBool::new(false),
         refusals: AtomicU32::new(0),
     });
+    // Started before the session, which offers their tools from its first message.
+    let (toolbox, tools) = match options.mcp_config.as_deref() {
+        Some(path) => {
+            let (toolbox, tools, notes) = crate::toolbox::Toolbox::start(path)?;
+            for note in &notes {
+                session_log::record("mcp", note);
+                eprintln!("openskydrive: {note}");
+            }
+            session_log::record("mcp", &format!("{} added tools", tools.len()));
+            (Some(toolbox), tools)
+        }
+        None => (None, Vec::new()),
+    };
+    let mut model_instructions = instructions::build(width, height, locator.is_some());
+    if !tools.is_empty() {
+        model_instructions.push_str(crate::toolbox::INSTRUCTIONS_NOTE);
+    }
     let config = RealtimeConfig {
         api_key,
         model: options.model.clone(),
         settings: SessionSettings {
-            instructions: instructions::build(width, height, locator.is_some()),
+            instructions: model_instructions,
             voice: options.voice.clone(),
+            tools,
             is_text_only: false,
         },
         max_session: (options.session_minutes > 0.0)
@@ -404,6 +436,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         readings_taken: std::cell::Cell::new(0),
         grids: std::cell::RefCell::default(),
         locator,
+        toolbox: toolbox.map(std::cell::RefCell::new),
     };
     std::thread::spawn(move || worker.run(work_queue));
     if let Some(phrase) = wake_phrase {
@@ -509,7 +542,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
                 menu_cancel.store(true, Ordering::SeqCst);
                 release(&menu_executor);
                 session_log::record("end", "quit from the menu bar");
-                std::process::exit(0);
+                exit_process(0);
             }),
         },
     );
@@ -796,7 +829,7 @@ fn spawn_network(
             release(&executor);
             match failure {
                 Some(reason) => exit_on_failure(reason),
-                None => std::process::exit(0),
+                None => exit_process(0),
             }
         };
         let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
@@ -901,8 +934,9 @@ impl Ending {
     fn end_process(self) {
         match self {
             Self::Failed(reason) => exit_on_failure(&reason),
-            Self::Exit(status) => std::process::exit(status),
-            Self::Closed => {}
+            Self::Exit(status) => exit_process(status),
+            // The app returns on its own; added servers must not outlive it.
+            Self::Closed => osd_mcp::kill_all(),
         }
     }
 }
@@ -1171,6 +1205,18 @@ impl Conductor {
                     // A reply requested before the interruption is cancelled as it starts;
                     // anything it still sends belongs to the turn before.
                     self.is_reply_interrupted |= is_cancelled;
+                }
+                EngineEvent::ToolCall { call_id, name, arguments } => {
+                    had_call = true;
+                    // A call that ends while an interrupted reply winds down is the turn before's.
+                    let turn = self.turn_of(&call_id);
+                    self.call_turns.remove(&call_id);
+                    if expects_reply_for_call(turn, self.shared.turn()) {
+                        // An added tool acts for the task as `act` does: it counts toward its limits.
+                        self.shared.task().record_act(self.shared.now());
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
+                    self.send_work(Work::Tool { call_id, name, arguments, turn });
                 }
                 EngineEvent::CallAborted { call_id } => {
                     self.call_turns.remove(&call_id);
@@ -1515,6 +1561,8 @@ struct Worker {
     readings_taken: std::cell::Cell<u64>,
     /// The grids the model has named this session, so `board:e4` needs no lookup.
     grids: std::cell::RefCell<osd_command::grid::Grids>,
+    /// The MCP servers the person added, if any.
+    toolbox: Option<std::cell::RefCell<crate::toolbox::Toolbox>>,
 }
 
 impl Worker {
@@ -1555,6 +1603,18 @@ impl Worker {
                 }
                 Work::Say(text) => self.shared.send(EngineInput::Text(text)),
                 Work::Reply => self.shared.send(EngineInput::Reply),
+                Work::Tool { call_id, name, arguments, turn } => {
+                    let report = self.use_tool(&name, &arguments, turn);
+                    // Like a batch, a call from before the person spoke gets no reply of its own.
+                    let should_reply = !self.is_stale(turn);
+                    self.shared.send(EngineInput::CallResult {
+                        call_id,
+                        report,
+                        picture: None,
+                        zoom: None,
+                        should_reply,
+                    });
+                }
                 // A reminder that waited in the queue may be for a task the person has since
                 // stopped, or come while asleep: then nothing is looked at or asked.
                 Work::Nudge(_)
@@ -1858,6 +1918,51 @@ impl Worker {
 
     fn is_stale(&self, turn: u64) -> bool {
         turn != self.shared.turn()
+    }
+
+    /// Runs a call to an added app's tool, after the person's click when it reads as risky
+    /// or its app is set to ask first, and returns the report for the model.
+    fn use_tool(&self, name: &str, arguments: &str, turn: u64) -> String {
+        let Some(toolbox) = &self.toolbox else {
+            return crate::toolbox::failure("no apps were added");
+        };
+        let arguments = match crate::toolbox::parse_arguments(arguments) {
+            Ok(arguments) => arguments,
+            Err(report) => return report,
+        };
+        let should_stop = || self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst);
+        // A sound may be the person interrupting: wait to know, as a batch does between lines.
+        self.wait_while_held(turn);
+        if should_stop() {
+            return batch::INTERRUPTED.to_owned();
+        }
+        let question = toolbox.borrow().question(name, &arguments);
+        if let Some(question) = question {
+            session_log::record("confirm", &format!("asked about {name}"));
+            let is_allowed = self.overlay.ask(&question, CONFIRM_WAIT, &should_stop);
+            session_log::record("confirm", if is_allowed { "allowed" } else { "not allowed" });
+            if should_stop() {
+                return batch::INTERRUPTED.to_owned();
+            }
+            if !is_allowed {
+                return crate::toolbox::failure(
+                    "the person did not allow this call; do not try it another way, ask them instead",
+                );
+            }
+        }
+        // After the answer, the person may have started speaking.
+        self.wait_while_held(turn);
+        if should_stop() {
+            return batch::INTERRUPTED.to_owned();
+        }
+        session_log::record("tool", name);
+        // A stop or the person's words end the wait at once; the server is told to cancel.
+        let report = toolbox.borrow_mut().call(name, &arguments, &should_stop);
+        session_log::record("tool", &format!("{name} returned {} characters", report.chars().count()));
+        if should_stop() {
+            return format!("{} {report}", batch::INTERRUPTED);
+        }
+        report
     }
 
     /// Takes a picture, unless an app that holds secrets is frontmost: its window must never

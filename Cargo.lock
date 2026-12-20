@@ -1373,8 +1373,10 @@ dependencies = [
  "osd-engine",
  "osd-input",
  "osd-inspect",
+ "osd-mcp",
  "osd-overlay",
  "security-framework",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1449,6 +1451,14 @@ dependencies = [
  "objc2-application-services",
  "objc2-core-foundation",
  "objc2-foundation",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "osd-mcp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

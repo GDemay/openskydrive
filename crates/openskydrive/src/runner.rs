@@ -75,6 +75,8 @@ pub(crate) fn release_input_on_interrupt(executor: Option<SharedExecutor>) -> an
                 tracing::error!(%error, "could not release held input");
             }
         }
+        // Added MCP servers run in their own process groups: the signal does not reach them.
+        osd_mcp::kill_all();
         std::process::exit(INTERRUPTED_EXIT_CODE);
     })
     .context("could not install the interrupt handler")

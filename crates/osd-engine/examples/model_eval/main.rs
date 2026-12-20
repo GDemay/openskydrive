@@ -124,6 +124,7 @@ async fn evaluate(world: &mut dyn World, api_key: &str, model: &str) -> Outcome 
             instructions: instructions::build(1280, 828, false),
             voice: "marin".to_owned(),
             is_text_only: true,
+            tools: Vec::new(),
         },
         max_session: None,
     };
