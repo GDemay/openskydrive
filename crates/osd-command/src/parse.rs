@@ -2,7 +2,7 @@
 
 use crate::{
     AimedAction, Color, Command, HoldTarget, KeyChord, MouseButton, MoveTarget, Point, Shape, ShapeKind,
-    Style, WaitCondition, WindowAction,
+    Style, WaitCondition, WindowAction, grid,
 };
 
 /// Longest wait a single `wait` may ask for.
@@ -97,6 +97,7 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
             .ok_or_else(|| usage("zoom", "zoom X,Y, for example zoom 640,400")),
         "inspect" => no_arguments(rest, Command::Inspect, "inspect", "inspect"),
         "read" => no_arguments(rest, Command::Read, "read", "read"),
+        "grid" => parse_grid(rest),
         "stop" => no_arguments(rest, Command::Stop, "stop", "stop"),
         "clear" => parse_clear(rest),
         "rect" => parse_rect(rest),
@@ -449,6 +450,42 @@ fn parse_sleep(rest: &str) -> Result<Command, ParseError> {
         Ok(milliseconds) if milliseconds <= MAX_SLEEP_MILLISECONDS => Ok(Command::Sleep { milliseconds }),
         _ => Err(usage("sleep", USAGE)),
     }
+}
+
+fn parse_grid(rest: &str) -> Result<Command, ParseError> {
+    const USAGE: &str = "grid NAME X1,Y1 X2,Y2 COLSxROWS [flipped], for example grid board 100,50 900,850 8x8; the corners are the grid's outer corners, a1 is the bottom-left cell (top-right when flipped), and its cells are then used as NAME:e4";
+    let error = || usage("grid", USAGE);
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let (name, first, second, size, is_flipped) = match tokens.as_slice() {
+        [name, first, second, size] => (name, first, second, size, false),
+        [name, first, second, size, flipped] if flipped.eq_ignore_ascii_case("flipped") => {
+            (name, first, second, size, true)
+        }
+        _ => return Err(error()),
+    };
+    if !grid::is_grid_name(name) {
+        return Err(error());
+    }
+    let (Some(top_left), Some(bottom_right)) = (parse_point(first), parse_point(second)) else {
+        return Err(error());
+    };
+    if bottom_right.x <= top_left.x || bottom_right.y <= top_left.y {
+        return Err(error());
+    }
+    let (columns, rows) = size
+        .to_ascii_lowercase()
+        .split_once('x')
+        .map_or((None, None), |(columns, rows)| (columns.parse::<u32>().ok(), rows.parse::<u32>().ok()));
+    let side = 1..=grid::MAX_SIDE;
+    let (Some(columns), Some(rows)) =
+        (columns.filter(|value| side.contains(value)), rows.filter(|value| side.contains(value)))
+    else {
+        return Err(error());
+    };
+    Ok(Command::Grid {
+        name: (*name).to_ascii_lowercase(),
+        grid: grid::Grid { top_left, bottom_right, columns, rows, is_flipped },
+    })
 }
 
 fn parse_wait(rest: &str) -> Result<Command, ParseError> {
@@ -1728,5 +1765,94 @@ mod tests {
         }
         let eight: Vec<_> = (0..MAX_TARGETS).map(|index| format!("t{index}")).collect();
         assert!(parse_line(&format!("find {}", eight.join("; "))).is_ok());
+    }
+
+    fn grid_command(name: &str, columns: u32, rows: u32, is_flipped: bool) -> Command {
+        Command::Grid {
+            name: name.to_owned(),
+            grid: grid::Grid {
+                top_left: Point::new(100.0, 50.0),
+                bottom_right: Point::new(900.0, 850.0),
+                columns,
+                rows,
+                is_flipped,
+            },
+        }
+    }
+
+    #[test]
+    fn grid_lines_name_the_corners_the_size_and_the_side() {
+        assert_eq!(parse("grid board 100,50 900,850 8x8"), grid_command("board", 8, 8, false));
+        assert_eq!(parse("grid board 100,50 900,850 8x8 flipped"), grid_command("board", 8, 8, true));
+        assert_eq!(parse("grid board 100,50 900,850 8x8 FLIPPED"), grid_command("board", 8, 8, true));
+        assert_eq!(parse("grid board 100,50 900,850 8X8"), grid_command("board", 8, 8, false));
+        assert_eq!(parse("grid board 100,50 900,850 4x3"), grid_command("board", 4, 3, false));
+        assert_eq!(parse("  grid   board  100,50   900,850   8x8  "), grid_command("board", 8, 8, false));
+    }
+
+    #[test]
+    fn grid_sizes_run_from_one_by_one_to_twenty_six_by_twenty_six() {
+        assert_eq!(parse("grid g 100,50 900,850 1x1"), grid_command("g", 1, 1, false));
+        assert_eq!(parse("grid g 100,50 900,850 26x26"), grid_command("g", 26, 26, false));
+        assert_eq!(parse("grid g 100,50 900,850 26x1"), grid_command("g", 26, 1, false));
+    }
+
+    #[test]
+    fn grid_names_are_lowercased() {
+        assert_eq!(parse("grid BoArD 100,50 900,850 8x8"), grid_command("board", 8, 8, false));
+        assert_eq!(parse("grid Tiles_2 100,50 900,850 8x8"), grid_command("tiles_2", 8, 8, false));
+    }
+
+    #[test]
+    fn bad_grid_lines_give_a_usage_error() {
+        let bad = [
+            "grid",
+            "grid board",
+            "grid board 100,50 900,850",
+            "grid board 100,50 900,850 0x8",
+            "grid board 100,50 900,850 8x0",
+            "grid board 100,50 900,850 27x1",
+            "grid board 100,50 900,850 1x27",
+            "grid board 100,50 900,850 8x",
+            "grid board 100,50 900,850 x8",
+            "grid board 100,50 900,850 x",
+            "grid board 100,50 900,850 8",
+            "grid board 100,50 900,850 8x8x8",
+            "grid board 100,50 900,850 -8x8",
+            "grid board 100,50 900,850 8.5x8",
+            "grid board 900,850 100,50 8x8",
+            "grid board 900,50 100,850 8x8",
+            "grid board 100,850 900,50 8x8",
+            "grid board 100,50 100,850 8x8",
+            "grid board 100,50 900,50 8x8",
+            "grid board 100,50 100,50 8x8",
+            "grid board -1,50 900,850 8x8",
+            "grid board 100,-50 900,850 8x8",
+            "grid board 100,50 -900,850 8x8",
+            "grid board NaN,50 900,850 8x8",
+            "grid board 100,50 900,NaN 8x8",
+            "grid board inf,50 900,850 8x8",
+            "grid board 100,50 900,850,1 8x8",
+            "grid board 100 900,850 8x8",
+            "grid 2board 100,50 900,850 8x8",
+            "grid bo-ard 100,50 900,850 8x8",
+            "grid boa:rd 100,50 900,850 8x8",
+            "grid abcdefghijklmnopq 100,50 900,850 8x8",
+            "grid board 100,50 900,850 8x8 sideways",
+            "grid board 100,50 900,850 8x8 flipped extra",
+            "grid board 100,50 900,850 flipped 8x8",
+            "grid board 100,50 900,850 flipped",
+        ];
+        for line in bad {
+            assert!(is_usage_error(line, "grid"), "`{line}` should be a grid usage error");
+        }
+    }
+
+    #[test]
+    fn a_grid_name_of_sixteen_letters_is_the_longest() {
+        assert_eq!(
+            parse("grid abcdefghijklmnop 100,50 900,850 8x8"),
+            grid_command("abcdefghijklmnop", 8, 8, false)
+        );
     }
 }

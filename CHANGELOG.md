@@ -14,6 +14,31 @@ the version and date.
   its links, buttons, fields, boxes to tick and menus numbered with the point to click.
   Only what is on the screen is listed, at most about 4000 characters, and a password
   field's value is never read.
+- **Model evaluations on scripted screens:** `cargo run -p osd-engine --example
+  model_eval` runs the real model in text mode on worlds described in words (search and
+  open a course, a stop mid-task, reload until a build passes) and reports success, calls,
+  seconds and tokens. It spends tokens, so it runs on demand only, never in CI. The engine
+  gains a text-only session setting and reports the tokens each reply used.
+- **Tasks survive a session renewal:** when the connection is renewed during a task, the
+  new session is handed the task card (goal, steps and notes) with the recent
+  conversation, then the screen, and is told to carry on from the current step, or to
+  wait if the task is paused.
+- **Task display:** while a long task is open, a pill at the top of the screen and the
+  first line of the menu show its goal, the step it is on, how long it has run and how to
+  stop it (`Paused · … · say "continue"` while paused), and the ring around the cursor
+  fills as steps are done.
+- **Tasks of several steps:** the model plans a task (`plan`), records each step
+  (`step`) and ends it (`finish`). Every result carries the task card. A silent stall
+  gets up to two reminders, then the task pauses. A repeating task waits for its next
+  round on the Mac. Esc Esc, sleep and the person's own words stop or pause it, and a
+  task lasts at most two hours by the clock (#88).
+- Stop, pause and carry on with a long task by voice ("stop", "pause", "continue"), at once and
+  without waiting for the model, or from the menu bar (Pause Task, Resume Task, Stop Task).
+  Typing or clicking while the assistant acts takes the Mac back and pauses the task; a task the
+  person paused is resumed only by them.
+- **Named grids:** `grid board X1,Y1 X2,Y2 8x8 [flipped]` names a chess board or tile
+  game once; its cells are then positions (`drag board:e2 board:e4`) and
+  `wait until changed board` watches it, so a game needs no lookup per move.
 - **Waiting for the screen:** `wait until still`, `wait until changed` (all of it, or one
   part) and `wait for "TEXT"` let a chain of steps go on as soon as a page has loaded or a
   text shows, instead of a fixed `sleep` and a new call. A change or a text that does not
