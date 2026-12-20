@@ -10,6 +10,9 @@ the version and date.
 ## [Unreleased]
 
 ### Added
+- **`open https://…`:** opens a web page in the default browser in one line and waits for
+  it to come forward and settle, instead of clicking the address bar and typing. Only http
+  and https addresses with a plain host are accepted, and logs keep only the host.
 - **Live evals:** `scripts/eval-live` runs tasks from `evals/tasks.tsv` through the real app
   (local course pages, a form, an enroll button it must not press, a web search, and an
   optional chess game against the lichess computer), checks each with `read` and prints a
