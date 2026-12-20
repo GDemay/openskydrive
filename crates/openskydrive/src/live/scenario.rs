@@ -67,6 +67,7 @@ impl Harness {
         let shared = Arc::new(Shared {
             has_person_typed: AtomicBool::new(false),
             is_executing: AtomicBool::new(false),
+            last_chess_call: AtomicU64::new(NO_CHESS_CALL),
             is_watch_queued: AtomicBool::new(false),
             is_held: AtomicBool::new(false),
             is_reply_expected: AtomicBool::new(false),
