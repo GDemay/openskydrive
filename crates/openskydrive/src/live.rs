@@ -746,6 +746,9 @@ fn grid_note(name: &str, grid: &osd_command::grid::Grid) -> String {
     )
 }
 
+/// The longest a web page opened by `open URL` is given to settle before the line ends.
+const OPEN_ADDRESS_WAIT: Duration = Duration::from_millis(5000);
+
 /// Asks the worker at regular intervals to check whether the screen changed. One check at
 /// most waits in the queue, so a busy worker is never flooded.
 fn spawn_screen_watch(
@@ -2200,6 +2203,41 @@ impl Worker {
         }
         if let Command::Zoom(point) = command {
             log.request_zoom(*point);
+            return Ok(());
+        }
+        if let Command::OpenAddress(address) = command {
+            if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                return Err(batch::INTERRUPTED.to_owned());
+            }
+            if self.shared.has_person_typed.load(Ordering::SeqCst) {
+                return Err(batch::PERSON_TYPED.to_owned());
+            }
+            // Acting from here: keys pressed now stop it, and a stop left over from an earlier
+            // turn does not.
+            let _executing = ExecutingGuard::new(&self.shared.is_executing);
+            self.shared.cancel.store(false, Ordering::SeqCst);
+            let app = runner::open_address(address, || self.check_waiting(turn))?;
+            // `wait` starts by clearing the stop flag, so a stop that came in just now is
+            // looked at first.
+            self.check_waiting(turn)
+                .map_err(|reason| format!("{reason}; the web page was already opened"))?;
+            // The page then loads: the line ends once the screen rests, or after 5 s. The page
+            // is open whatever the wait finds, so an interruption says so, and anything else
+            // is told as a note, so the model does not open it a second time.
+            let settled =
+                self.wait(&osd_command::WaitCondition::Still, OPEN_ADDRESS_WAIT, turn, log, capturer);
+            if let Err(reason) = &settled
+                && batch::is_interruption(reason)
+            {
+                return Err(format!("{reason}; the web page was already opened"));
+            }
+            let rest = match settled {
+                Ok(()) => String::new(),
+                Err(reason) => format!(" The page may not have finished: {reason}."),
+            };
+            log.add_note(&format!(
+                "Opened the web page in the browser; the frontmost app is now {app}.{rest} Check a picture, or `inspect` it, before acting on it."
+            ));
             return Ok(());
         }
         if let Command::Open(name) = command {

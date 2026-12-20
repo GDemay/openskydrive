@@ -195,6 +195,52 @@ pub fn open_app(name: &str) -> Result<String, String> {
     }
 }
 
+/// Opens `address` (already checked to be an http or https address) in the default browser.
+/// The open tool returns before the browser comes forward, so this waits up to
+/// [`ADDRESS_FRONT_WAIT`] for the page to be in front (see [`crate::batch::is_page_in_front`]),
+/// checking `should_stop` as it goes. Returns the name of the app then in front.
+///
+/// # Errors
+/// Returns a description when the system's open tool fails, when nothing came forward in
+/// time, or `should_stop`'s reason; after the page was opened, each says so.
+pub fn open_address(address: &str, should_stop: impl Fn() -> Result<(), String>) -> Result<String, String> {
+    should_stop()?;
+    let before = osd_inspect::macos::frontmost_app().and_then(|app| app.bundle_id);
+    let browser = osd_inspect::macos::default_browser_id(address);
+    // No shell: the address is one argument, and it starts with http, so it is never read
+    // as an option.
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg(address)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|error| format!("could not run the system's open tool: {error}"))?;
+    if !status.success() {
+        return Err("the web page could not be opened".to_owned());
+    }
+    let deadline = std::time::Instant::now() + ADDRESS_FRONT_WAIT;
+    loop {
+        should_stop().map_err(|reason| format!("{reason}; the web page was already opened"))?;
+        let now = osd_inspect::macos::frontmost_app();
+        let front = now.as_ref().and_then(|app| app.bundle_id.as_deref());
+        let name = now.as_ref().map_or_else(|| "unknown".to_owned(), |app| app.name.clone());
+        if crate::batch::is_page_in_front(browser.as_deref(), before.as_deref(), front) {
+            return Ok(name);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "the web page was opened, but the browser is not in front yet (it may still be starting); the frontmost app is {name}. Check a new picture before clicking or typing"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// How long `open_address` waits for the browser to come forward: as long as `open APP`
+/// waits, since a browser that is not running starts the same way.
+pub const ADDRESS_FRONT_WAIT: Duration = OPEN_TIMEOUT;
+
 /// Refuses to go on while an app that holds secrets is frontmost.
 ///
 /// # Errors
@@ -412,6 +458,14 @@ impl Worker {
                     let _ = std::io::stdout().lock().write_all(text.as_bytes());
                 }
                 Err(error) => tracing::error!(%error, "reading the window failed"),
+            }
+            return Ok(());
+        }
+        if let Command::OpenAddress(address) = command {
+            if self.executor.is_some() {
+                let app = open_address(address, || Ok(())).map_err(InputError::Other)?;
+                tracing::info!(app, "opened a web page");
+                std::thread::sleep(OPEN_SETTLE);
             }
             return Ok(());
         }
