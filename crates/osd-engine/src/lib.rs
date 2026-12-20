@@ -12,6 +12,7 @@ pub mod protocol;
 pub mod realtime;
 pub mod session;
 pub mod task;
+pub mod task_desk;
 pub mod update;
 pub mod wake;
 pub mod wake_cache;
@@ -53,6 +54,9 @@ pub enum EngineInput {
     Reply,
     /// Remove a piece of microphone audio from the conversation, because it was only noise.
     Discard(String),
+    /// A reminder from the app about the running task, sent as a system message, with a
+    /// reply asked for. Unlike [`EngineInput::Reply`] it does not answer any sound heard.
+    Remind(String),
     /// Words the person said, given as text because they were heard before the microphone
     /// went to the model. No reply is requested: that comes when they stop speaking.
     Words(String),
@@ -91,6 +95,17 @@ pub enum EngineEvent {
         call_id: String,
         /// The line, without its line ending.
         line: String,
+    },
+    /// The model called `plan`, `step` or `finish`; answer with
+    /// [`EngineInput::CallResult`].
+    TaskCall {
+        /// The call to answer.
+        call_id: String,
+        /// Which of the task functions.
+        name: String,
+        /// The call's JSON arguments, or `None` when they were longer than
+        /// [`task_desk::MAX_ARGUMENTS`] bytes.
+        arguments: Option<String>,
     },
     /// The model finished sending a batch of commands and is waiting for its result.
     CallFinished {
