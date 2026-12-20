@@ -189,7 +189,7 @@ pub fn is_activating_key(chord: &KeyChord, held: Modifiers) -> bool {
 
 /// True for a character that changes how text reads without showing itself: zero-width
 /// characters, direction overrides, line and paragraph separators.
-fn is_invisible(character: char) -> bool {
+pub fn is_invisible(character: char) -> bool {
     matches!(
         character,
         '\u{00AD}'

@@ -25,6 +25,19 @@ pub struct SessionSettings {
     pub voice: String,
     /// The model answers in text instead of speech: for evaluations, never for a session.
     pub is_text_only: bool,
+    /// Tools besides `act`, from apps the person added; empty unless they chose some.
+    pub tools: Vec<ToolSpec>,
+}
+
+/// A tool besides `act`, offered to the model by name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolSpec {
+    /// The name the model calls it by.
+    pub name: String,
+    /// What it does.
+    pub description: String,
+    /// The JSON schema of its arguments.
+    pub parameters: Value,
 }
 
 /// How sure speech detection must be before it reports speech, from 0 to 1.
@@ -34,6 +47,62 @@ const SPEECH_THRESHOLD: f64 = 0.65;
 /// functions.
 pub fn session_update(settings: &SessionSettings) -> Value {
     let format = json!({ "type": "audio/pcm", "rate": SAMPLE_RATE });
+    let mut tools = vec![
+        json!({
+                "type": "function",
+                "name": TOOL_NAME,
+                "description": "Use the mouse and keyboard and draw on the user's screen. \
+                    One command per line; lines run in order as they arrive.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "commands": { "type": "string", "description": "Command lines separated by newlines." },
+                    },
+                    "required": ["commands"],
+                    "additionalProperties": false,
+                },}),
+        task_tool(
+            PLAN_TOOL,
+            "Start a task of more than one step: the goal and the steps in order. Replaces any \
+                    task already running. For a task that repeats, give `until`, and optionally \
+                    `every_seconds` and `rounds`.",
+            json!({
+                "goal": { "type": "string", "description": "What the person asked for, in a few words." },
+                "steps": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "minItems": 1,
+                    "maxItems": crate::task::MAX_STEPS,
+                    "description": "Short steps, in order.",
+                },
+                "until": { "type": "string", "description": "For a repeating task: the condition that ends it." },
+                "every_seconds": { "type": "integer", "minimum": 1, "description": "For a repeating task: the wait between rounds." },
+                "rounds": { "type": "integer", "minimum": 1, "description": "For a repeating task: the most rounds." },
+            }),
+            &["goal", "steps"],
+        ),
+        task_tool(
+            STEP_TOOL,
+            "Record how a step of the task went, after checking the result.",
+            json!({
+                "number": { "type": "integer", "minimum": 1, "description": "The step's number, from 1." },
+                "state": { "type": "string", "enum": ["doing", "done", "failed", "skipped"] },
+                "note": { "type": "string", "description": "Optional: what was found or what went wrong, briefly." },
+            }),
+            &["number", "state"],
+        ),
+        task_tool(
+            FINISH_TOOL,
+            "End the task once its goal is reached, or when it cannot be reached.",
+            json!({
+                "summary": { "type": "string", "description": "The result, in a few words." },
+            }),
+            &["summary"],
+        ),
+    ];
+    tools.extend(settings.tools.iter().map(|tool| {
+        json!({ "type": "function", "name": tool.name, "description": tool.description, "parameters": tool.parameters })
+    }));
     json!({
         "type": "session.update",
         "session": {
@@ -60,55 +129,7 @@ pub fn session_update(settings: &SessionSettings) -> Value {
                 },
                 "output": { "format": format, "voice": settings.voice },
             },
-            "tools": [{
-                "type": "function",
-                "name": TOOL_NAME,
-                "description": "Use the mouse and keyboard and draw on the user's screen. \
-                    One command per line; lines run in order as they arrive.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "commands": { "type": "string", "description": "Command lines separated by newlines." },
-                    },
-                    "required": ["commands"],
-                    "additionalProperties": false,
-                },
-            }, task_tool(
-                PLAN_TOOL,
-                "Start a task of more than one step: the goal and the steps in order. Replaces any \
-                    task already running. For a task that repeats, give `until`, and optionally \
-                    `every_seconds` and `rounds`.",
-                json!({
-                    "goal": { "type": "string", "description": "What the person asked for, in a few words." },
-                    "steps": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "minItems": 1,
-                        "maxItems": crate::task::MAX_STEPS,
-                        "description": "Short steps, in order.",
-                    },
-                    "until": { "type": "string", "description": "For a repeating task: the condition that ends it." },
-                    "every_seconds": { "type": "integer", "minimum": 1, "description": "For a repeating task: the wait between rounds." },
-                    "rounds": { "type": "integer", "minimum": 1, "description": "For a repeating task: the most rounds." },
-                }),
-                &["goal", "steps"],
-            ), task_tool(
-                STEP_TOOL,
-                "Record how a step of the task went, after checking the result.",
-                json!({
-                    "number": { "type": "integer", "minimum": 1, "description": "The step's number, from 1." },
-                    "state": { "type": "string", "enum": ["doing", "done", "failed", "skipped"] },
-                    "note": { "type": "string", "description": "Optional: what was found or what went wrong, briefly." },
-                }),
-                &["number", "state"],
-            ), task_tool(
-                FINISH_TOOL,
-                "End the task once its goal is reached, or when it cannot be reached.",
-                json!({
-                    "summary": { "type": "string", "description": "The result, in a few words." },
-                }),
-                &["summary"],
-            )],
+            "tools": tools,
             "tool_choice": "auto",
             "parallel_tool_calls": false,
         },
@@ -351,8 +372,12 @@ mod tests {
 
     #[test]
     fn session_update_filters_noise_before_speech_detection() {
-        let settings =
-            SessionSettings { instructions: "x".to_owned(), voice: "marin".to_owned(), is_text_only: false };
+        let settings = SessionSettings {
+            instructions: "x".to_owned(),
+            voice: "marin".to_owned(),
+            tools: Vec::new(),
+            is_text_only: false,
+        };
         let input = &session_update(&settings)["session"]["audio"]["input"];
         assert_eq!(input["noise_reduction"]["type"], "far_field");
         let threshold = input["turn_detection"]["threshold"].as_f64().unwrap_or_default();
@@ -361,8 +386,12 @@ mod tests {
 
     #[test]
     fn session_update_declares_the_tool_and_formats() {
-        let settings =
-            SessionSettings { instructions: "hi".to_owned(), voice: "marin".to_owned(), is_text_only: false };
+        let settings = SessionSettings {
+            instructions: "hi".to_owned(),
+            voice: "marin".to_owned(),
+            tools: Vec::new(),
+            is_text_only: false,
+        };
         let event = session_update(&settings);
         assert_eq!(event["session"]["type"], "realtime");
         assert_eq!(event["session"]["tools"][0]["name"], TOOL_NAME);
@@ -372,8 +401,12 @@ mod tests {
 
     #[test]
     fn session_update_lists_act_and_the_three_task_functions_with_closed_parameters() {
-        let settings =
-            SessionSettings { instructions: "hi".to_owned(), voice: "marin".to_owned(), is_text_only: false };
+        let settings = SessionSettings {
+            instructions: "hi".to_owned(),
+            voice: "marin".to_owned(),
+            tools: Vec::new(),
+            is_text_only: false,
+        };
         let event = session_update(&settings);
         let tools = event["session"]["tools"].as_array().expect("tools");
         let names: Vec<&str> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
@@ -450,9 +483,34 @@ mod tests {
     }
 
     #[test]
+    fn added_tools_follow_act_in_the_tool_list() {
+        let tool = ToolSpec {
+            name: "playwright__browser_navigate".to_owned(),
+            description: "Opens a page".to_owned(),
+            parameters: json!({"type": "object", "properties": {"url": {"type": "string"}}}),
+        };
+        let settings = SessionSettings {
+            instructions: "x".to_owned(),
+            voice: "marin".to_owned(),
+            tools: vec![tool],
+            is_text_only: false,
+        };
+        let event = session_update(&settings);
+        let tools = event["session"]["tools"].as_array().expect("a tool list");
+        assert_eq!(tools.len(), 5, "act, the three task tools, then the added one");
+        assert_eq!(tools[0]["name"], TOOL_NAME);
+        assert_eq!(tools[4]["name"], "playwright__browser_navigate");
+        assert_eq!(tools[4]["parameters"]["properties"]["url"]["type"], "string");
+    }
+
+    #[test]
     fn a_text_only_session_asks_for_text() {
-        let settings =
-            SessionSettings { instructions: "x".to_owned(), voice: "marin".to_owned(), is_text_only: true };
+        let settings = SessionSettings {
+            instructions: "x".to_owned(),
+            voice: "marin".to_owned(),
+            tools: Vec::new(),
+            is_text_only: true,
+        };
         assert_eq!(session_update(&settings)["session"]["output_modalities"], serde_json::json!(["text"]));
         let spoken = SessionSettings { is_text_only: false, ..settings };
         assert_eq!(session_update(&spoken)["session"]["output_modalities"], serde_json::json!(["audio"]));
