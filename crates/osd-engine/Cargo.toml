@@ -19,5 +19,11 @@ ureq = { version = "3.6.0", features = ["json"] }
 [lints]
 workspace = true
 
+# Spends tokens, so it never runs on its own; `test = true` runs its pure tests with the rest.
+[[example]]
+name = "model_eval"
+path = "examples/model_eval/main.rs"
+test = true
+
 [dev-dependencies]
 osd-command = { path = "../osd-command" }

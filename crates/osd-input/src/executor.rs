@@ -149,12 +149,14 @@ impl<S: EventSink> Executor<S> {
             }
             Command::Open(_)
             | Command::OpenAddress(_)
+            | Command::Element { .. }
             | Command::Wait { .. }
             | Command::Window(_)
             | Command::Find(_)
             | Command::Aimed { .. }
             | Command::Zoom(_)
             | Command::Inspect
+            | Command::Read
             | Command::Grid { .. }
             | Command::Stop
             | Command::Draw(_)

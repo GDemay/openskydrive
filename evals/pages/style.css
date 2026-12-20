@@ -1,0 +1,8 @@
+body { font: 16px -apple-system, system-ui, sans-serif; margin: 40px auto; max-width: 760px; color: #1d1d1f; }
+h1 { font-size: 28px; }
+input[type=text], input[type=email], input[type=search] { font-size: 16px; padding: 8px; width: 320px; }
+button { font-size: 16px; padding: 8px 16px; }
+.result { margin: 18px 0; }
+.result a { font-size: 20px; }
+.price { color: #555; }
+#done { color: #0a7f2e; font-weight: 600; }
