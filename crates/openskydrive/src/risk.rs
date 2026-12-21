@@ -126,12 +126,27 @@ pub fn is_deleting_focus(role: &str) -> bool {
     !matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSecureTextField" | "AXSearchField")
 }
 
-/// True for a price such as "$4.99" or "£20": a button showing one usually buys.
+/// True for a price such as "$4.99", "£20" or "0,99 €": a button showing one usually buys.
+/// The currency sign may come before the number or after it, as many languages write it,
+/// with at most one space between them (a plain, no-break or narrow no-break space).
 fn has_price(label: &str) -> bool {
     let characters: Vec<char> = label.chars().collect();
-    characters
-        .windows(2)
-        .any(|pair| matches!(pair[0], '$' | '£' | '€' | '¥' | '₹') && pair[1].is_ascii_digit())
+    let is_space = |character: char| matches!(character, ' ' | '\u{00A0}' | '\u{202F}');
+    // The digit next to the sign at `index`, one step away in `direction`, perhaps past a space.
+    let digit_beside = |index: usize, direction: isize| {
+        let at = |steps: isize| {
+            index.checked_add_signed(direction * steps).and_then(|position| characters.get(position)).copied()
+        };
+        match at(1) {
+            Some(character) if character.is_ascii_digit() => true,
+            Some(character) if is_space(character) => at(2).is_some_and(|next| next.is_ascii_digit()),
+            _ => false,
+        }
+    };
+    characters.iter().enumerate().any(|(index, character)| {
+        matches!(character, '$' | '£' | '€' | '¥' | '₹')
+            && (digit_beside(index, 1) || digit_beside(index, -1))
+    })
 }
 
 /// The risk a control's label carries, if any: one of [`RISKY_WORDS`] as a whole word,
@@ -609,6 +624,19 @@ mod tests {
         assert_eq!(risk_in_label("Move to Bin"), Some(Risk::Delete));
         assert_eq!(risk_in_label("Check the outline"), None);
         assert_eq!(risk_in_label("Costs in $"), None);
+    }
+
+    #[test]
+    fn a_price_with_the_sign_after_the_number_is_buying() {
+        assert_eq!(risk_in_label("0,99 €"), Some(Risk::Buy));
+        assert_eq!(risk_in_label("Solo 12€"), Some(Risk::Buy));
+        assert_eq!(risk_in_label("12,00\u{00A0}€"), Some(Risk::Buy));
+        assert_eq!(risk_in_label("4,99\u{202F}€ al mese"), Some(Risk::Buy));
+        assert_eq!(risk_in_label("$ 4.99"), Some(Risk::Buy));
+        assert_eq!(risk_in_label("€"), None);
+        assert_eq!(risk_in_label("Prezzi in €"), None);
+        assert_eq!(risk_in_label("€ e $"), None);
+        assert_eq!(risk_in_label("12  €"), None, "two spaces are not one price");
     }
 
     #[test]
