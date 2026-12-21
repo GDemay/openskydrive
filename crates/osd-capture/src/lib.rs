@@ -225,6 +225,66 @@ pub fn reading_order(mut lines: Vec<TextLine>) -> Vec<String> {
     lines.into_iter().map(|line| line.text).filter(|text| !text.trim().is_empty()).collect()
 }
 
+/// How carefully text is read off a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextLevel {
+    /// Vision's accurate reader: best on small or dense text, about 70 to 130 ms on a frame
+    /// once loaded. Its first use in an app compiles a model for that app, which took 25 to
+    /// 30 s on an M-series Mac; macOS keeps the result in the app's caches folder.
+    Accurate,
+    /// Vision's fast reader: misses more small text, but has no first-use cost (about 100 ms
+    /// cold, 20 ms warm).
+    Fast,
+}
+
+/// The level to read a frame at when the reader must answer quickly: accurate once its
+/// model is loaded in this process, fast until then (the accurate one would hold the read
+/// for its whole first-use compile).
+pub fn quick_text_level(is_accurate_ready: bool) -> TextLevel {
+    if is_accurate_ready { TextLevel::Accurate } else { TextLevel::Fast }
+}
+
+/// A small white BMP with a black bar: a picture to load a text reader's model with, made
+/// without any image library. Rows are stored bottom up, 24 bits a pixel, padded to 4 bytes.
+pub fn warm_up_bmp(width: u32, height: u32) -> Vec<u8> {
+    const HEADER_BYTES: u32 = 14 + 40;
+    let row_bytes = (width.saturating_mul(3).saturating_add(3)) / 4 * 4;
+    let pixel_bytes = row_bytes.saturating_mul(height);
+    let file_bytes = HEADER_BYTES.saturating_add(pixel_bytes);
+    let mut bmp = Vec::with_capacity(file_bytes as usize);
+    // The file header: magic, size, two reserved words, where the pixels start.
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_bytes.to_le_bytes());
+    bmp.extend_from_slice(&[0; 4]);
+    bmp.extend_from_slice(&HEADER_BYTES.to_le_bytes());
+    // The information header: its size, the dimensions, one plane, 24 bits, no compression,
+    // the pixel bytes, 72 dpi both ways, no palette.
+    bmp.extend_from_slice(&40_u32.to_le_bytes());
+    bmp.extend_from_slice(&width.to_le_bytes());
+    bmp.extend_from_slice(&height.to_le_bytes());
+    bmp.extend_from_slice(&1_u16.to_le_bytes());
+    bmp.extend_from_slice(&24_u16.to_le_bytes());
+    bmp.extend_from_slice(&0_u32.to_le_bytes());
+    bmp.extend_from_slice(&pixel_bytes.to_le_bytes());
+    bmp.extend_from_slice(&2835_u32.to_le_bytes());
+    bmp.extend_from_slice(&2835_u32.to_le_bytes());
+    bmp.extend_from_slice(&[0; 8]);
+    let (bar_top, bar_bottom) = (height / 3, height.saturating_sub(height / 3));
+    let (bar_left, bar_right) = (width / 8, width.saturating_sub(width / 8));
+    for row in 0..height {
+        let mut written = 0;
+        for column in 0..width {
+            let is_bar = (bar_top..bar_bottom).contains(&row) && (bar_left..bar_right).contains(&column);
+            let value = if is_bar { 0 } else { 255 };
+            bmp.extend_from_slice(&[value; 3]);
+            written += 3;
+        }
+        debug_assert!(written <= row_bytes, "a row's pixels fit in its padded length");
+        bmp.resize(bmp.len() + row_bytes.saturating_sub(written) as usize, 0);
+    }
+    bmp
+}
+
 /// How long to wait for the screen to stop changing after the assistant has acted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettleRule {
@@ -310,6 +370,35 @@ impl ChangeDetector {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quick_reads_are_accurate_only_once_the_model_is_loaded() {
+        assert_eq!(super::quick_text_level(true), super::TextLevel::Accurate);
+        assert_eq!(super::quick_text_level(false), super::TextLevel::Fast);
+    }
+
+    #[test]
+    fn the_warm_up_picture_is_a_well_formed_bmp() {
+        let read_u32 = |bytes: &[u8], at: usize| {
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        let bmp = super::warm_up_bmp(5, 3);
+        // Rows of 5 pixels are 15 bytes, padded to 16.
+        assert_eq!(bmp.len(), 54 + 16 * 3);
+        assert_eq!(&bmp[..2], b"BM");
+        assert_eq!(read_u32(&bmp, 2) as usize, bmp.len());
+        assert_eq!(read_u32(&bmp, 10), 54, "pixels start after the headers");
+        assert_eq!((read_u32(&bmp, 18), read_u32(&bmp, 22)), (5, 3));
+        assert_eq!(u16::from_le_bytes([bmp[28], bmp[29]]), 24);
+        assert_eq!(read_u32(&bmp, 34), 16 * 3);
+        // The bar is black in the middle row, the corners white, the padding zero.
+        let pixel = |row: usize, column: usize| bmp[54 + row * 16 + column * 3];
+        assert_eq!((pixel(0, 0), pixel(1, 2), pixel(2, 4)), (255, 0, 255));
+        assert_eq!(bmp[54 + 15], 0);
+        let even = super::warm_up_bmp(4, 2);
+        assert_eq!(even.len(), 54 + 12 * 2, "rows already a multiple of four are not padded");
+        assert_eq!(super::warm_up_bmp(0, 0).len(), 54);
+    }
+
     use super::*;
 
     fn line(top: f64, left: f64, text: &str) -> TextLine {

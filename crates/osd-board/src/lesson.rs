@@ -94,8 +94,9 @@ pub struct ExplainArgs {
 pub fn explain_spec() -> (String, Value) {
     let description = "Plans a lesson on a topic and opens it on the board, using what is on the screen \
         (a paused video's title, time and transcript, the text on the frame). A YouTube video that is \
-        playing is paused first. The result gives the outline and the first line to say; then call \
-        `board` with action `next` for each step."
+        playing is paused first: do not pause it yourself before calling, or press any key. The result \
+        gives the outline and the first line to say; then call `board` with action `next` for each \
+        step, not `add`."
         .to_owned();
     let parameters = json!({
         "type": "object",
@@ -841,6 +842,11 @@ impl LessonRun {
         self.has_paused_video = false;
     }
 
+    /// True while steps are left to draw, or more of the lesson is still being written.
+    pub fn has_steps_left(&self) -> bool {
+        !self.is_complete || self.peek_next().is_some()
+    }
+
     /// The next step to draw, with its number from 1, or `None` when all are drawn.
     pub fn peek_next(&self) -> Option<(usize, &Step)> {
         self.lesson.steps.get(self.drawn).map(|step| (self.drawn + 1, step))
@@ -964,22 +970,33 @@ pub fn explain_result(
     if !lesson.outline.is_empty() {
         content.insert("outline".to_owned(), content_list(&lesson.outline));
     }
+    // The first sentences say how to go on: a model that reads only the start of a result
+    // must still step through the plan with `next` rather than write its own steps.
     let mut text = if run.is_complete() {
         format!("Lesson ready, {total} step{}.", if total == 1 { "" } else { "s" })
     } else {
         "Lesson ready.".to_owned()
     };
-    if let Some(time) = paused_at {
-        text.push_str(&format!(" Their video is paused at {} for this.", clock(time)));
-    }
     text.push(' ');
     text.push_str(&step_status(1, None, drawing, board_text, &mut content));
-    text.push_str(" Say its `say` line now, in your own voice.");
-    content.insert("say".to_owned(), Value::String(content_text(&lesson.steps[0].say)));
-    if !run.is_complete() || total > 1 {
+    let has_more = !run.is_complete() || total > 1;
+    if has_more {
         text.push_str(
-            " Then call `board` with action `next` for each following step; each result gives the line to say. \
-             If they interrupt with a question, answer it in a sentence or two, then go on with `next`.",
+            " For each next step call `board` with action `next`, not `add`: `next` draws the planned step \
+             and gives its line.",
+        );
+    }
+    if let Some(time) = paused_at {
+        text.push_str(&format!(
+            " Their video is paused at {} for this; do not pause or play it yourself.",
+            clock(time)
+        ));
+    }
+    text.push_str(" Say step 1's `say` line now, in your own voice.");
+    content.insert("say".to_owned(), Value::String(content_text(&lesson.steps[0].say)));
+    if has_more {
+        text.push_str(
+            " If they interrupt with a question, answer it in a sentence or two, then go on with `next`.",
         );
     } else {
         text.push_str(" That is the whole lesson.");
@@ -1030,6 +1047,25 @@ pub fn rest_missing_result(reason: &str) -> String {
          with `board` `add`."
     )
 }
+
+/// The result for a `board` `add` the model wrote itself while a lesson still had steps
+/// left, which drew the next planned step instead: `next_text` is that step's result.
+///
+/// The step is drawn rather than the call refused: either way the model's own blocks are not
+/// what should go up, and a refusal costs the person a silent round trip before the step
+/// appears. Once the planned steps are all drawn, `add` draws the model's blocks again (to
+/// answer a question, say).
+pub fn redirected_add_result(next_text: &str) -> String {
+    format!(
+        "Your `add` blocks were not drawn: a lesson is on the board, so its next planned step went up instead. \
+         Use `next` for the lesson's steps; to change the topic, `open` a new board or `close` this one. \
+         {next_text}"
+    )
+}
+
+/// Added to the result of a `board` `add` made while a lesson seemed to have steps left, when
+/// no planned step could be drawn: the model's own step went up.
+pub const LESSON_ENDED_NOTE: &str = "The planned lesson has ended, so your own step was drawn.";
 
 /// The result for `board` `next` when no lesson is planned.
 pub const NO_LESSON: &str =
@@ -1117,6 +1153,8 @@ mod tests {
     fn the_spec_requires_only_the_topic() {
         let (description, parameters) = explain_spec();
         assert!(description.contains("`next`"));
+        // The model pressed `k` itself before calling, and its steps came from `add`.
+        assert!(description.contains("do not pause it yourself") && description.contains("not `add`"));
         assert_eq!(parameters["required"], json!(["topic"]));
         assert_eq!(parameters["properties"]["depth"]["enum"], json!(["quick", "normal", "deep"]));
         assert_eq!(parameters["additionalProperties"], false);
@@ -1450,9 +1488,13 @@ mod tests {
         assert!(text.starts_with("Lesson ready, 3 steps."), "{text}");
         assert!(text.contains("paused at 4:05"));
         assert!(
-            text.contains("Step 1 is on the board. Say its `say` line now, in your own voice."),
+            text.starts_with(
+                "Lesson ready, 3 steps. Step 1 is on the board. For each next step call `board` with action `next`, not `add`"
+            ),
             "{text}"
         );
+        assert!(text.contains("Say step 1's `say` line now, in your own voice."), "{text}");
+        assert!(text.contains("do not pause or play it yourself"), "{text}");
         assert!(directions_of(&text).contains("action `next`"));
         let content = content_of(&text);
         assert_eq!(content, json!({"title": "Quicksort", "outline": ["Pivot", "Split"], "say": "Line 1."}));
@@ -1483,7 +1525,7 @@ mod tests {
         assert!(!slow.contains("is on the board") && !slow.contains("may still"), "{slow}");
         let failed =
             explain_result(&run(2, false), StepDrawing::Failed, "Not drawn. The person stopped.", None);
-        assert!(failed.contains("Step 1 could not be drawn. Say"), "{failed}");
+        assert!(failed.contains("Step 1 could not be drawn. For each next step"), "{failed}");
         // A title quoted in the board's `open` result never reaches the directions.
         let titled = explain_result(
             &run(2, false),
@@ -2226,6 +2268,36 @@ mod tests {
     }
 
     #[test]
+    fn a_lesson_has_steps_left_until_the_last_is_drawn_or_the_rest_is_given_up() {
+        let mut whole = run(2, false);
+        assert!(whole.has_steps_left(), "step 2 is still to come");
+        whole.advance();
+        assert!(!whole.has_steps_left(), "every step is drawn: `add` is the model's again");
+        assert!(!run(1, false).has_steps_left());
+        // While the rest is being written there is more to come, even past the known steps.
+        let mut early = LessonRun::started_early(
+            EarlyStart { lesson: run(1, false).lesson().clone(), repairs: vec![] },
+            false,
+        );
+        assert!(early.has_steps_left());
+        early.give_up();
+        assert!(!early.has_steps_left(), "nothing more will come");
+    }
+
+    #[test]
+    fn a_redirected_add_says_so_before_the_step_result() {
+        let step = next_result(&run(3, false), 2, &run(3, false).lesson().steps[1], StepDrawing::Drawn, "");
+        let text = redirected_add_result(&step);
+        assert!(text.starts_with("Your `add` blocks were not drawn"), "{text}");
+        assert!(text.contains("Use `next`") && text.ends_with(&step), "{text}");
+        assert!(text.contains("`open` a new board or `close` this one"), "how to leave: {text}");
+        assert!(LESSON_ENDED_NOTE.contains("ended") && LESSON_ENDED_NOTE.contains("your own step"));
+        // The planner's line stays after the notice, as content.
+        let notice = text.find(CONTENT_NOTICE).expect("the notice");
+        assert!(text.find("Line 2").is_some_and(|at| at > notice), "{text}");
+    }
+
+    #[test]
     fn the_no_lesson_text_points_at_explain_and_add() {
         assert!(NO_LESSON.contains("`explain`") && NO_LESSON.contains("`add`"));
     }
@@ -2234,7 +2306,8 @@ mod tests {
     fn results_for_a_single_step_lesson_and_for_board_text_without_extra_words() {
         let text = explain_result(&run(1, false), StepDrawing::Drawn, "", None);
         assert!(text.starts_with("Lesson ready, 1 step."), "{text}");
-        assert!(text.contains(" Step 1 is on the board. Say its `say` line now"), "{text}");
+        assert!(text.contains(" Step 1 is on the board. Say step 1's `say` line now"), "{text}");
+        assert!(!text.contains("`next`"), "a one-step lesson has no next step: {text}");
         assert!(text.contains("Close the board when they are done."));
         // A board result with one sentence and no more adds nothing.
         assert_eq!(board_note("Step 1 is on the board."), None);
