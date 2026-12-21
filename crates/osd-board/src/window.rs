@@ -5,25 +5,25 @@
 //! the mouse, and it is only ever ordered in without activating the app.
 
 use crate::handle::{LessonStage, Outcome, Placement};
-use crate::layout::{Rect, board_rect, lesson_layout};
+use crate::layout::{Rect, board_rect, lesson_layout, page_point};
 use crate::page::{self, Context, PageEvent, Pin, Staging};
-use crate::state::{self, Ledger};
+use crate::state::{self, BoardContents, Ledger};
 use crate::tool::BoardCall;
 use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBackingStoreType, NSBitmapImageFileType, NSBitmapImageRep, NSColor, NSImage, NSScreen,
+    NSBackingStoreType, NSBitmapImageFileType, NSBitmapImageRep, NSColor, NSEvent, NSImage, NSScreen,
     NSStatusWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
 };
-use objc2_core_foundation::{CGPoint, CGRect};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    NSDictionary, NSError, NSNumber, NSObject, NSObjectNSKeyValueCoding, NSObjectProtocol, NSString, NSURL,
-    ns_string,
+    NSData, NSDictionary, NSError, NSNumber, NSObject, NSObjectNSKeyValueCoding, NSObjectProtocol, NSString,
+    NSURL, ns_string,
 };
 use objc2_web_kit::{
-    WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKScriptMessage,
+    WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKPDFConfiguration, WKScriptMessage,
     WKScriptMessageHandler, WKUserContentController, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
 };
 use std::collections::HashMap;
@@ -310,11 +310,59 @@ impl BoardWindow {
                 }
                 let text = state::describe(&pending.call, &reply);
                 // The caller may have given up waiting; the board is still up to date.
-                let _ = pending.answer.send(Outcome { text, reply: Some(reply) });
+                let _ = pending.answer.send(Outcome { text, reply: Some(*reply) });
             }
             Ok(PageEvent::Problem(detail)) => tracing::warn!(detail, "the board page reported a problem"),
             Err(error) => tracing::warn!(error, "unreadable message from the board page"),
         }
+    }
+
+    /// Asks the page what is under the mouse pointer and circles it, answering through
+    /// `answer`. The window ignores the mouse, so the pointer's place comes from AppKit.
+    pub fn point(&mut self, answer: mpsc::Sender<Outcome>) {
+        let frame = self.window.frame();
+        let window =
+            Rect { x: frame.origin.x, y: frame.origin.y, width: frame.size.width, height: frame.size.height };
+        let pointer = NSEvent::mouseLocation();
+        match page_point((pointer.x, pointer.y), window) {
+            Some((x, y)) => self.call(BoardCall::Hit { x, y }, None, answer),
+            None => {
+                let text = if self.ledger.state().is_open() {
+                    "The pointer is not on the board: it is on another display.".to_owned()
+                } else {
+                    "The board is not open.".to_owned()
+                };
+                let _ = answer.send(Outcome { text, reply: None });
+            }
+        }
+    }
+
+    /// What the board and the boards set aside under it hold.
+    pub fn contents(&self) -> BoardContents {
+        self.ledger.contents()
+    }
+
+    /// Makes a PDF of the part of the page in `rect` (page pixels) and reports its bytes
+    /// through `done`.
+    pub fn create_pdf(&self, rect: Rect, done: mpsc::Sender<Result<Vec<u8>, String>>) {
+        let handler = RcBlock::new(move |data: *mut NSData, _error: *mut NSError| {
+            // SAFETY: WebKit passes valid data or null, which `as_ref` turns into `None`.
+            let result = match unsafe { data.as_ref() } {
+                Some(data) if data.length() > 0 => Ok(data.to_vec()),
+                _ => Err("the web view made no PDF".to_owned()),
+            };
+            let _ = done.send(result);
+        });
+        let mtm = MainThreadMarker::from(&*self.window);
+        // SAFETY: a new configuration object on the main thread; the rect is in page
+        // coordinates, which may reach below the visible part of the page.
+        let configuration = unsafe { WKPDFConfiguration::new(mtm) };
+        let area = CGRect::new(CGPoint::new(rect.x, rect.y), CGSize::new(rect.width, rect.height));
+        // SAFETY: setting a plain struct property on the object made above.
+        unsafe { configuration.setRect(area) };
+        // SAFETY: the configuration is valid and the block is kept alive by WebKit until it
+        // has been called.
+        unsafe { self.web_view.createPDFWithConfiguration_completionHandler(Some(&configuration), &handler) };
     }
 
     /// Renders the page as it is now to a PNG file and reports through `done`.

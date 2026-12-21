@@ -7,9 +7,12 @@
 //! window with its web view on the main thread and returns a [`BoardHandle`] any thread can
 //! use.
 
+pub mod drill;
 pub mod layout;
 pub mod lesson;
+pub mod notes;
 pub mod page;
+pub mod save;
 pub mod state;
 pub mod tool;
 
@@ -45,7 +48,7 @@ pub fn web_folder(executable: &Path) -> Option<PathBuf> {
 mod handle {
     use crate::layout::Rect;
     use crate::page::PageReply;
-    use crate::state::{Generation, NO_ANSWER, STOPPED, Stops};
+    use crate::state::{BoardContents, Generation, NO_ANSWER, STOPPED, Stops};
     use crate::tool::BoardCall;
     use crate::window::BoardWindow;
     use dispatch2::DispatchQueue;
@@ -163,6 +166,58 @@ mod handle {
             // stamp is older is refused, whatever order the main thread runs them in.
             STOPS.stop();
             Self::on_main(BoardWindow::hide);
+        }
+
+        /// Says what on the board is under the person's mouse pointer and circles it, unless a
+        /// stop came after `since` was read. Waits up to `timeout` for the page.
+        pub fn point(&self, since: Generation, timeout: Duration) -> Outcome {
+            let (sender, receiver) = mpsc::channel();
+            Self::on_main(move |board| {
+                if !STOPS.is_current(since) {
+                    let _ = sender.send(Outcome { text: STOPPED.to_owned(), reply: None });
+                    return;
+                }
+                board.point(sender);
+            });
+            receiver
+                .recv_timeout(timeout)
+                .unwrap_or_else(|_| Outcome { text: NO_ANSWER.to_owned(), reply: None })
+        }
+
+        /// What the board and the boards set aside under it hold, or `None` when the main
+        /// thread did not answer within `timeout`.
+        pub fn contents(&self, timeout: Duration) -> Option<BoardContents> {
+            let (sender, receiver) = mpsc::channel();
+            Self::on_main(move |board| {
+                let _ = sender.send(board.contents());
+            });
+            receiver.recv_timeout(timeout).ok()
+        }
+
+        /// A PDF of the whole board, every step laid out one under another, unless a stop came
+        /// after `since` was read. Each of its three parts waits up to `timeout`.
+        ///
+        /// # Errors
+        /// Returns a description when the board could not be laid out or the PDF not made.
+        pub fn export_pdf(&self, since: Generation, timeout: Duration) -> Result<Vec<u8>, String> {
+            use crate::tool::BoardCall;
+            let laid_out = self.call_unless_stopped(BoardCall::Sheet { is_on: true }, since, timeout);
+            let Some(rect) = laid_out.reply.as_ref().and_then(|reply| reply.sheet) else {
+                // Whatever went wrong, the copy is taken away again.
+                self.call_unless_stopped(BoardCall::Sheet { is_on: false }, since, timeout);
+                return Err(laid_out.text);
+            };
+            let (sender, receiver) = mpsc::channel();
+            Self::on_main(move |board| {
+                if STOPS.is_current(since) {
+                    board.create_pdf(rect, sender);
+                } else {
+                    let _ = sender.send(Err(STOPPED.to_owned()));
+                }
+            });
+            let pdf = receiver.recv_timeout(timeout).map_err(|_| "the PDF was not made in time".to_owned());
+            self.call_unless_stopped(BoardCall::Sheet { is_on: false }, since, timeout);
+            pdf?
         }
 
         /// True once the page has loaded and can take calls.

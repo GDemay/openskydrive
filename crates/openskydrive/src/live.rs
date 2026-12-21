@@ -597,6 +597,8 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         lesson: std::cell::RefCell::default(),
         paused_video: std::cell::RefCell::default(),
         lesson_rest: std::cell::RefCell::default(),
+        drill: std::cell::RefCell::default(),
+        closer_looks: std::cell::RefCell::default(),
     };
     std::thread::spawn(move || worker.run(work_queue));
     if let Some(phrase) = wake_phrase {
@@ -1944,6 +1946,10 @@ struct Worker {
     paused_video: std::cell::RefCell<Option<tutor::PausedVideo>>,
     /// The rest of the lesson on the board, while the planner still writes it.
     lesson_rest: std::cell::RefCell<Option<tutor::PendingRest>>,
+    /// The lessons set aside under closer looks, the top one first.
+    drill: std::cell::RefCell<osd_board::drill::DrillStack<tutor::Parked>>,
+    /// The notes of the closer looks already left from the current board, for `save`.
+    closer_looks: std::cell::RefCell<Vec<osd_board::notes::NotesBoard>>,
 }
 
 /// How watching the board for the opponent's reply ended.
@@ -2369,7 +2375,17 @@ impl Worker {
         };
         let (call, resume_video) = match request {
             osd_board::Request::Next => return self.next_lesson_step(board, turn),
+            osd_board::Request::Up => return self.go_up(board, turn),
+            osd_board::Request::Again => return self.repeat_step(board, turn),
+            osd_board::Request::Quiz { answer_shown } => return self.quiz(board, answer_shown, turn),
+            osd_board::Request::Point => return self.point(board, turn),
+            osd_board::Request::Save => return self.save_notes(board, turn),
             osd_board::Request::Close { resume_video } => (osd_board::BoardCall::Close, resume_video),
+            osd_board::Request::Draw(call @ (osd_board::BoardCall::Back | osd_board::BoardCall::Clear))
+                if self.lesson.borrow().is_some() || self.drill.borrow().is_deeper() =>
+            {
+                return self.step_back(board, call, turn);
+            }
             osd_board::Request::Draw(call) => {
                 // A board the model opens itself is not the planned lesson.
                 if matches!(call, osd_board::BoardCall::Open { .. }) {

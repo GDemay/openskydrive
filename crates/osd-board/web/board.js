@@ -25,6 +25,19 @@
   const BLOCK_DELAY_MS = 250;
   // How much larger than Mermaid made it a diagram may be drawn.
   const DIAGRAM_GROWTH = 1.8;
+  // How long the chalk circle around what the pointer is on stays.
+  const MARK_MS = 2600;
+  // The most boards set aside under closer looks; the app allows fewer.
+  const MAX_STASHED = 8;
+  // The most characters of a label sent back.
+  const MAX_LABEL = 160;
+  // Elements in a Mermaid drawing that stand for one node: a flowchart, state, class or ER
+  // box (`rough-node` in the hand-drawn look), a mind map or timeline node, a sequence
+  // diagram's participant box or message.
+  const NODE_SELECTOR = [
+    'g.node', 'g.rough-node', 'g.mindmap-node', 'g.timeline-node', 'g[id^="entity-"]',
+    'rect.actor-top', 'text.messageText', 'g.note',
+  ].join(', ');
 
   const post = (payload) => {
     try {
@@ -50,6 +63,10 @@
   let page = null;
   let diagramCount = 0;
   let queue = Promise.resolve();
+  // Boards set aside by closer looks, the latest last: each one's title and steps, detached
+  // from the page as they were.
+  let stashed = [];
+  let markTimer = null;
 
   function initMermaid() {
     const scale = ['#2e5547', '#24405a', '#43304a', '#4a4423', '#2b4b4b', '#4a2f2f'];
@@ -144,6 +161,8 @@
 
   function renderMath(block) {
     const holder = make('div', 'block math');
+    // KaTeX's markup does not read back as the formula; the source is kept for `hit`.
+    holder.dataset.source = block.tex;
     katex.render(block.tex, holder, {
       displayMode: true,
       throwOnError: true,
@@ -257,6 +276,8 @@
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     if (className) svg.setAttribute('class', className);
     svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    // Stretched with its holder: a copy laid out wider for the PDF keeps the box around it.
+    svg.setAttribute('preserveAspectRatio', 'none');
     const pen = rough.svg(svg);
     const options = { stroke: colour, strokeWidth: 2, roughness: 1.6, bowing: 1.2 };
     const node = shape === 'ellipse'
@@ -294,6 +315,215 @@
       requestAnimationFrame(() => finish(performance.now() - start));
       setTimeout(() => finish(null), 1000);
     });
+  }
+
+  // --- Pointing ------------------------------------------------------------------------
+
+  const oneLine = (text) => String(text || '').replace(/\s+/g, ' ').trim().slice(0, MAX_LABEL);
+  const firstLine = (text) => oneLine(String(text || '').split('\n').find((line) => line.trim()) || '');
+  const isInside = (rect, x, y) => x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+  const area = (rect) => rect.width * rect.height;
+
+  // The node elements of a Mermaid drawing.
+  function nodeElements(svg) {
+    return Array.from(svg.querySelectorAll(NODE_SELECTOR));
+  }
+
+  // A node's label: its first text, with wrapped lines joined by spaces.
+  function labelOf(node) {
+    // A participant's box and its name are siblings.
+    const named = node.matches('rect') && node.parentNode ? node.parentNode.querySelector('text') : null;
+    const text = named || (node.matches('text') ? node : node.querySelector('text, foreignObject'));
+    if (!text) return oneLine(node.textContent);
+    const rows = text.querySelectorAll(':scope > tspan');
+    if (rows.length > 1) return oneLine(Array.from(rows, (row) => row.textContent).join(' '));
+    return oneLine(text.textContent);
+  }
+
+  // What is at (x, y), in page pixels: the step and the part of it, and the element to circle.
+  function hitAt(x, y) {
+    const target = document.elementFromPoint(x, y);
+    if (target && page.pin.contains(target)) return { step: 0, kind: 'pin', label: '', element: page.pin };
+    if (target && page.heading.contains(target)) {
+      return { step: 0, kind: 'title', label: oneLine(page.title.textContent), element: page.title };
+    }
+    if (!isInside(page.steps.getBoundingClientRect(), x, y)) return null;
+    const quiz = page.steps.querySelector(':scope > .quiz');
+    if (quiz && isInside(quiz.getBoundingClientRect(), x, y)) {
+      const question = quiz.querySelector('.quiz-question');
+      return { step: 0, kind: 'quiz', label: oneLine(question ? question.textContent : ''), element: quiz };
+    }
+    const steps = Array.from(page.steps.querySelectorAll(':scope > .step'));
+    const index = steps.findIndex((step) => isInside(step.getBoundingClientRect(), x, y));
+    if (index < 0) return null;
+    const step = steps[index];
+    const number = index + 1;
+    const block = Array.from(step.querySelectorAll(':scope > .block'))
+      .find((holder) => isInside(holder.getBoundingClientRect(), x, y));
+    if (!block) return { step: number, kind: 'step', label: '', element: step };
+    if (block.classList.contains('diagram')) {
+      const svg = block.querySelector('svg');
+      // The smallest node around the point: a box inside a group box is the one meant.
+      const nodes = svg ? nodeElements(svg)
+        .map((node) => ({ node, rect: node.getBoundingClientRect() }))
+        .filter(({ rect }) => rect.width > 0 && isInside(rect, x, y))
+        .sort((a, b) => area(a.rect) - area(b.rect)) : [];
+      if (nodes.length > 0) return { step: number, kind: 'node', label: labelOf(nodes[0].node), element: nodes[0].node };
+      return { step: number, kind: 'diagram', label: '', element: block };
+    }
+    if (block.classList.contains('bullets')) {
+      const item = Array.from(block.children).find((point) => isInside(point.getBoundingClientRect(), x, y));
+      return item
+        ? { step: number, kind: 'item', label: oneLine(item.textContent), element: item }
+        : { step: number, kind: 'item', label: firstLine(block.textContent), element: block };
+    }
+    if (block.classList.contains('math')) {
+      return { step: number, kind: 'math', label: firstLine(block.dataset.source), element: block };
+    }
+    if (block.classList.contains('code')) return { step: number, kind: 'code', label: firstLine(block.textContent), element: block };
+    if (block.classList.contains('note')) return { step: number, kind: 'note', label: firstLine(block.textContent), element: block };
+    return { step: number, kind: 'text', label: firstLine(block.textContent), element: block };
+  }
+
+  // A chalk circle around `element` for a moment, so the person sees what was understood.
+  function mark(element) {
+    const layer = page.marks;
+    clearTimeout(markTimer);
+    while (layer.firstChild) layer.removeChild(layer.firstChild);
+    layer.classList.remove('fading');
+    const rect = element.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return;
+    const pen = rough.svg(layer);
+    const ring = pen.ellipse(rect.left + rect.width / 2, rect.top + rect.height / 2, rect.width + 28, rect.height + 22, {
+      stroke: YELLOW, strokeWidth: 2.6, roughness: 1.5, bowing: 1.4,
+    });
+    layer.appendChild(ring);
+    drawOn(ring, 0);
+    markTimer = setTimeout(() => {
+      layer.classList.add('fading');
+      markTimer = setTimeout(() => {
+        while (layer.firstChild) layer.removeChild(layer.firstChild);
+        layer.classList.remove('fading');
+      }, 400);
+    }, MARK_MS);
+  }
+
+  function clearMark() {
+    clearTimeout(markTimer);
+    while (page.marks.firstChild) page.marks.removeChild(page.marks.firstChild);
+  }
+
+  // Every diagram node on the board, with its centre: for checks and measurements.
+  function listNodes() {
+    const found = [];
+    page.steps.querySelectorAll(':scope > .step').forEach((step, index) => {
+      step.querySelectorAll('.diagram svg').forEach((svg) => {
+        nodeElements(svg).forEach((node) => {
+          const rect = node.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) return;
+          found.push({ step: index + 1, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, label: labelOf(node) });
+        });
+      });
+    });
+    return found;
+  }
+
+  // --- Closer looks, quiz and the PDF copy ---------------------------------------------
+
+  function stash() {
+    hideThinking();
+    const kept = document.createDocumentFragment();
+    const scroll = page.steps.scrollLeft;
+    const hasFocus = page.steps.classList.contains('has-focus');
+    while (page.steps.firstChild) kept.appendChild(page.steps.firstChild);
+    stashed.push({ title: page.title.textContent, kept, scroll, hasFocus });
+  }
+
+  function unstash() {
+    const level = stashed.pop();
+    clearMark();
+    emptyBoard();
+    page.title.textContent = level.title;
+    page.steps.appendChild(level.kept);
+    page.steps.classList.toggle('has-focus', level.hasFocus);
+    page.steps.scrollLeft = level.scroll;
+    drawUnderline();
+  }
+
+  function removeQuiz() {
+    page.steps.querySelectorAll(':scope > .quiz').forEach((card) => card.remove());
+  }
+
+  function showQuiz(message) {
+    const current = page.steps.querySelector(':scope > .quiz');
+    const isSame = current && current.dataset.number === String(message.number);
+    if (isSame && typeof message.answer === 'string') {
+      // The answer is added under the question already shown.
+      current.querySelectorAll('.quiz-answer, .quiz-frame').forEach((part) => part.remove());
+      current.appendChild(quizAnswer(message.answer));
+      // The card grew: its frame is drawn again around all of it.
+      const frame = roughBox(current, 'quiz-frame', PINK, 'rectangle');
+      if (frame) drawOn(frame, 0);
+      current.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      return;
+    }
+    removeQuiz();
+    unfocus();
+    const card = make('div', 'quiz reveal');
+    card.dataset.number = String(message.number);
+    const head = make('div', 'quiz-head');
+    head.textContent = `Question ${message.number} of ${message.total}`;
+    const question = make('div', 'quiz-question');
+    question.textContent = message.question;
+    question.style.setProperty('--wipe', `${Math.min(1400, Math.max(300, String(message.question).length * 16))}ms`);
+    card.append(head, question);
+    if (typeof message.answer === 'string') card.appendChild(quizAnswer(message.answer));
+    page.steps.appendChild(card);
+    const box = roughBox(card, 'quiz-frame', PINK, 'rectangle');
+    if (box) drawOn(box, 0);
+    card.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+
+  function quizAnswer(text) {
+    const answer = make('div', 'quiz-answer reveal-answer');
+    answer.textContent = text;
+    return answer;
+  }
+
+  // A copy of a step or card as it looks once drawn, with nothing left mid-animation.
+  function settledCopy(node) {
+    const copy = node.cloneNode(true);
+    copy.classList.remove('reveal', 'focused');
+    copy.querySelectorAll('.step-mark').forEach((markLayer) => markLayer.remove());
+    copy.querySelectorAll('.draw-on, .fade-on').forEach((part) => part.classList.remove('draw-on', 'fade-on'));
+    copy.querySelectorAll('[style]').forEach((part) => {
+      part.style.strokeDasharray = '';
+      part.style.strokeDashoffset = '';
+      part.style.animationDelay = '';
+    });
+    return copy;
+  }
+
+  // Lays the whole board out below the visible page, one step under another, and resolves
+  // with where that copy is, in page pixels.
+  async function layOutSheet() {
+    removeSheet();
+    const sheet = make('div', 'sheet');
+    const title = make('h1', 'sheet-title');
+    title.textContent = page.title.textContent;
+    sheet.appendChild(title);
+    page.steps.querySelectorAll(':scope > .step, :scope > .quiz').forEach((node) => sheet.appendChild(settledCopy(node)));
+    document.documentElement.classList.add('printing');
+    document.body.appendChild(sheet);
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    await sleep(60);
+    const rect = sheet.getBoundingClientRect();
+    return { x: rect.left + window.scrollX, y: rect.top + window.scrollY, width: rect.width, height: rect.height };
+  }
+
+  function removeSheet() {
+    document.querySelectorAll('body > .sheet').forEach((sheet) => sheet.remove());
+    document.documentElement.classList.remove('printing');
   }
 
   // --- Actions --------------------------------------------------------------------------
@@ -401,6 +631,7 @@
     }
     unfocus();
     hideThinking();
+    removeQuiz();
     step.classList.add('reveal');
     page.steps.appendChild(step);
     Array.from(step.children).forEach((holder, index) => {
@@ -423,6 +654,8 @@
     switch (message.action) {
       case 'open': {
         setFrame(message.frame);
+        stashed = [];
+        clearMark();
         emptyBoard();
         setPin(message.pin);
         page.title.textContent = message.title;
@@ -458,13 +691,49 @@
       case 'close':
         document.body.classList.remove('shown');
         await sleep(FADE_MS);
+        stashed = [];
+        clearMark();
+        removeSheet();
         emptyBoard();
         setPin(null);
         return reply(message, {});
       case 'reset':
         document.body.classList.remove('shown');
+        stashed = [];
+        clearMark();
+        removeSheet();
         emptyBoard();
         setPin(null);
+        return reply(message, {});
+      case 'hit': {
+        const found = hitAt(Number(message.x), Number(message.y));
+        if (!found) return reply(message, { hit: null });
+        mark(found.element);
+        return reply(message, { hit: { step: found.step, kind: found.kind, label: found.label } });
+      }
+      case 'nodes':
+        return reply(message, { nodes: listNodes() });
+      case 'drill': {
+        if (stashed.length >= MAX_STASHED) return reply(message, { ok: false, error: 'too many closer looks' });
+        clearMark();
+        stash();
+        page.title.textContent = message.title;
+        drawUnderline();
+        if (message.thinking === true) showThinking();
+        return reply(message, {});
+      }
+      case 'up': {
+        if (stashed.length === 0) return reply(message, { ok: false, error: 'there is no board to go back up to' });
+        unstash();
+        return reply(message, { title: page.title.textContent });
+      }
+      case 'quiz':
+        hideThinking();
+        showQuiz(message);
+        return reply(message, {});
+      case 'sheet':
+        if (message.on === true) return reply(message, { sheet: await layOutSheet() });
+        removeSheet();
         return reply(message, {});
       default:
         return reply(message, { ok: false, error: 'unknown action' });
@@ -490,6 +759,7 @@
       underline: document.getElementById('underline'),
       pin: document.getElementById('pin'),
       steps: document.getElementById('steps'),
+      marks: document.getElementById('marks'),
     };
     initMermaid();
     // Mermaid measures labels as it lays out, so the chalk font must be there first.

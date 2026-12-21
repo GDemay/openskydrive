@@ -2,10 +2,12 @@
 //! soon the first stroke is painted. The board's window is kept far off every screen, so
 //! nothing appears while it runs.
 //!
-//! Usage: `cargo run -p osd-board --example board_eval -- [--offline] [--out FILE] [--shots DIR]`.
+//! Usage: `cargo run -p osd-board --example board_eval -- [--offline | --t3] [--out FILE] [--shots DIR] [--notes DIR]`.
 //! Without `--offline` it asks the text model (`OSD_EVAL_MODEL`, default the locator's) to write
 //! 30 diagrams, which spends tokens; the key comes from `OPENAI_API_KEY` or the keychain item
 //! the app uses, and is never printed. `--offline` renders hand-written diagrams instead.
+//! `--t3`, offline too, checks pointing (every node of six diagrams found by its centre),
+//! a closer look and the way back up, the quiz, and saving notes with a PDF into `--notes`.
 
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
@@ -103,16 +105,26 @@ const OFFLINE: [(&str, &str); 8] = [
 
 struct Options {
     is_offline: bool,
+    is_t3: bool,
     out: PathBuf,
     shots: Option<PathBuf>,
+    notes: PathBuf,
 }
 
 fn main() {
     let mut arguments = std::env::args().skip(1);
-    let mut options = Options { is_offline: false, out: PathBuf::from("board-eval.txt"), shots: None };
+    let mut options = Options {
+        is_offline: false,
+        is_t3: false,
+        out: PathBuf::from("board-eval.txt"),
+        shots: None,
+        notes: std::env::temp_dir().join("osd-t3-notes"),
+    };
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--offline" => options.is_offline = true,
+            "--t3" => options.is_t3 = true,
+            "--notes" => options.notes = arguments.next().map(PathBuf::from).unwrap_or(options.notes),
             "--out" => options.out = arguments.next().map(PathBuf::from).unwrap_or(options.out),
             "--shots" => options.shots = arguments.next().map(PathBuf::from),
             other => {
@@ -153,7 +165,13 @@ fn run(board: BoardHandle, options: &Options) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(50));
     }
     let load_ms = loading.elapsed().as_secs_f64() * 1000.0;
-    let report = if options.is_offline { offline(board, options)? } else { live(board, options)? };
+    let report = if options.is_t3 {
+        t3::run(board, &options.shots, &options.notes)?
+    } else if options.is_offline {
+        offline(board, options)?
+    } else {
+        live(board, options)?
+    };
     let report = format!("Page load to ready: {load_ms:.0} ms\n{report}");
     std::fs::write(&options.out, &report).map_err(|error| format!("could not write the report: {error}"))?;
     eprintln!("{report}");
@@ -491,4 +509,388 @@ fn api_key() -> Result<ApiKey, String> {
         return Err("no API key in the environment or the keychain".to_owned());
     }
     Ok(key)
+}
+
+/// The checks for pointing, closer looks, the quiz and saved notes. Offline: no model.
+mod t3 {
+    use osd_board::lesson::{Lesson, LessonRun, QuizTurn, Step};
+    use osd_board::notes;
+    use osd_board::page::PageReply;
+    use osd_board::{Block, BoardCall, BoardHandle};
+    use std::fmt::Write as _;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    const WAIT: Duration = Duration::from_secs(5);
+    /// Long enough for a step's strokes to finish drawing.
+    const SETTLE: Duration = Duration::from_millis(1700);
+
+    /// Six diagrams and the label of every node each should have.
+    const DIAGRAMS: [(&str, &str, &[&str]); 6] = [
+        (
+            "flowchart",
+            "flowchart LR\n  A[\"Render\"] --> B[\"Commit to the DOM\"]\n  B --> C[\"Browser paints\"]\n  C --> D[\"Effect runs\"]\n  D -->|deps changed| E[\"Cleanup, then effect again\"]",
+            &["Render", "Commit to the DOM", "Browser paints", "Effect runs", "Cleanup, then effect again"],
+        ),
+        (
+            "sequence",
+            "sequenceDiagram\n  participant C as Client\n  participant S as Server\n  C->>S: SYN\n  S-->>C: SYN-ACK\n  C->>S: ACK",
+            &["Client", "Server", "SYN", "SYN-ACK", "ACK"],
+        ),
+        (
+            "state",
+            "stateDiagram-v2\n  [*] --> Ready\n  Ready --> Running: scheduled\n  Running --> Waiting: I/O\n  Waiting --> Ready: done\n  Running --> [*]",
+            &["Ready", "Running", "Waiting"],
+        ),
+        (
+            "class",
+            "classDiagram\n  class Shape {\n    +area() float\n  }\n  Shape <|-- Circle\n  Shape <|-- Square",
+            &["Shape", "Circle", "Square"],
+        ),
+        (
+            "mindmap",
+            "mindmap\n  root((Machine learning))\n    Supervised\n      Regression\n      Classification\n    Unsupervised\n      Clustering",
+            &["Machine learning", "Supervised", "Regression", "Classification", "Unsupervised", "Clustering"],
+        ),
+        (
+            "er",
+            "erDiagram\n  USER ||--o{ POST : writes\n  POST ||--o{ COMMENT : has",
+            &["USER", "POST", "COMMENT"],
+        ),
+    ];
+
+    fn call(board: BoardHandle, call: BoardCall) -> Result<PageReply, String> {
+        let outcome = board.call(call, WAIT);
+        outcome.reply.ok_or(outcome.text)
+    }
+
+    fn shoot(board: BoardHandle, shots: &Option<PathBuf>, name: &str) {
+        let Some(folder) = shots else { return };
+        let _ = std::fs::create_dir_all(folder);
+        if let Err(error) = board.snapshot_png(folder.join(format!("{name}.png")), WAIT) {
+            eprintln!("snapshot {name}: {error}");
+        }
+    }
+
+    fn same_label(found: &str, expected: &str) -> bool {
+        let fold = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        fold(found) == fold(expected)
+    }
+
+    pub fn run(board: BoardHandle, shots: &Option<PathBuf>, notes_root: &Path) -> Result<String, String> {
+        let mut report = String::from("T3 CHECKS (offline, no model involved)\n\n");
+        pointing(board, shots, &mut report)?;
+        let lesson = sample_lesson();
+        drill_and_quiz(board, shots, &lesson, &mut report)?;
+        save(board, &lesson, notes_root, shots, &mut report)?;
+        Ok(report)
+    }
+
+    fn pointing(board: BoardHandle, shots: &Option<PathBuf>, report: &mut String) -> Result<(), String> {
+        let _ = writeln!(report, "Pointing: hit at the centre of every node of {} diagrams", DIAGRAMS.len());
+        let (mut expected_total, mut found_total, mut hit_total) = (0, 0, 0);
+        let mut hit_ms: Vec<f64> = Vec::new();
+        for (kind, code, labels) in DIAGRAMS {
+            call(board, BoardCall::Open { title: format!("Pointing: {kind}"), blocks: vec![] })?;
+            let added =
+                call(board, BoardCall::Add { blocks: vec![Block::Mermaid { code: code.to_owned() }] })?;
+            if !added.is_ok {
+                let _ = writeln!(report, "  {kind}: NOT DRAWN: {:?}", added.error);
+                expected_total += labels.len();
+                continue;
+            }
+            std::thread::sleep(SETTLE);
+            let nodes = call(board, BoardCall::Nodes)?.nodes;
+            let (mut found, mut hits) = (0, 0);
+            let mut misses = Vec::new();
+            for label in labels {
+                let Some(node) = nodes.iter().find(|node| same_label(&node.label, label)) else {
+                    misses.push(format!("{label}: not among the nodes"));
+                    continue;
+                };
+                found += 1;
+                let started = Instant::now();
+                let reply =
+                    call(board, BoardCall::Hit { x: node.x.round() as i32, y: node.y.round() as i32 })?;
+                hit_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+                match reply.hit {
+                    Some(hit) if hit.kind == "node" && same_label(&hit.label, label) && hit.step == 1 => {
+                        hits += 1
+                    }
+                    other => misses.push(format!("{label}: hit gave {other:?}")),
+                }
+            }
+            expected_total += labels.len();
+            found_total += found;
+            hit_total += hits;
+            let _ = writeln!(
+                report,
+                "  {kind:<9} nodes listed {:>2}, expected {}, found {found}, hit by centre {hits}{}",
+                nodes.len(),
+                labels.len(),
+                if misses.is_empty() { String::new() } else { format!(" — {}", misses.join("; ")) }
+            );
+            if kind == "flowchart" {
+                // The chalk circle around the last node hit.
+                std::thread::sleep(Duration::from_millis(700));
+                shoot(board, shots, "t3-1-point-flowchart");
+            }
+        }
+        hit_ms.sort_by(f64::total_cmp);
+        let median = hit_ms.get(hit_ms.len() / 2).copied().unwrap_or(0.0);
+        let _ = writeln!(
+            report,
+            "  TOTAL: {hit_total}/{expected_total} nodes found by their centre ({:.0}%), {found_total} listed by label; hit round trip median {median:.0} ms\n",
+            if expected_total == 0 { 0.0 } else { hit_total as f64 * 100.0 / expected_total as f64 }
+        );
+        // Other kinds of block, and a point off the board.
+        call(
+            board,
+            BoardCall::Open { title: "Other blocks".to_owned(), blocks: lesson_steps()[1].blocks.clone() },
+        )?;
+        std::thread::sleep(SETTLE);
+        let far = call(board, BoardCall::Hit { x: 2, y: 2 })?;
+        let _ = writeln!(
+            report,
+            "  A point in the corner, off the board: {}",
+            osd_board::page::describe_hit(far.hit.as_ref())
+        );
+        Ok(())
+    }
+
+    fn lesson_steps() -> Vec<Step> {
+        vec![
+            Step {
+                say: "First React renders your component and commits the result to the page.".to_owned(),
+                blocks: vec![Block::Mermaid { code: DIAGRAMS[0].1.to_owned() }],
+            },
+            Step {
+                say: "The effect runs after the browser paints, never during rendering.".to_owned(),
+                blocks: vec![
+                    Block::Code {
+                        lang: Some("javascript".to_owned()),
+                        text: "useEffect(() => {\n  const id = setInterval(tick, 1000);\n  return () => clearInterval(id);\n}, []);".to_owned(),
+                    },
+                    Block::Bullets { items: vec!["Runs after paint".to_owned(), "Cleanup before the next run".to_owned()] },
+                ],
+            },
+            Step {
+                say: "Each run costs a little, so the dependency list decides how often it happens.".to_owned(),
+                blocks: vec![
+                    Block::Math { tex: "\\text{runs} = 1 + \\#\\{\\text{renders where deps changed}\\}".to_owned() },
+                    Block::Note { text: "Empty deps: once after mount.".to_owned() },
+                ],
+            },
+        ]
+    }
+
+    fn sample_lesson() -> Lesson {
+        Lesson {
+            title: "How useEffect runs".to_owned(),
+            outline: vec![
+                "Render and commit".to_owned(),
+                "After paint".to_owned(),
+                "Dependencies".to_owned(),
+            ],
+            steps: lesson_steps(),
+            pitfalls: vec!["Reading state in an effect with missing dependencies.".to_owned()],
+            questions: vec![
+                "When does an effect run?".to_owned(),
+                "What does an empty dependency list do?".to_owned(),
+            ],
+            answers: vec![
+                "After the browser paints the committed render.".to_owned(),
+                "It runs once, after the first mount.".to_owned(),
+            ],
+        }
+    }
+
+    fn drill_and_quiz(
+        board: BoardHandle,
+        shots: &Option<PathBuf>,
+        lesson: &Lesson,
+        report: &mut String,
+    ) -> Result<(), String> {
+        let _ = writeln!(report, "Lesson, closer look and quiz");
+        call(board, BoardCall::Open { title: lesson.title.clone(), blocks: lesson.steps[0].blocks.clone() })?;
+        let mut run = LessonRun::started(lesson.clone(), false);
+        for step in &lesson.steps[1..] {
+            call(board, BoardCall::Add { blocks: step.blocks.clone() })?;
+            run.advance();
+        }
+        // Back takes step 3 off and the lesson with it; next shows step 3 again.
+        let back = call(board, BoardCall::Back)?;
+        run.sync_to_board(back.steps);
+        let again_number = run.peek_next().map(|(number, _)| number);
+        call(board, BoardCall::Add { blocks: lesson.steps[2].blocks.clone() })?;
+        run.advance();
+        let _ = writeln!(
+            report,
+            "  back then next: the board kept {} steps, next re-showed step {:?}",
+            back.steps, again_number
+        );
+        std::thread::sleep(SETTLE);
+        shoot(board, shots, "t3-2-lesson");
+        let before = board.contents(WAIT).ok_or("no contents")?;
+        let nodes_before = call(board, BoardCall::Nodes)?.nodes.len();
+        // A closer look at the node under the pointer, then back up.
+        let node = call(board, BoardCall::Nodes)?.nodes.into_iter().find(|node| node.label == "Effect runs");
+        let hit = match &node {
+            Some(node) => {
+                call(board, BoardCall::Hit { x: node.x.round() as i32, y: node.y.round() as i32 })?.hit
+            }
+            None => None,
+        };
+        let about = hit.as_ref().map_or("Effect runs".to_owned(), |hit| hit.label.clone());
+        let _ = writeln!(report, "  pointed at: {}", osd_board::page::describe_hit(hit.as_ref()));
+        let crumb = osd_board::drill::breadcrumb(&before.title, &about);
+        let drilled = board.call(BoardCall::Drill { title: crumb.clone(), is_thinking: true }, WAIT);
+        let child_step = vec![Block::Mermaid {
+            code: "sequenceDiagram\n  participant R as React\n  participant B as Browser\n  R->>B: commit\n  B-->>R: painted\n  R->>R: run effect".to_owned(),
+        }];
+        call(board, BoardCall::Add { blocks: child_step })?;
+        std::thread::sleep(SETTLE);
+        shoot(board, shots, "t3-3-closer-look");
+        let inside = board.contents(WAIT).ok_or("no contents")?;
+        let up = board.call(BoardCall::Up, WAIT);
+        std::thread::sleep(SETTLE);
+        shoot(board, shots, "t3-4-back-up");
+        let after = board.contents(WAIT).ok_or("no contents")?;
+        let nodes_after = call(board, BoardCall::Nodes)?.nodes.len();
+        let is_same = before.title == after.title
+            && before.steps == after.steps
+            && after.parents.is_empty()
+            && up.reply.as_ref().and_then(|reply| reply.title.clone()).as_deref()
+                == Some(before.title.as_str())
+            && up.reply.as_ref().map(|reply| reply.steps) == Some(before.steps.len())
+            && nodes_before == nodes_after;
+        let _ = writeln!(
+            report,
+            "  drill: {} | inside: \"{}\", {} step(s), {} board(s) set aside",
+            drilled.text,
+            inside.title,
+            inside.steps.len(),
+            inside.parents.len()
+        );
+        let _ = writeln!(report, "  up: {}", up.text);
+        let _ = writeln!(
+            report,
+            "  board after up identical to before: {} (title \"{}\" vs \"{}\", steps {} vs {}, page steps {:?}, nodes {nodes_before} vs {nodes_after})",
+            if is_same { "YES" } else { "NO" },
+            before.title,
+            after.title,
+            before.steps.len(),
+            after.steps.len(),
+            up.reply.as_ref().map(|reply| reply.steps),
+        );
+        // The pure stack refuses a fourth level, and the ledger agrees.
+        let mut deep = 0;
+        let mut refusal = String::new();
+        for level in 0..4 {
+            let outcome =
+                board.call(BoardCall::Drill { title: format!("Level {level}"), is_thinking: false }, WAIT);
+            if outcome.reply.as_ref().is_some_and(|reply| reply.is_ok) {
+                deep += 1;
+            } else {
+                refusal = outcome.text;
+            }
+        }
+        for _ in 0..deep {
+            board.call(BoardCall::Up, WAIT);
+        }
+        let back_home = board.contents(WAIT).ok_or("no contents")?;
+        let _ = writeln!(
+            report,
+            "  depth cap: {deep} levels opened, the next refused (\"{refusal}\"); after going up: \"{}\", {} steps",
+            back_home.title,
+            back_home.steps.len()
+        );
+
+        // The quiz: each question, then its answer.
+        let mut asked = Vec::new();
+        loop {
+            match run.quiz_next() {
+                QuizTurn::Question(number) => {
+                    let question = lesson.questions[number - 1].clone();
+                    let total = lesson.questions.len();
+                    let shown = board.call(
+                        BoardCall::Quiz { number, total, question: question.clone(), answer: None },
+                        WAIT,
+                    );
+                    std::thread::sleep(Duration::from_millis(900));
+                    let answer = lesson.answer(number - 1).map(str::to_owned);
+                    let revealed = run.quiz_reveal();
+                    let answered = board.call(BoardCall::Quiz { number, total, question, answer }, WAIT);
+                    std::thread::sleep(Duration::from_millis(600));
+                    if number == 1 {
+                        shoot(board, shots, "t3-5-quiz");
+                    }
+                    asked.push(format!("{} / {} (revealed {:?})", shown.text, answered.text, revealed));
+                }
+                end => {
+                    asked.push(format!("then {end:?}"));
+                    break;
+                }
+            }
+        }
+        let _ = writeln!(report, "  quiz: {}\n", asked.join("; "));
+        Ok(())
+    }
+
+    fn save(
+        board: BoardHandle,
+        lesson: &Lesson,
+        root: &Path,
+        shots: &Option<PathBuf>,
+        report: &mut String,
+    ) -> Result<(), String> {
+        let _ = writeln!(report, "Saved notes");
+        // A closer look left earlier is kept with the lesson.
+        let run = LessonRun::started(lesson.clone(), false);
+        let contents = board.contents(WAIT).ok_or("no contents")?;
+        let child = notes::NotesBoard {
+            title: "How useEffect runs › Effect runs".to_owned(),
+            steps: vec![notes::NotesStep {
+                say: Some("Zoomed in.".to_owned()),
+                blocks: vec![Block::Text { text: "A closer look.".to_owned() }],
+            }],
+            ..notes::NotesBoard::default()
+        };
+        let tree = notes::notes_of(Some(&run), &contents.title, &contents.steps, vec![child]);
+        let date = osd_board::save::today();
+        let markdown = notes::markdown(&tree, &date);
+        let started = Instant::now();
+        let pdf = board.export_pdf(board.generation(), WAIT);
+        let pdf_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let pdf = pdf.map_err(|error| format!("no PDF: {error}"))?;
+        let pages = notes::pdf_page_count(&pdf);
+        let saved =
+            osd_board::save::save(root, &notes::folder_name(&date, &tree.title), &markdown, Some(&pdf))?;
+        let written =
+            std::fs::read(saved.folder.join(osd_board::save::PDF_FILE)).map(|bytes| bytes.len()).unwrap_or(0);
+        let _ = writeln!(report, "  folder: {}", saved.folder.display());
+        let _ = writeln!(report, "  notes.md: {} bytes, {} lines", markdown.len(), markdown.lines().count());
+        let _ = writeln!(
+            report,
+            "  board.pdf: {written} bytes, {pages} page(s), made in {pdf_ms:.0} ms; PDF non-empty with pages: {}",
+            if written > 0 && pages > 0 { "YES" } else { "NO" }
+        );
+        // The first page as a picture, to look at.
+        if let Some(folder) = shots {
+            let _ = std::process::Command::new("/usr/bin/sips")
+                .args(["-s", "format", "png"])
+                .arg(saved.folder.join(osd_board::save::PDF_FILE))
+                .arg("--out")
+                .arg(folder.join("t3-6-board-pdf.png"))
+                .output();
+        }
+        // The board stays as it was after the PDF copy is gone.
+        let still = board.contents(WAIT).ok_or("no contents")?;
+        let _ = writeln!(
+            report,
+            "  board unchanged after the PDF: {}",
+            if still == contents { "YES" } else { "NO" }
+        );
+        Ok(())
+    }
 }

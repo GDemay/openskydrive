@@ -10,9 +10,10 @@ use super::{BOARD_WAIT, IS_SHUTTING_DOWN, Worker, protected_frontmost_app};
 use crate::batch::{self, CallLog};
 use crate::session_log;
 use osd_board::layout::Rect;
-use osd_board::lesson::{self, ExplainArgs, LessonRun, ScreenContext, StepDrawing, VideoContext};
+use osd_board::lesson::{self, ExplainArgs, LessonRun, QuizTurn, ScreenContext, StepDrawing, VideoContext};
 use osd_board::page::{BlockOutcome, PageReply};
 use osd_board::{BoardCall, BoardHandle, LessonStage, Outcome};
+use osd_board::{drill, notes};
 use osd_capture::macos::ScreenCapturer;
 use osd_engine::locate::LocateClient;
 use osd_engine::realtime::ApiKey;
@@ -52,6 +53,19 @@ pub(super) struct Planner {
     pub(super) client: LocateClient,
 }
 
+/// How long making the board's PDF may take, for each of its parts.
+const PDF_WAIT: Duration = Duration::from_secs(5);
+
+/// A board set aside under a closer look: its lesson, the rest of that lesson while it is
+/// still being written, and the closer looks already left from it.
+pub(super) struct Parked {
+    run: Option<LessonRun>,
+    rest: Option<PendingRest>,
+    children: Vec<notes::NotesBoard>,
+    /// When it was set aside: the rest of its lesson gets this much longer once it is back.
+    parked_at: Instant,
+}
+
 /// A video `explain` paused, to play again on request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PausedVideo {
@@ -81,6 +95,62 @@ pub(super) struct PendingRest {
     events: mpsc::Receiver<PlanEvent>,
     args: ExplainArgs,
     deadline: Instant,
+}
+
+impl PendingRest {
+    /// The same wait, back from under a closer look that took `parked_for`: nobody waited on
+    /// the planner meanwhile, so that time does not count against its deadline.
+    fn unparked(mut self, parked_for: Duration) -> Self {
+        self.deadline = self.deadline.checked_add(parked_for).unwrap_or(self.deadline);
+        self
+    }
+}
+
+/// The result when the board did not say what it holds in time, so a closer look was not
+/// opened. The lesson on it is left as it is rather than replaced.
+const BOARD_BUSY: &str = "Not done: the board is busy and did not answer in time, so the closer look was not \
+     opened and the lesson is unchanged. Try `explain` with `about` again in a moment.";
+
+/// What the board holds says about an `explain` with `about`: its title when a board is open
+/// to look closer at, `None` when no board is open (a new lesson starts instead), or the
+/// result for the model when the board did not answer.
+fn closer_look_base(contents: Option<osd_board::state::BoardContents>) -> Result<Option<String>, String> {
+    match contents {
+        None => Err(BOARD_BUSY.to_owned()),
+        Some(contents) if contents.is_open => Ok(Some(contents.title)),
+        Some(_) => Ok(None),
+    }
+}
+
+/// What to do when a lesson step could not be drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterFailedStep {
+    /// Leave the closer look for the lesson under it, which the board still holds.
+    GoUp,
+    /// Forget the lesson and every level under it: the board is gone or the person stopped.
+    Forget,
+}
+
+/// A failed step in a closer look goes back up to its lesson; a failed step at the top, or
+/// one stopped by the person, ends the lesson.
+fn after_failed_step(is_closer_look: bool, board_text: &str) -> AfterFailedStep {
+    if is_closer_look && board_text != osd_board::state::STOPPED {
+        AfterFailedStep::GoUp
+    } else {
+        AfterFailedStep::Forget
+    }
+}
+
+/// True when the board carried out a call, or did not answer in time (then it was sent and
+/// is probably being carried out).
+fn is_carried_out(outcome: &Outcome) -> bool {
+    outcome.reply.as_ref().is_some_and(|reply| reply.is_ok) || outcome.text == osd_board::state::NO_ANSWER
+}
+
+/// The board step a lesson step just sent landed on: the page's count when it answered,
+/// else `expected`, the count the board side expects once the step is drawn.
+fn landed_on(outcome: &Outcome, expected: Option<usize>) -> Option<usize> {
+    outcome.reply.as_ref().map(|reply| reply.steps).filter(|&steps| steps > 0).or(expected)
 }
 
 /// What was read off the screen for a lesson.
@@ -223,10 +293,20 @@ fn wait_for_plan(
         if is_interrupted() {
             return Err(batch::INTERRUPTED.to_owned());
         }
-        if Instant::now() >= deadline {
+        // What already came is taken before the deadline is checked: a lesson that arrived
+        // while nobody waited (under a closer look, between turns) is not thrown away.
+        match events.try_recv() {
+            Ok(event) => return Ok(event),
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Err("the planner stopped unexpectedly".to_owned());
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
             return Err("it took too long".to_owned());
         }
-        match events.recv_timeout(Duration::from_millis(50)) {
+        match events.recv_timeout(Duration::from_millis(50).min(deadline - now)) {
             Ok(event) => return Ok(event),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -271,7 +351,7 @@ impl Worker {
         let (Some(board), Some(planner)) = (&self.board, &self.planner) else {
             return "Lessons are not available in this session: teach with `board` instead.".to_owned();
         };
-        let args = match lesson::parse_explain(arguments) {
+        let mut args = match lesson::parse_explain(arguments) {
             Ok(args) => args,
             Err(reason) => {
                 session_log::record("lesson", &format!("refused: {reason}"));
@@ -283,29 +363,40 @@ impl Worker {
         if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
             return batch::INTERRUPTED.to_owned();
         }
-        self.forget_lesson();
-        // A video paused for an earlier lesson is not this one's; `read_screen` records it
-        // again if this lesson pauses it.
-        *self.paused_video.borrow_mut() = None;
-        let title = lesson::thinking_title(&args.topic);
-        // On the screen at once, before anything slow: the person sees their request taken.
-        let thinking = LessonStage { is_thinking: true, ..LessonStage::default() };
-        board.call_staged(
-            BoardCall::Open { title: title.clone(), blocks: vec![] },
-            Some(thinking),
-            since,
-            BOARD_WAIT,
-        );
+        // `about` while a planned lesson is on the board opens a closer look at that part
+        // over it; anything else starts a new lesson.
+        let closer_look = match self.open_closer_look(board, &mut args, since) {
+            Ok(closer_look) => closer_look,
+            Err(reason) => return reason,
+        };
+        let is_drill = closer_look.is_some();
+        let title = closer_look.unwrap_or_else(|| lesson::thinking_title(&args.topic));
+        if !is_drill {
+            self.forget_lesson();
+            // A video paused for an earlier lesson is not this one's; `read_screen` records it
+            // again if this lesson pauses it.
+            *self.paused_video.borrow_mut() = None;
+            // On the screen at once, before anything slow: the person sees their request taken.
+            let thinking = LessonStage { is_thinking: true, ..LessonStage::default() };
+            board.call_staged(
+                BoardCall::Open { title: title.clone(), blocks: vec![] },
+                Some(thinking),
+                since,
+                BOARD_WAIT,
+            );
+        }
         let board_up_ms = started.elapsed().as_millis();
 
-        let screen = if args.use_screen { self.read_screen(turn, capturer) } else { Screen::default() };
+        // A closer look keeps the board where it is: the screen under it is the same.
+        let screen =
+            if args.use_screen && !is_drill { self.read_screen(turn, capturer) } else { Screen::default() };
         let read_ms = started.elapsed().as_millis();
         let stage = LessonStage { video: screen.video, pin_jpeg: screen.jpeg.clone(), is_thinking: false };
         if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
-            board.call_unless_stopped(BoardCall::Close, since, BOARD_WAIT);
+            self.abandon_lesson(board, is_drill, since);
             return batch::INTERRUPTED.to_owned();
         }
-        if screen.video.is_some() || screen.jpeg.is_some() {
+        if !is_drill && (screen.video.is_some() || screen.jpeg.is_some()) {
             // The board moves around the video and pins the frame while the lesson is written.
             let placed = LessonStage { is_thinking: true, ..stage.clone() };
             board.call_staged(
@@ -321,10 +412,11 @@ impl Worker {
         let first = wait_for_plan(&events, planner_started + PLANNER_TIMEOUT, &|| self.is_interrupted(turn));
         let planner_ms = planner_started.elapsed().as_millis();
         if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
-            board.call_unless_stopped(BoardCall::Close, since, BOARD_WAIT);
+            self.abandon_lesson(board, is_drill, since);
             return batch::INTERRUPTED.to_owned();
         }
-        let has_paused_video = self.paused_video.borrow().is_some();
+        // The video a closer look's lesson came from belongs to the lesson underneath.
+        let has_paused_video = !is_drill && self.paused_video.borrow().is_some();
         let planned = match first {
             Ok(PlanEvent::Start(start)) => {
                 Ok((start.repairs.clone(), LessonRun::started_early(start, has_paused_video)))
@@ -340,25 +432,40 @@ impl Worker {
                     "lesson",
                     &format!("not prepared after {} ms: {reason}", started.elapsed().as_millis()),
                 );
+                if is_drill {
+                    // An empty closer look helps nobody: the lesson underneath comes back.
+                    self.abandon_lesson(board, true, since);
+                    return format!(
+                        "The closer look could not be prepared ({reason}); the lesson is back on the board. \
+                         Explain that part yourself in a few sentences, then go on with `next`."
+                    );
+                }
                 // The dots stop; the topic stays as the title for the model to teach under.
                 board.call_staged(BoardCall::Open { title, blocks: vec![] }, Some(stage), since, BOARD_WAIT);
                 return lesson::fallback_result(&reason, has_paused_video);
             }
         };
+        let run = if is_drill { run.as_closer_look() } else { run };
         for repair in &repairs {
             session_log::record("lesson", &format!("repaired: {repair}"));
         }
         let lesson = run.lesson();
-        let first = BoardCall::Open { title: lesson.title.clone(), blocks: lesson.steps[0].blocks.clone() };
-        let outcome = draw_planned(board, first, Some(stage), since);
+        let outcome = if is_drill {
+            draw_planned(board, BoardCall::Add { blocks: lesson.steps[0].blocks.clone() }, None, since)
+        } else {
+            let first =
+                BoardCall::Open { title: lesson.title.clone(), blocks: lesson.steps[0].blocks.clone() };
+            draw_planned(board, first, Some(stage), since)
+        };
         let drawing = step_drawing(&outcome);
         let step_one_ms = started.elapsed().as_millis();
         session_log::record(
             "lesson",
             &format!(
-                "\"{}\" (depth {}, {}): board up {board_up_ms} ms, screen read {read_ms} ms, planner to step 1 {planner_ms} ms, step 1 drawn {step_one_ms} ms; {}",
+                "\"{}\" (depth {}, {}{}): board up {board_up_ms} ms, screen read {read_ms} ms, planner to step 1 {planner_ms} ms, step 1 drawn {step_one_ms} ms; {}",
                 lesson.title,
                 args.depth.word(),
+                if is_drill { "closer look, " } else { "" },
                 if run.is_complete() {
                     format!("{} steps", run.total())
                 } else {
@@ -368,10 +475,14 @@ impl Worker {
             ),
         );
         if drawing == StepDrawing::Failed {
-            // The board was closed or stopped under the lesson: there is nothing to go on with.
-            return lesson::step_failed_result(&outcome.text);
+            return self.give_up_failed_step(board, is_drill, &outcome.text, since);
         }
-        let result = lesson::explain_result(&run, drawing, &outcome.text, screen.paused_at);
+        let mut result = lesson::explain_result(&run, drawing, &outcome.text, screen.paused_at);
+        if is_drill {
+            result = format!(
+                "This is a closer look over the lesson, which waits under it: `board` `up` returns to it.\n{result}"
+            );
+        }
         if !run.is_complete() {
             *self.lesson_rest.borrow_mut() =
                 Some(PendingRest { events, args, deadline: planner_started + REST_TIMEOUT });
@@ -380,10 +491,339 @@ impl Worker {
         result
     }
 
-    /// Forgets the planned lesson, and the rest of it if it is still being written.
+    /// For an `explain` with `about` while a planned lesson is on the board: sets the lesson
+    /// aside and opens a child board for the closer look, titled with the way down to it.
+    /// Gives that title, or `None` when this is not a closer look (no `about`, no lesson, or
+    /// a closed board), so a new lesson starts instead.
+    ///
+    /// # Errors
+    /// Returns the result for the model when the closer look cannot be opened.
+    fn open_closer_look(
+        &self,
+        board: &BoardHandle,
+        args: &mut ExplainArgs,
+        since: osd_board::state::Generation,
+    ) -> Result<Option<String>, String> {
+        let Some(about) = args.about.clone() else { return Ok(None) };
+        let Some(parent) = self.lesson.borrow().as_ref().map(|run| run.lesson().title.clone()) else {
+            return Ok(None);
+        };
+        let Some(board_title) = closer_look_base(board.contents(BOARD_WAIT))? else {
+            return Ok(None);
+        };
+        let parked = Parked {
+            run: self.lesson.borrow_mut().take(),
+            rest: self.lesson_rest.borrow_mut().take(),
+            children: std::mem::take(&mut *self.closer_looks.borrow_mut()),
+            parked_at: Instant::now(),
+        };
+        if let Err((parked, reason)) = self.drill.borrow_mut().push(parked) {
+            self.unpark(parked);
+            return Err(reason);
+        }
+        let title = drill::breadcrumb(&board_title, &about);
+        let outcome = board.call_unless_stopped(
+            BoardCall::Drill { title: title.clone(), is_thinking: true },
+            since,
+            BOARD_WAIT,
+        );
+        // No answer in time means the page is slow, not that the board is not there.
+        let is_open = outcome.reply.as_ref().is_some_and(|reply| reply.is_ok)
+            || outcome.text == osd_board::state::NO_ANSWER;
+        if !is_open {
+            if let Some(parked) = self.drill.borrow_mut().pop() {
+                self.unpark(parked);
+            }
+            session_log::record("lesson", &format!("closer look not opened: {}", outcome.text));
+            return Err(format!("The closer look could not be opened: {}", outcome.text));
+        }
+        session_log::record("lesson", &format!("closer look {} deep", self.drill.borrow().depth()));
+        args.parent_title = Some(parent);
+        Ok(Some(title))
+    }
+
+    /// Gives up a lesson being prepared: a closer look goes back up to the lesson under it, a
+    /// new lesson's board is closed.
+    fn abandon_lesson(&self, board: &BoardHandle, is_drill: bool, since: osd_board::state::Generation) {
+        if !is_drill {
+            board.call_unless_stopped(BoardCall::Close, since, BOARD_WAIT);
+            return;
+        }
+        board.call_unless_stopped(BoardCall::Up, since, BOARD_WAIT);
+        if let Some(parked) = self.drill.borrow_mut().pop() {
+            self.unpark(parked);
+        }
+    }
+
+    /// Makes a level set aside the current one again.
+    fn unpark(&self, parked: Parked) {
+        let parked_for = parked.parked_at.elapsed();
+        *self.lesson.borrow_mut() = parked.run;
+        *self.lesson_rest.borrow_mut() = parked.rest.map(|rest| rest.unparked(parked_for));
+        *self.closer_looks.borrow_mut() = parked.children;
+    }
+
+    /// After a lesson step could not be drawn: a closer look is given up and the board goes
+    /// back up to the lesson under it, which the page still holds; otherwise the lesson ends.
+    /// Gives the result for the model.
+    fn give_up_failed_step(
+        &self,
+        board: &BoardHandle,
+        is_closer_look: bool,
+        board_text: &str,
+        since: osd_board::state::Generation,
+    ) -> String {
+        if after_failed_step(is_closer_look, board_text) == AfterFailedStep::GoUp {
+            let up = board.call_unless_stopped(BoardCall::Up, since, BOARD_WAIT);
+            session_log::record("lesson", &format!("closer look given up, up: {}", up.text));
+            if is_carried_out(&up) {
+                if let Some(parked) = self.drill.borrow_mut().pop() {
+                    self.unpark(parked);
+                }
+                return lesson::closer_look_failed_result(board_text, self.lesson.borrow().as_ref());
+            }
+        }
+        // The board was closed or stopped under the lesson: there is nothing to go on with.
+        self.forget_lesson();
+        lesson::step_failed_result(board_text)
+    }
+
+    /// Leaves a closer look for `board` `up` (or a `back` past its first step): the board
+    /// and the lesson it came from come back as they were.
+    pub(super) fn go_up(&self, board: &BoardHandle, turn: u64) -> String {
+        let since = board.generation();
+        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return batch::INTERRUPTED.to_owned();
+        }
+        if !self.drill.borrow().is_deeper() {
+            return "This board is not a closer look, so there is no board to go up to.".to_owned();
+        }
+        // The closer look's notes are kept with the board it came from, for `save`.
+        let contents = board.contents(BOARD_WAIT).unwrap_or_default();
+        let outcome = board.call_unless_stopped(BoardCall::Up, since, BOARD_WAIT);
+        let is_up = outcome.reply.as_ref().is_some_and(|reply| reply.is_ok)
+            || outcome.text == osd_board::state::NO_ANSWER;
+        session_log::record("board", &format!("up: {}", outcome.text));
+        if !is_up {
+            if outcome.reply.is_none() && outcome.text != osd_board::state::STOPPED {
+                // The board no longer has the levels this side remembers (a stop, a reload).
+                self.forget_lesson();
+            }
+            return outcome.text;
+        }
+        let child = notes::notes_of(
+            self.lesson.borrow().as_ref(),
+            &contents.title,
+            &contents.steps,
+            std::mem::take(&mut *self.closer_looks.borrow_mut()),
+        );
+        let Some(parked) = self.drill.borrow_mut().pop() else { return outcome.text };
+        self.unpark(parked);
+        self.closer_looks.borrow_mut().push(child);
+        let note = lesson::up_note(self.lesson.borrow().as_ref());
+        lesson::add_directions(&outcome.text, &note)
+    }
+
+    /// `board` `back` and `clear` with a lesson: the lesson steps back with the board, and a
+    /// `back` on a closer look with no steps left goes up instead.
+    pub(super) fn step_back(&self, board: &BoardHandle, call: BoardCall, turn: u64) -> String {
+        let is_back = matches!(call, BoardCall::Back);
+        let has_no_lesson_steps = self.lesson.borrow().as_ref().is_none_or(|run| run.drawn() == 0);
+        if is_back && has_no_lesson_steps && self.drill.borrow().is_deeper() {
+            let has_steps = board.contents(BOARD_WAIT).is_some_and(|contents| !contents.steps.is_empty());
+            if !has_steps {
+                return self.go_up(board, turn);
+            }
+        }
+        let since = board.generation();
+        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return batch::INTERRUPTED.to_owned();
+        }
+        let outcome = board.call_unless_stopped(call, since, BOARD_WAIT);
+        session_log::record(
+            "board",
+            &format!("{}: {}", if is_back { "back" } else { "clear" }, outcome.text),
+        );
+        let Some(reply) = outcome.reply.as_ref().filter(|reply| reply.is_ok) else { return outcome.text };
+        let mut slot = self.lesson.borrow_mut();
+        let Some(run) = slot.as_mut() else { return outcome.text };
+        run.sync_to_board(reply.steps);
+        lesson::add_directions(&outcome.text, &lesson::back_note(run))
+    }
+
+    /// `board` `again`: the current lesson step's line once more, with the step highlighted.
+    pub(super) fn repeat_step(&self, board: &BoardHandle, turn: u64) -> String {
+        let since = board.generation();
+        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return batch::INTERRUPTED.to_owned();
+        }
+        let slot = self.lesson.borrow();
+        let Some(run) = slot.as_ref() else { return lesson::NO_LESSON.to_owned() };
+        // The board step it is on: steps of the model's own may sit between lesson steps.
+        if let Some(step) = run.current_board_step() {
+            board.call_unless_stopped(BoardCall::Focus { step }, since, BOARD_WAIT);
+        }
+        lesson::again_result(run)
+    }
+
+    /// `board` `quiz`: the lesson's next check question on the board, or with `answer_shown`
+    /// the current question's short answer.
+    pub(super) fn quiz(&self, board: &BoardHandle, answer_shown: bool, turn: u64) -> String {
+        let since = board.generation();
+        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return batch::INTERRUPTED.to_owned();
+        }
+        let mut slot = self.lesson.borrow_mut();
+        let Some(run) = slot.as_mut() else { return lesson::NO_LESSON.to_owned() };
+        // The questions come with the whole lesson.
+        if !run.is_complete() {
+            match self.rest_of_lesson(turn) {
+                Ok(full) => run.complete(full),
+                Err(reason) if reason == batch::INTERRUPTED => return reason,
+                Err(reason) => {
+                    session_log::record("lesson", &format!("the rest did not come: {reason}"));
+                    run.give_up();
+                }
+            }
+        }
+        let lesson = run.lesson();
+        let total = lesson.questions.len();
+        if answer_shown {
+            let Some(number) = run.quiz().asked().checked_sub(1).map(|index| index + 1) else {
+                return lesson::quiz_over_result(run, None);
+            };
+            let Some(answer) = lesson.answer(number - 1).map(str::to_owned) else {
+                return "This question has no short answer: give one yourself in a sentence.".to_owned();
+            };
+            let question = lesson.questions[number - 1].clone();
+            let call = BoardCall::Quiz { number, total, question, answer: Some(answer) };
+            let outcome = board.call_unless_stopped(call, since, BOARD_WAIT);
+            session_log::record("lesson", &format!("quiz answer {number}: {}", outcome.text));
+            let drawing = step_drawing(&outcome);
+            if drawing != StepDrawing::Failed {
+                run.quiz_reveal();
+            }
+            return lesson::quiz_answer_result(run, number, drawing);
+        }
+        match run.quiz_next() {
+            QuizTurn::Question(number) => {
+                let question = run.lesson().questions[number - 1].clone();
+                let call = BoardCall::Quiz { number, total, question, answer: None };
+                let outcome = board.call_unless_stopped(call, since, BOARD_WAIT);
+                session_log::record("lesson", &format!("quiz question {number}: {}", outcome.text));
+                lesson::quiz_question_result(run, number, step_drawing(&outcome))
+            }
+            turn => lesson::quiz_over_result(run, Some(turn)),
+        }
+    }
+
+    /// `board` `point`: what is under the person's pointer, circled on the board.
+    pub(super) fn point(&self, board: &BoardHandle, turn: u64) -> String {
+        let since = board.generation();
+        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return batch::INTERRUPTED.to_owned();
+        }
+        let outcome = board.point(since, BOARD_WAIT);
+        session_log::record("board", &format!("point: {}", outcome.text));
+        let is_on_something = outcome.reply.as_ref().is_some_and(|reply| reply.hit.is_some());
+        if is_on_something && self.planner.is_some() {
+            return lesson::add_directions(
+                &outcome.text,
+                "Answer about it in a sentence or two; for a closer look on the board, call `explain` with `about` set to what the pointer is on.",
+            );
+        }
+        outcome.text
+    }
+
+    /// `board` `save`: the lesson, its closer looks and the board's steps as `notes.md`, with a
+    /// PDF of the board, in a new folder under `~/Documents/OpenSkyDrive Notes`.
+    pub(super) fn save_notes(&self, board: &BoardHandle, turn: u64) -> String {
+        let since = board.generation();
+        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return batch::INTERRUPTED.to_owned();
+        }
+        let Some(contents) = board.contents(BOARD_WAIT) else {
+            return "The board did not answer in time; nothing was saved.".to_owned();
+        };
+        if !contents.is_open {
+            return "The board is not open: there is nothing to save.".to_owned();
+        }
+        let notes = self.notes_tree(&contents);
+        let date = osd_board::save::today();
+        let markdown = notes::markdown(&notes, &date);
+        let pdf = match board.export_pdf(since, PDF_WAIT) {
+            Ok(pdf) => Some(pdf),
+            Err(reason) => {
+                session_log::record("notes", &format!("no PDF: {reason}"));
+                None
+            }
+        };
+        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return batch::INTERRUPTED.to_owned();
+        }
+        let Some(home) =
+            std::env::var_os("HOME").filter(|home| !home.is_empty()).map(std::path::PathBuf::from)
+        else {
+            return "Not saved: the home folder is not known.".to_owned();
+        };
+        let root = osd_board::save::notes_root(&home);
+        let base = notes::folder_name(&date, &notes.title);
+        match osd_board::save::save(&root, &base, &markdown, pdf.as_deref()) {
+            Ok(saved) => {
+                session_log::record(
+                    "notes",
+                    &format!(
+                        "saved {} ({} bytes of notes, PDF {})",
+                        saved.folder.display(),
+                        markdown.len(),
+                        saved.has_pdf
+                    ),
+                );
+                let what = if saved.has_pdf {
+                    "notes and a PDF of the board"
+                } else {
+                    "notes (the PDF could not be made)"
+                };
+                // The folder's name comes from the lesson's title: content, not a direction.
+                lesson::with_content_text(
+                    format!("Saved the {what} in the folder given as `folder`. Tell them where to find it."),
+                    &[("folder", &saved.folder.display().to_string())],
+                )
+            }
+            Err(reason) => {
+                session_log::record("notes", &format!("not saved: {reason}"));
+                format!("Not saved: {reason}.")
+            }
+        }
+    }
+
+    /// The notes of the whole board: the top board with the closer looks opened from it, the
+    /// current one and those left before, nested where they were opened.
+    fn notes_tree(&self, contents: &osd_board::state::BoardContents) -> notes::NotesBoard {
+        let mut current = notes::notes_of(
+            self.lesson.borrow().as_ref(),
+            &contents.title,
+            &contents.steps,
+            self.closer_looks.borrow().clone(),
+        );
+        let drill = self.drill.borrow();
+        // The board's levels and this side's should match; when they do not (after a reload),
+        // the deepest ones are paired and the rest are left out.
+        for (parked, (title, steps)) in drill.parked().iter().rev().zip(contents.parents.iter().rev()) {
+            let mut children = parked.children.clone();
+            children.push(current);
+            current = notes::notes_of(parked.run.as_ref(), title, steps, children);
+        }
+        current
+    }
+
+    /// Forgets the planned lesson, the rest of it if it is still being written, and every
+    /// level set aside under closer looks: the board is replaced or gone.
     pub(super) fn forget_lesson(&self) {
         *self.lesson.borrow_mut() = None;
         *self.lesson_rest.borrow_mut() = None;
+        self.drill.borrow_mut().clear();
+        self.closer_looks.borrow_mut().clear();
     }
 
     /// Draws the planned lesson's next step for `board` `next`, first waiting for the rest of
@@ -416,14 +856,22 @@ impl Worker {
         let outcome = draw_planned(board, BoardCall::Add { blocks: step.blocks.clone() }, None, since);
         let drawing = step_drawing(&outcome);
         if drawing == StepDrawing::Failed {
-            // The board was closed or stopped under the lesson: it is over.
             session_log::record("lesson", &format!("step {number} not drawn: {}", outcome.text));
-            *slot = None;
-            *self.lesson_rest.borrow_mut() = None;
-            return lesson::step_failed_result(&outcome.text);
+            let is_closer_look = run.is_closer_look();
+            drop(slot);
+            return self.give_up_failed_step(board, is_closer_look, &outcome.text, since);
         }
         // A step still being drawn was sent and counts on the board, so the lesson goes on.
-        run.advance();
+        // Where it landed is recorded: the model may have added steps of its own before it.
+        let expected = if outcome.reply.is_none() {
+            board.contents(BOARD_WAIT).map(|contents| contents.steps.len())
+        } else {
+            None
+        };
+        match landed_on(&outcome, expected) {
+            Some(board_step) => run.advance_to(board_step),
+            None => run.advance(),
+        }
         session_log::record("lesson", &format!("step {number} ({drawing:?}): {}", outcome.text));
         lesson::next_result(run, number, &step, drawing, &outcome.text)
     }
@@ -704,8 +1152,15 @@ mod tests {
 
     #[test]
     fn a_refused_block_is_seen_in_the_outcome() {
-        let reply =
-            |blocks| PageReply { id: 1, is_ok: false, error: None, blocks, steps: 0, first_stroke_ms: None };
+        let reply = |blocks| PageReply {
+            id: 1,
+            is_ok: false,
+            error: None,
+            blocks,
+            steps: 0,
+            first_stroke_ms: None,
+            ..PageReply::default()
+        };
         let refused =
             Outcome { text: String::new(), reply: Some(reply(vec![BlockOutcome::Failed("x".to_owned())])) };
         assert!(has_refused_block(&refused));
@@ -787,8 +1242,15 @@ mod tests {
 
     #[test]
     fn a_refusal_in_any_block_of_the_outcome_counts() {
-        let reply =
-            |blocks| PageReply { id: 1, is_ok: true, error: None, blocks, steps: 1, first_stroke_ms: None };
+        let reply = |blocks| PageReply {
+            id: 1,
+            is_ok: true,
+            error: None,
+            blocks,
+            steps: 1,
+            first_stroke_ms: None,
+            ..PageReply::default()
+        };
         let mixed = Outcome {
             text: String::new(),
             reply: Some(reply(vec![BlockOutcome::Drawn, BlockOutcome::Failed("x".to_owned())])),
@@ -798,7 +1260,13 @@ mod tests {
     }
 
     fn explain_args() -> ExplainArgs {
-        ExplainArgs { topic: "tcp".to_owned(), depth: lesson::Depth::Normal, use_screen: false }
+        ExplainArgs {
+            topic: "tcp".to_owned(),
+            depth: lesson::Depth::Normal,
+            use_screen: false,
+            about: None,
+            parent_title: None,
+        }
     }
 
     fn pending(deadline: Duration) -> (mpsc::Sender<PlanEvent>, PendingRest) {
@@ -837,6 +1305,84 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_lesson_that_came_while_nobody_waited_is_taken_even_past_its_deadline() {
+        // The planner finished while its lesson was parked under a closer look and the old
+        // deadline has passed: what is in the channel is still the answer.
+        let (sender, rest) = pending(Duration::ZERO);
+        sender.send(PlanEvent::Done(Ok("the whole lesson".to_owned()))).expect("send");
+        assert!(matches!(wait_for_rest(rest, &|| false), RestWait::Text(text) if text == "the whole lesson"));
+        // Step 1's report first, then the whole answer, both already queued.
+        let (sender, rest) = pending(Duration::ZERO);
+        sender
+            .send(PlanEvent::Start(lesson::EarlyStart { lesson: sample_lesson(), repairs: vec![] }))
+            .expect("send");
+        sender.send(PlanEvent::Done(Ok("all".to_owned()))).expect("send");
+        assert!(matches!(wait_for_rest(rest, &|| false), RestWait::Text(text) if text == "all"));
+        // A planner that finished with nothing and stopped is reported as stopped, not late.
+        let (sender, rest) = pending(Duration::ZERO);
+        drop(sender);
+        assert!(
+            matches!(wait_for_rest(rest, &|| false), RestWait::Failed(reason) if reason.contains("stopped"))
+        );
+    }
+
+    #[test]
+    fn a_parked_rest_gets_the_time_it_was_parked_back() {
+        let (_sender, rest) = pending(Duration::ZERO);
+        let before = rest.deadline;
+        let rest = rest.unparked(Duration::from_secs(30));
+        assert_eq!(rest.deadline, before + Duration::from_secs(30));
+        assert!(rest.deadline > Instant::now(), "a planner still writing is waited on again");
+        // An absurd span leaves the deadline as it was rather than overflowing.
+        let rest = rest.unparked(Duration::MAX);
+        assert_eq!(rest.deadline, before + Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_busy_board_refuses_the_closer_look_and_only_no_board_starts_a_new_lesson() {
+        use osd_board::state::BoardContents;
+        assert_eq!(closer_look_base(None), Err(BOARD_BUSY.to_owned()));
+        assert!(BOARD_BUSY.contains("unchanged") && BOARD_BUSY.contains("again"));
+        let closed = BoardContents { is_open: false, title: "Old".to_owned(), ..BoardContents::default() };
+        assert_eq!(closer_look_base(Some(closed)), Ok(None));
+        let open = BoardContents { is_open: true, title: "TCP".to_owned(), ..BoardContents::default() };
+        assert_eq!(closer_look_base(Some(open)), Ok(Some("TCP".to_owned())));
+    }
+
+    #[test]
+    fn a_failed_closer_look_step_goes_up_but_a_stop_or_a_top_lesson_ends() {
+        let text = "The board could not add: gone.";
+        assert_eq!(after_failed_step(true, text), AfterFailedStep::GoUp);
+        assert_eq!(after_failed_step(true, osd_board::state::NO_ANSWER), AfterFailedStep::GoUp);
+        assert_eq!(after_failed_step(true, osd_board::state::STOPPED), AfterFailedStep::Forget);
+        assert_eq!(after_failed_step(false, text), AfterFailedStep::Forget);
+        assert_eq!(after_failed_step(false, osd_board::state::STOPPED), AfterFailedStep::Forget);
+    }
+
+    #[test]
+    fn a_step_lands_where_the_page_says_or_where_the_board_side_expects() {
+        let answered = |steps| Outcome {
+            text: String::new(),
+            reply: Some(PageReply { id: 1, is_ok: true, steps, ..PageReply::default() }),
+        };
+        // The model's own steps 2 and 3 came before: lesson step 2 is board step 4.
+        assert_eq!(landed_on(&answered(4), Some(9)), Some(4), "the page's count wins");
+        let slow = Outcome { text: osd_board::state::NO_ANSWER.to_owned(), reply: None };
+        assert_eq!(landed_on(&slow, Some(4)), Some(4));
+        assert_eq!(landed_on(&slow, None), None, "unknown: the lesson guesses the next step");
+        assert_eq!(landed_on(&answered(0), Some(3)), Some(3), "a zero count is no answer");
+        // Carried out: a yes, or no answer in time; not a refusal or a stop.
+        assert!(is_carried_out(&answered(1)));
+        assert!(is_carried_out(&slow));
+        let refused = Outcome {
+            text: "no".to_owned(),
+            reply: Some(PageReply { id: 1, is_ok: false, ..PageReply::default() }),
+        };
+        assert!(!is_carried_out(&refused));
+        assert!(!is_carried_out(&Outcome { text: osd_board::state::STOPPED.to_owned(), reply: None }));
+    }
+
     fn sample_lesson() -> lesson::Lesson {
         lesson::Lesson {
             title: "T".to_owned(),
@@ -844,6 +1390,7 @@ mod tests {
             steps: vec![lesson::Step { say: "One.".to_owned(), blocks: vec![] }],
             pitfalls: vec![],
             questions: vec![],
+            answers: vec![],
         }
     }
 
@@ -869,8 +1416,15 @@ mod tests {
 
     #[test]
     fn a_slow_board_is_still_drawing_but_a_stop_or_a_closed_board_is_not() {
-        let reply =
-            |is_ok, blocks| PageReply { id: 1, is_ok, error: None, blocks, steps: 1, first_stroke_ms: None };
+        let reply = |is_ok, blocks| PageReply {
+            id: 1,
+            is_ok,
+            error: None,
+            blocks,
+            steps: 1,
+            first_stroke_ms: None,
+            ..PageReply::default()
+        };
         let outcome = |text: &str, reply| Outcome { text: text.to_owned(), reply };
         assert_eq!(step_drawing(&outcome("x", Some(reply(true, vec![])))), StepDrawing::Drawn);
         assert_eq!(
