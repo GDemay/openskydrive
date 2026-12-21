@@ -683,18 +683,23 @@ struct Budget {
 }
 
 impl Budget {
+    fn is_timed_out(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
     fn is_spent(&self) -> bool {
-        self.elements == 0 || Instant::now() >= self.deadline
+        self.elements == 0 || self.is_timed_out()
     }
 }
 
 fn read_element(element: &AXUIElement, depth: usize, budget: &mut Budget) -> Element {
     budget.elements = budget.elements.saturating_sub(1);
-    let role = text_attribute(element, "AXRole").unwrap_or_else(|| "AXUnknown".to_owned());
-    // Each read can wait for the app. Once the budget is spent nothing more is asked, and
+    // Each read can wait for the app. Once the deadline passes nothing more is asked, and
     // everything is read before the children so no queries remain when the walk unwinds.
-    let read =
-        |name: &str, budget: &Budget| if budget.is_spent() { None } else { text_attribute(element, name) };
+    let read = |name: &str, budget: &Budget| {
+        if budget.is_timed_out() { None } else { text_attribute(element, name) }
+    };
+    let role = read("AXRole", budget).unwrap_or_else(|| "AXUnknown".to_owned());
     let title = read("AXTitle", budget)
         .filter(|title| !title.trim().is_empty())
         .or_else(|| read("AXDescription", budget));
@@ -703,7 +708,7 @@ fn read_element(element: &AXUIElement, depth: usize, budget: &mut Budget) -> Ele
     // A text field whose subrole could not be read (the app did not answer) may be a
     // password field: its value is left unread too, rather than risk it. Most plain fields
     // have no subrole at all, and that is an answer.
-    let subrole = if budget.is_spent() { Subrole::Unread } else { subrole(element) };
+    let subrole = if budget.is_timed_out() { Subrole::Unread } else { subrole(element) };
     let is_secure = role == "AXSecureTextField"
         || matches!(&subrole, Subrole::Named(name) if name == "AXSecureTextField");
     // A role that was not read either ("AXUnknown") could be a text field too.
@@ -711,7 +716,7 @@ fn read_element(element: &AXUIElement, depth: usize, budget: &mut Budget) -> Ele
         matches!(role.as_str(), "AXTextField" | "AXUnknown") && matches!(subrole, Subrole::Unread);
     let value = if is_secure || is_unanswered { None } else { read("AXValue", budget) };
     let role = if is_secure { "AXSecureTextField".to_owned() } else { role };
-    let frame = if budget.is_spent() { None } else { frame(element) };
+    let frame = if budget.is_timed_out() { None } else { frame(element) };
     let children = if depth >= MAX_DEPTH || budget.is_spent() {
         Vec::new()
     } else {
@@ -870,4 +875,25 @@ fn frame(element: &AXUIElement) -> Option<Frame> {
             && extent.value(AXValueType::CGSize, NonNull::from(&mut size).cast::<c_void>())
     };
     is_read.then_some(Frame { x: origin.x, y: origin.y, width: size.width, height: size.height })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_allows_attributes_on_last_element_before_deadline() {
+        let mut budget = Budget { elements: 1, deadline: Instant::now() + Duration::from_secs(60) };
+        assert!(!budget.is_timed_out());
+        assert!(!budget.is_spent());
+
+        budget.elements = budget.elements.saturating_sub(1);
+        assert!(!budget.is_timed_out());
+        assert!(budget.is_spent());
+
+        let deadline = Instant::now().checked_sub(Duration::from_millis(1)).unwrap_or_else(Instant::now);
+        let expired = Budget { elements: 10, deadline };
+        assert!(expired.is_timed_out());
+        assert!(expired.is_spent());
+    }
 }
