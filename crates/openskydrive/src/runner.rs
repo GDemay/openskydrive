@@ -544,20 +544,16 @@ impl Worker {
             return Ok(());
         }
         if matches!(command, Command::Inspect | Command::Read) {
-            let text = if matches!(command, Command::Read) {
-                read_text(self.geometry)
-            } else {
-                inspect_text(self.geometry)
-            };
-            match text {
-                Ok(text) => {
-                    use std::io::Write;
-                    // A closed stdout only loses this report; the run itself can continue.
-                    let _ = std::io::stdout().lock().write_all(text.as_bytes());
-                }
-                Err(error) => tracing::error!(%error, "reading the window failed"),
-            }
-            return Ok(());
+            return run_window_read(
+                || {
+                    if matches!(command, Command::Read) {
+                        read_text(self.geometry)
+                    } else {
+                        inspect_text(self.geometry)
+                    }
+                },
+                &mut std::io::stdout().lock(),
+            );
         }
         if let Command::OpenAddress(address) = command {
             if self.executor.is_some() {
@@ -663,6 +659,20 @@ impl Worker {
             self.overlay.set_cursor(point);
         }
     }
+}
+
+/// Reads the front window for `inspect` or `read`, writing the report to `out` and turning
+/// any failure into an [`InputError`] so `run` stops and exits non-zero.
+fn run_window_read(
+    read: impl FnOnce() -> anyhow::Result<String>,
+    out: &mut impl std::io::Write,
+) -> Result<(), InputError> {
+    let text = read().map_err(|error| {
+        error.downcast::<InputError>().unwrap_or_else(|error| InputError::Other(error.to_string()))
+    })?;
+    // A closed stdout only loses this report; the run itself can continue.
+    let _ = out.write_all(text.as_bytes());
+    Ok(())
 }
 
 /// A row of keys as single presses, in the order they are pressed: the whole row `times` times.
@@ -953,6 +963,23 @@ mod tests {
                 up_to_milliseconds: 500,
             }]
         );
+    }
+
+    #[test]
+    fn run_window_read_writes_report_and_propagates_errors() {
+        let mut out = Vec::new();
+        assert_eq!(run_window_read(|| Ok("button OK\n".to_owned()), &mut out), Ok(()));
+        assert_eq!(out, b"button OK\n");
+
+        out.clear();
+        let protected =
+            run_window_read(|| Err(InputError::ProtectedApp("1Password".to_owned()).into()), &mut out);
+        assert_eq!(protected, Err(InputError::ProtectedApp("1Password".to_owned())));
+        assert!(out.is_empty());
+
+        let generic = run_window_read(|| Err(anyhow::anyhow!("accessibility denied")), &mut out);
+        assert_eq!(generic, Err(InputError::Other("accessibility denied".to_owned())));
+        assert!(out.is_empty());
     }
 }
 
