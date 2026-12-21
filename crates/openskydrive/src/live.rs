@@ -471,9 +471,12 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     spawn_task_hud(overlay, Arc::clone(&shared));
     let captions = spawn_reply_captions(overlay, f64::from(width), f64::from(height));
 
+    // The cost of the API use since the app started, shown in the menu.
+    let meter = Arc::new(osd_engine::cost::Meter::default());
     let locator = (!options.locator_model.trim().is_empty()).then(|| Locator {
         api_key: api_key.clone(),
         model: options.locator_model.trim().to_owned(),
+        meter: Arc::clone(&meter),
         client: LocateClient::new(),
         is_broken: AtomicBool::new(false),
         refusals: AtomicU32::new(0),
@@ -588,6 +591,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         is_reply_active: false,
         is_reply_interrupted: false,
         captions: Some(captions),
+        meter: Arc::clone(&meter),
     };
     let is_cursor_shown = !conductor.options.no_cursor;
     let should_check_for_update = !conductor.options.no_update_check;
@@ -673,6 +677,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
                 }
             }),
             newer_version,
+            cost: Box::new(move || meter.summary()),
             on_quit: Box::new(move || {
                 IS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
                 menu_cancel.store(true, Ordering::SeqCst);
@@ -1212,6 +1217,8 @@ struct Conductor {
     is_reply_interrupted: bool,
     /// Shows a written reply on the screen for a while; `None` where there is no overlay.
     captions: Option<mpsc::Sender<String>>,
+    /// Where the cost of the API use is added up.
+    meter: Arc<osd_engine::cost::Meter>,
 }
 
 impl Conductor {
@@ -1564,8 +1571,13 @@ impl Conductor {
                     tracing::error!(message, "the service rejected the session");
                     return Ending::Failed(format!("the service rejected the session: {message}"));
                 }
-                // Counted only by the evaluations.
-                EngineEvent::Usage(_) => {}
+                EngineEvent::Usage(usage) => {
+                    self.meter.add(&self.options.model, &osd_engine::cost::Usage::Reply(usage));
+                }
+                EngineEvent::TranscriptionUsage(usage) => {
+                    let model = osd_engine::cost::TRANSCRIPTION_MODEL;
+                    self.meter.add(model, &osd_engine::cost::Usage::Transcription(usage));
+                }
                 EngineEvent::Error(message) => {
                     // The error may be a refused reply, which then never starts.
                     self.shared.is_reply_expected.store(false, Ordering::SeqCst);
@@ -1826,6 +1838,8 @@ fn print_line(speaker: &str, text: &str) {
 struct Locator {
     api_key: osd_engine::realtime::ApiKey,
     model: String,
+    /// Where the cost of each lookup is added up.
+    meter: Arc<osd_engine::cost::Meter>,
     /// Kept for the whole session, so only the first lookup opens a connection.
     client: LocateClient,
     /// Set once the service has refused the model or the key, so it is not asked again.
@@ -2125,8 +2139,13 @@ impl Worker {
         let (sender, receiver) = mpsc::channel();
         let (client, api_key) = (locator.client.clone(), locator.api_key.clone());
         let (model, wanted) = (locator.model.clone(), targets.to_vec());
+        let meter = Arc::clone(&locator.meter);
         std::thread::spawn(move || {
-            let result = client.locate(&api_key, &model, &frame.jpeg, frame.width, frame.height, &wanted);
+            let on_usage = |usage: &osd_engine::cost::TextUsage| {
+                meter.add(&model, &osd_engine::cost::Usage::Text(*usage))
+            };
+            let result =
+                client.locate(&api_key, &model, &frame.jpeg, frame.width, frame.height, &wanted, &on_usage);
             // The receiver is gone when the lookup was abandoned.
             let _ = sender.send(result);
         });

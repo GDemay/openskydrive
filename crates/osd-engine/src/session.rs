@@ -188,8 +188,10 @@ impl Session {
             ServerEvent::SpeechStopped { item_id } => {
                 (Vec::new(), vec![EngineEvent::SpeechStopped { item_id }])
             }
-            ServerEvent::InputTranscript { item_id, text } => {
-                (Vec::new(), vec![EngineEvent::UserText { item_id, text }])
+            ServerEvent::InputTranscript { item_id, text, usage } => {
+                let mut events = vec![EngineEvent::UserText { item_id, text }];
+                events.extend(usage.map(EngineEvent::TranscriptionUsage));
+                (Vec::new(), events)
             }
             ServerEvent::ResponseCreated => {
                 self.is_response_active = true;
@@ -1547,7 +1549,7 @@ mod reply_tests {
         assert_eq!(
             events,
             vec![
-                EngineEvent::Usage(protocol::Usage { input: 120, output: 30 }),
+                EngineEvent::Usage(protocol::Usage { input: 120, output: 30, ..protocol::Usage::default() }),
                 EngineEvent::ResponseDone { status: "completed".to_owned(), is_followup_requested: false },
             ]
         );

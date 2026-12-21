@@ -114,6 +114,7 @@ impl Harness {
             is_reply_active: false,
             is_reply_interrupted: false,
             captions: None,
+            meter: Arc::default(),
         };
         std::thread::spawn(move || {
             let _ = ended.send(conductor.run(signal_queue));

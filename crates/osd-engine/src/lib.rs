@@ -4,6 +4,7 @@
 //! [`session::Session`] holds the protocol logic with no I/O, so it is tested directly.
 //! [`realtime::run`] connects it to the OpenAI Realtime API over a WebSocket.
 
+pub mod cost;
 pub mod instructions;
 pub mod key_check;
 pub mod line_stream;
@@ -154,6 +155,9 @@ pub enum EngineEvent {
     },
     /// The tokens a reply used, just before its [`EngineEvent::ResponseDone`].
     Usage(protocol::Usage),
+    /// The tokens the transcription of the person's words used, just after their
+    /// [`EngineEvent::UserText`].
+    TranscriptionUsage(protocol::TranscriptionUsage),
 }
 
 /// Why a session ended abnormally.
