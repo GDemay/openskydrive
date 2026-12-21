@@ -105,6 +105,12 @@ while IFS=$'\037' read -r id start request done_when fails_if seconds; do
     sleep 3
 
     echo "== $id: $request"
+    # What the page shows before the session starts cannot be its result: a finished game
+    # left open says "Checkmate" already. Such a "done" counts only once it has gone away.
+    is_done_shown_before=false
+    if [ -n "$done_when" ] && [[ "$done_when" != !* ]] && reading | grep -Eq -- "$done_when"; then
+        is_done_shown_before=true
+    fi
     began=$(date +%s)
     "$root/scripts/osd" start --no-audio --no-update-check ${keychain_args[@]+"${keychain_args[@]}"} \
         --say "$request" > "$work/$id.out" 2>&1 &
@@ -127,7 +133,14 @@ while IFS=$'\037' read -r id start request done_when fails_if seconds; do
             header="$(printf '%s\n' "$text" | head -n 1)"
             case "$done_when" in
                 !*) if [[ "$header" == Safari* ]] && ! printf '%s\n' "$header" | grep -Eq -- "${done_when#!}"; then outcome=done; break; fi ;;
-                *) if printf '%s\n' "$text" | grep -Eq -- "$done_when"; then outcome=done; break; fi ;;
+                *)
+                    if ! printf '%s\n' "$text" | grep -Eq -- "$done_when"; then
+                        is_done_shown_before=false
+                    elif ! $is_done_shown_before; then
+                        outcome=done
+                        break
+                    fi
+                    ;;
             esac
         fi
         [ "$elapsed" -ge "$seconds" ] && break

@@ -32,6 +32,15 @@ const CELL_THRESHOLD: u8 = 16;
 /// cursor or a ticking clock stays below this; a new window or dialog does not.
 const CHANGED_SHARE: f64 = 0.015;
 
+/// A picture's raw pixels, as [`PixelLayout`] describes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pixels {
+    /// How the samples are laid out.
+    pub layout: PixelLayout,
+    /// The samples, `layout.bytes_per_row * layout.height` bytes.
+    pub data: Vec<u8>,
+}
+
 /// Layout of raw pixel data, as rows of packed samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PixelLayout {

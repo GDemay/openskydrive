@@ -15,6 +15,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 ctrlc = { version = "3.5.4", features = ["termination"] }
 osd-audio = { version = "0.1.0", path = "../osd-audio" }
 osd-capture = { version = "0.1.0", path = "../osd-capture" }
+osd-chess = { path = "../osd-chess" }
 osd-command = { path = "../osd-command" }
 osd-engine = { version = "0.1.0", path = "../osd-engine" }
 osd-input = { path = "../osd-input" }

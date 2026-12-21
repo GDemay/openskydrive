@@ -1,5 +1,5 @@
-//! The menu-bar item: shows that a session is running and offers Stop, Quit and a switch for
-//! the assistant's cursor. When a newer version is known, a line in the menu says so.
+//! The menu-bar item: shows that a session is running and offers Stop, Quit and switches for
+//! the assistant's cursor and for spoken replies. When a newer version is known, a line in the menu says so.
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -20,6 +20,8 @@ const TASK_TOGGLE_TAG: isize = 2;
 const TASK_STOP_TAG: isize = 3;
 /// Marks the first line of the menu, which tells of the task while one is open.
 const HEADER_TAG: isize = 4;
+/// Marks the switch for spoken replies, whose tick is brought up to date when the menu opens.
+const REPLY_TAG: isize = 5;
 /// The first line of the menu while no task is open.
 const HEADER: &str = "OpenSkyDrive is listening";
 /// Marks the menu line that shows the cost so far.
@@ -62,6 +64,14 @@ pub struct Actions {
     pub is_cursor_shown: Cell<bool>,
     /// Shows or hides the assistant's cursor.
     pub on_cursor_shown: Box<dyn Fn(bool)>,
+    /// Whether replies are spoken (ticked) or written; read each time the menu opens, since
+    /// the model can also switch it.
+    pub is_reply_spoken: Box<dyn Fn() -> bool>,
+    /// Turns spoken replies on (true) or off, so they are written instead.
+    pub on_reply_spoken: Box<dyn Fn(bool)>,
+    /// False when the session has no sound (`--no-audio`): replies are always written, and
+    /// the switch is shown greyed out.
+    pub can_speak: bool,
     /// Stop what the assistant is saying and doing; the session goes on.
     pub on_stop: Box<dyn Fn()>,
     /// End the session and the app.
@@ -113,6 +123,16 @@ define_class!(
             (actions.on_cursor_shown)(is_shown);
         }
 
+        #[unsafe(method(toggleReplySpoken:))]
+        fn toggle_reply_spoken(&self, sender: Option<&AnyObject>) {
+            let actions = self.ivars();
+            let is_spoken = !(actions.is_reply_spoken)();
+            if let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) {
+                item.setState(tick(is_spoken));
+            }
+            (actions.on_reply_spoken)(is_spoken);
+        }
+
         #[unsafe(method(toggleTask:))]
         fn toggle_task(&self, _sender: Option<&AnyObject>) {
             let actions = self.ivars();
@@ -156,6 +176,9 @@ define_class!(
             if let Some(header) = menu.itemWithTag(HEADER_TAG) {
                 let line = (self.ivars().task_line)();
                 header.setTitle(&NSString::from_str(line.as_deref().unwrap_or(HEADER)));
+            }
+            if let Some(item) = menu.itemWithTag(REPLY_TAG) {
+                item.setState(tick((self.ivars().is_reply_spoken)()));
             }
             let shown = (self.ivars().task_shown)();
             self.ivars().task_shown_at_open.set(shown);
@@ -236,6 +259,11 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     let cursor = menu_item(mtm, ns_string!("Show Cursor"), Some(sel!(toggleCursor:)), &target);
     cursor.setState(tick(target.ivars().is_cursor_shown.get()));
     menu.addItem(&cursor);
+    let reply = menu_item(mtm, ns_string!("Speak Replies"), Some(sel!(toggleReplySpoken:)), &target);
+    reply.setTag(REPLY_TAG);
+    reply.setState(tick((target.ivars().is_reply_spoken)()));
+    reply.setEnabled(target.ivars().can_speak);
+    menu.addItem(&reply);
     // Hidden until a newer version is known; see `menu_needs_update`.
     let update = menu_item(mtm, ns_string!(""), Some(sel!(openReleases:)), &target);
     update.setTag(UPDATE_ITEM_TAG);

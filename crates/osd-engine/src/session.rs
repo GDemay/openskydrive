@@ -4,6 +4,7 @@
 use crate::instructions::TOOL_NAME;
 use crate::line_stream::LineStream;
 use crate::protocol::{self, ServerEvent, SessionSettings};
+use crate::reply_mode::{ReplyMode, SharedReplyMode};
 use crate::task_desk::{self, MAX_ARGUMENTS};
 use crate::{EngineEvent, EngineInput};
 use serde_json::Value;
@@ -47,6 +48,8 @@ const MAX_ADDED_ARGUMENTS: usize = 64 * 1024;
 #[derive(Debug)]
 pub struct Session {
     settings: SessionSettings,
+    /// Whether replies are spoken or written; read each time a reply is asked for.
+    reply_mode: SharedReplyMode,
     open_calls: HashMap<String, OpenCall>,
     /// Calls whose commands were handed to the app and whose result has not come back.
     awaiting_results: HashSet<String>,
@@ -78,10 +81,18 @@ impl Session {
             || !self.awaiting_results.is_empty()
     }
 
-    /// Creates the state for a new connection.
+    /// Creates the state for a new connection whose replies are spoken, unless the settings
+    /// ask for text only.
     pub fn new(settings: SessionSettings) -> Self {
+        Self::with_reply_mode(settings, SharedReplyMode::default())
+    }
+
+    /// Creates the state for a new connection whose replies are spoken or written as
+    /// `reply_mode` says when each is asked for. Text-only settings always give text.
+    pub fn with_reply_mode(settings: SessionSettings, reply_mode: SharedReplyMode) -> Self {
         Self {
             settings,
+            reply_mode,
             open_calls: HashMap::new(),
             awaiting_results: HashSet::new(),
             pictures: VecDeque::new(),
@@ -345,7 +356,8 @@ impl Session {
             return Vec::new();
         }
         self.is_reply_requested = true;
-        vec![protocol::response_create()]
+        let mode = if self.settings.is_text_only { ReplyMode::Text } else { self.reply_mode.get() };
+        vec![protocol::response_create(mode)]
     }
 }
 
@@ -371,6 +383,29 @@ mod tests {
 
     fn types(messages: &[Value]) -> Vec<&str> {
         messages.iter().filter_map(|message| message["type"].as_str()).collect()
+    }
+
+    fn modality(messages: &[Value]) -> Option<&str> {
+        let create = messages.iter().find(|message| message["type"] == "response.create")?;
+        create["response"]["output_modalities"][0].as_str()
+    }
+
+    #[test]
+    fn each_reply_follows_the_shared_mode_at_the_moment_it_is_asked_for() {
+        let mode = SharedReplyMode::default();
+        let mut session = Session::with_reply_mode(fresh_session().settings, mode.clone());
+        assert_eq!(modality(&session.outgoing(EngineInput::Reply)), Some("audio"));
+        session.incoming(r#"{"type":"response.created"}"#);
+        session.incoming(r#"{"type":"response.done","response":{"status":"completed"}}"#);
+        mode.set(ReplyMode::Text);
+        assert_eq!(modality(&session.outgoing(EngineInput::Text("hi".to_owned()))), Some("text"));
+    }
+
+    #[test]
+    fn text_only_settings_always_ask_for_text() {
+        let settings = SessionSettings { is_text_only: true, ..fresh_session().settings };
+        let mut session = Session::with_reply_mode(settings, SharedReplyMode::new(ReplyMode::Voice));
+        assert_eq!(modality(&session.outgoing(EngineInput::Reply)), Some("text"));
     }
 
     const CALL_STARTED: &str = r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"i1","call_id":"c1","name":"act"}}"#;

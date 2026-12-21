@@ -2,6 +2,7 @@
 
 use crate::SAMPLE_RATE;
 use crate::instructions::TOOL_NAME;
+use crate::reply_mode::ReplyMode;
 use crate::task_desk::{FINISH_TOOL, PLAN_TOOL, STEP_TOOL};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -79,6 +80,16 @@ pub struct ToolSpec {
 /// How sure speech detection must be before it reports speech, from 0 to 1.
 const SPEECH_THRESHOLD: f64 = 0.65;
 
+/// Most tokens one reply may write, tool calls and speech audio included. It only stops a
+/// reply that rambles on; it must never cut a tool call short. The longest `act` batch in
+/// the session logs is 265 characters (about 80 tokens), and the largest call the tools
+/// allow, a `plan` of 20 steps of 160 characters, is about 900 tokens. Spoken audio costs
+/// tens of tokens a second, and the longest spoken reply logged is about 20 seconds. 2048
+/// leaves room for the largest plan with a spoken sentence, or for a few thousand characters
+/// typed in one batch, while a reply that talks for more than a minute or so is stopped.
+/// The service accepts 1 to 4096.
+pub const MAX_OUTPUT_TOKENS: u32 = 2048;
+
 /// Configures the session: audio formats, turn detection, the `act` tool and the task
 /// functions.
 pub fn session_update(settings: &SessionSettings) -> Value {
@@ -145,6 +156,7 @@ pub fn session_update(settings: &SessionSettings) -> Value {
             "type": "realtime",
             "instructions": settings.instructions,
             "output_modalities": [if settings.is_text_only { "text" } else { "audio" }],
+            "max_output_tokens": MAX_OUTPUT_TOKENS,
             "audio": {
                 "input": {
                     "format": format,
@@ -245,9 +257,10 @@ pub fn delete_item(item_id: &str) -> Value {
     json!({ "type": "conversation.item.delete", "item_id": item_id })
 }
 
-/// Asks the model to reply.
-pub fn response_create() -> Value {
-    json!({ "type": "response.create" })
+/// Asks the model to reply, spoken or written as `mode` says. The service cannot do both in
+/// one reply; a spoken reply still comes with its text.
+pub fn response_create(mode: ReplyMode) -> Value {
+    json!({ "type": "response.create", "response": { "output_modalities": [mode.modality()] } })
 }
 
 /// Stops the reply in progress.
@@ -578,6 +591,32 @@ mod tests {
         assert_eq!(session_update(&settings)["session"]["output_modalities"], serde_json::json!(["text"]));
         let spoken = SessionSettings { is_text_only: false, ..settings };
         assert_eq!(session_update(&spoken)["session"]["output_modalities"], serde_json::json!(["audio"]));
+    }
+
+    #[test]
+    fn each_reply_asks_for_its_own_modality() {
+        assert_eq!(
+            response_create(ReplyMode::Voice),
+            json!({ "type": "response.create", "response": { "output_modalities": ["audio"] } })
+        );
+        assert_eq!(
+            response_create(ReplyMode::Text),
+            json!({ "type": "response.create", "response": { "output_modalities": ["text"] } })
+        );
+    }
+
+    #[test]
+    fn session_update_caps_a_reply_within_what_the_service_accepts() {
+        let settings = SessionSettings {
+            instructions: "x".to_owned(),
+            voice: "marin".to_owned(),
+            tools: Vec::new(),
+            is_text_only: false,
+        };
+        let cap = session_update(&settings)["session"]["max_output_tokens"].as_u64();
+        assert_eq!(cap, Some(u64::from(MAX_OUTPUT_TOKENS)));
+        // Far above the largest tool call (about 900 tokens), and within the service's 1..=4096.
+        assert!((1024..=4096).contains(&MAX_OUTPUT_TOKENS));
     }
 
     #[test]

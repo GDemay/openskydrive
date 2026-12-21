@@ -435,6 +435,8 @@ impl WakeListener {
             // A running task is a conversation still going on, even while it waits between
             // rounds: a quiet spell must not put it to sleep (and so stop it).
             || self.shared.task().is_running()
+            // So is a chess game while the opponent thinks.
+            || self.shared.is_chess_game_going_on()
     }
 
     /// What has to happen under the lock, so no live audio slips in before the audio kept.
