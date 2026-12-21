@@ -1,0 +1,28 @@
+name: Authorship
+
+# Rejects a pull request whose commits name Claude (or another Anthropic address) as an
+# author, committer or co-author. Contributions here are made by people, who answer for
+# what they submit; a tool's co-author line would also list it among the contributors.
+# Only git metadata is read: no code from the pull request is built or run.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  authors:
+    name: No AI co-authors
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Check commit authors and trailers
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: scripts/check-authorship.sh "$BASE_SHA" "$HEAD_SHA"
