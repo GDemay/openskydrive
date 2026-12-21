@@ -8,6 +8,9 @@
 //! the app uses, and is never printed. `--offline` renders hand-written diagrams instead.
 //! `--t3`, offline too, checks pointing (every node of six diagrams found by its centre),
 //! a closer look and the way back up, the quiz, and saving notes with a PDF into `--notes`.
+//! `--t4 --frame JPEG`, offline too, shows the JPEG as a frame step and draws six marks of
+//! each kind on it, checking that every mark drew and timing the first stroke; it also reads
+//! the frame's text with its boxes and checks the instructions for each tutor mode.
 
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
@@ -106,6 +109,8 @@ const OFFLINE: [(&str, &str); 8] = [
 struct Options {
     is_offline: bool,
     is_t3: bool,
+    is_t4: bool,
+    frame: Option<PathBuf>,
     out: PathBuf,
     shots: Option<PathBuf>,
     notes: PathBuf,
@@ -116,6 +121,8 @@ fn main() {
     let mut options = Options {
         is_offline: false,
         is_t3: false,
+        is_t4: false,
+        frame: None,
         out: PathBuf::from("board-eval.txt"),
         shots: None,
         notes: std::env::temp_dir().join("osd-t3-notes"),
@@ -124,6 +131,8 @@ fn main() {
         match argument.as_str() {
             "--offline" => options.is_offline = true,
             "--t3" => options.is_t3 = true,
+            "--t4" => options.is_t4 = true,
+            "--frame" => options.frame = arguments.next().map(PathBuf::from),
             "--notes" => options.notes = arguments.next().map(PathBuf::from).unwrap_or(options.notes),
             "--out" => options.out = arguments.next().map(PathBuf::from).unwrap_or(options.out),
             "--shots" => options.shots = arguments.next().map(PathBuf::from),
@@ -165,7 +174,10 @@ fn run(board: BoardHandle, options: &Options) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(50));
     }
     let load_ms = loading.elapsed().as_secs_f64() * 1000.0;
-    let report = if options.is_t3 {
+    let report = if options.is_t4 {
+        let frame = options.frame.as_deref().ok_or("--t4 needs --frame JPEG")?;
+        t4::run(board, frame, &options.shots)?
+    } else if options.is_t3 {
         t3::run(board, &options.shots, &options.notes)?
     } else if options.is_offline {
         offline(board, options)?
@@ -892,5 +904,220 @@ mod t3 {
             if still == contents { "YES" } else { "NO" }
         );
         Ok(())
+    }
+}
+
+/// The checks for frames with chalk marks and the tutor modes. Offline: no model.
+mod t4 {
+    use osd_board::frame::{self, FramePicture, Mark, MarkKind, parse_marks};
+    use osd_board::page::{BlockOutcome, PageReply};
+    use osd_board::{Block, BoardCall, BoardHandle};
+    use osd_engine::tutor_mode::TutorMode;
+    use serde_json::{Value, json};
+    use std::fmt::Write as _;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    const WAIT: Duration = Duration::from_secs(5);
+    /// Long enough for six marks' strokes to finish drawing.
+    const SETTLE: Duration = Duration::from_millis(3200);
+    const COLOURS: [&str; 5] = ["yellow", "pink", "blue", "green", "white"];
+
+    fn call(board: BoardHandle, call: BoardCall) -> Result<(PageReply, f64), String> {
+        let started = Instant::now();
+        let outcome = board.call(call, WAIT);
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        outcome.reply.map(|reply| (reply, ms)).ok_or(outcome.text)
+    }
+
+    fn shoot(board: BoardHandle, shots: &Option<PathBuf>, name: &str) {
+        let Some(folder) = shots else { return };
+        let _ = std::fs::create_dir_all(folder);
+        std::thread::sleep(SETTLE);
+        if let Err(error) = board.snapshot_png(folder.join(format!("{name}.png")), WAIT) {
+            eprintln!("snapshot {name}: {error}");
+        }
+    }
+
+    /// Six marks of `kind` spread over the frame in a three-by-two grid.
+    fn six(kind: MarkKind) -> Vec<Mark> {
+        let marks: Vec<Value> = (0..6)
+            .map(|index| {
+                let x = 0.12 + 0.3 * f64::from(index % 3);
+                let y = 0.2 + 0.45 * f64::from(index / 3);
+                let color = COLOURS[index as usize % COLOURS.len()];
+                let text = format!("{} {}", kind.word(), index + 1);
+                match kind {
+                    MarkKind::Arrow => json!({"kind": "arrow", "x": x, "y": y, "x2": x + 0.15, "y2": y + 0.18, "text": text, "color": color}),
+                    MarkKind::Circle => json!({"kind": "circle", "x": x + 0.08, "y": y + 0.1, "r": 0.06, "color": color}),
+                    MarkKind::Box => json!({"kind": "box", "x": x, "y": y, "x2": x + 0.18, "y2": y + 0.2, "text": text, "color": color}),
+                    MarkKind::Underline => json!({"kind": "underline", "x": x, "y": y + 0.15, "x2": x + 0.2, "color": color}),
+                    MarkKind::Label => json!({"kind": "label", "x": x, "y": y + 0.1, "text": text, "color": color}),
+                }
+            })
+            .collect();
+        parse_marks(&Value::Array(marks)).unwrap_or_default()
+    }
+
+    pub fn run(board: BoardHandle, frame_path: &Path, shots: &Option<PathBuf>) -> Result<String, String> {
+        let jpeg = std::fs::read(frame_path).map_err(|error| format!("could not read the frame: {error}"))?;
+        let picture = FramePicture::from_jpeg(&jpeg).ok_or("the frame is not a JPEG of a sensible size")?;
+        let mut report = String::from("T4 CHECKS (offline, no model involved)\n\n");
+        let _ = writeln!(report, "Frame: {} bytes", jpeg.len());
+
+        // The text on the frame, with boxes, as `frame` gives it to the model.
+        let read = Instant::now();
+        let lines = osd_capture::macos::recognize_text_lines_at(&jpeg, osd_capture::TextLevel::Accurate)
+            .map_err(|error| format!("the frame's text could not be read: {error}"))?;
+        let read_ms = read.elapsed().as_secs_f64() * 1000.0;
+        let spots = frame::text_spots(lines.iter().filter_map(|line| {
+            let found = line.top_left_box()?;
+            Some((line.text.clone(), [found.x, found.y, found.width, found.height]))
+        }));
+        let _ = writeln!(
+            report,
+            "Text read: {} lines in {read_ms:.0} ms (accurate, includes first load); {} given to the model",
+            lines.len(),
+            spots.len()
+        );
+        let result = frame::frame_result("Step 1 is on the board.", &spots);
+        let _ = writeln!(report, "Result for the model:\n{result}\n");
+
+        // Six marks of each kind, each kind its own frame step on a fresh board.
+        let mut all_drawn = true;
+        let mut first_strokes = Vec::new();
+        let _ = writeln!(report, "Six marks of each kind:");
+        for kind in MarkKind::ALL {
+            let marks = six(kind);
+            if marks.len() != 6 {
+                return Err(format!("the six {} marks did not parse", kind.word()));
+            }
+            let open = BoardCall::Open {
+                title: format!("Frame: {}", kind.word()),
+                blocks: vec![Block::Frame { picture: picture.clone(), marks }],
+            };
+            let (reply, round_trip) = call(board, open)?;
+            let drawn = reply.marks.iter().filter(|outcome| **outcome == BlockOutcome::Drawn).count();
+            let is_ok =
+                reply.is_ok && reply.blocks == [BlockOutcome::Drawn] && drawn == 6 && reply.marks.len() == 6;
+            all_drawn &= is_ok;
+            if let Some(ms) = reply.first_stroke_ms {
+                first_strokes.push(ms);
+            }
+            let failures: Vec<String> = reply
+                .marks
+                .iter()
+                .enumerate()
+                .filter_map(|(index, outcome)| match outcome {
+                    BlockOutcome::Drawn => None,
+                    other => Some(format!("mark {}: {other:?}", index + 1)),
+                })
+                .collect();
+            let _ = writeln!(
+                report,
+                "  {:<9} {}/6 drawn, first stroke {}, round trip {round_trip:.0} ms{}{}",
+                kind.word(),
+                drawn,
+                reply.first_stroke_ms.map_or_else(|| "n/a".to_owned(), |ms| format!("{ms:.0} ms")),
+                if is_ok { "" } else { "  FAILED" },
+                if failures.is_empty() { String::new() } else { format!(" ({})", failures.join("; ")) },
+            );
+            shoot(board, shots, &format!("t4-{}", kind.word()));
+        }
+
+        // Pointing at the frame's own text: a circle round the first line, a box round the
+        // second, an underline under the third, then more marks onto the same frame.
+        let pointed: Vec<Value> = spots
+            .iter()
+            .take(3)
+            .enumerate()
+            .map(|(index, spot)| {
+                let [x, y, width, height] = spot.bounds;
+                match index {
+                    0 => json!({"kind": "circle", "x": x + width / 2.0, "y": y + height / 2.0, "r": (width / 2.0 + 0.01).clamp(0.01, 0.5), "color": "pink"}),
+                    1 => json!({"kind": "box", "x": (x - 0.005).max(0.0), "y": (y - 0.005).max(0.0), "x2": (x + width + 0.005).min(1.0), "y2": (y + height + 0.005).min(1.0), "color": "blue"}),
+                    _ => json!({"kind": "underline", "x": x, "y": (y + height + 0.004).min(1.0), "x2": (x + width).min(1.0), "color": "green"}),
+                }
+            })
+            .collect();
+        let pointed =
+            parse_marks(&Value::Array(pointed)).map_err(|error| format!("pointing marks: {error}"))?;
+        let count = pointed.len();
+        let (reply, _) = call(
+            board,
+            BoardCall::Open {
+                title: "Frame: pointing at its text".to_owned(),
+                blocks: vec![Block::Frame { picture: picture.clone(), marks: pointed }],
+            },
+        )?;
+        let pointing_ok =
+            reply.marks.len() == count && reply.marks.iter().all(|outcome| *outcome == BlockOutcome::Drawn);
+        let more = parse_marks(&json!([
+            {"kind": "arrow", "x": 0.15, "y": 0.62, "x2": 0.19, "y2": 0.5, "text": "the inputs", "color": "yellow"},
+            {"kind": "label", "x": 0.5, "y": 0.95, "text": "<b>not markup</b>", "color": "white"},
+        ]))
+        .map_err(|error| format!("more marks: {error}"))?;
+        let (onto, onto_ms) = call(board, BoardCall::Mark { marks: more })?;
+        let onto_ok = onto.is_ok
+            && onto.marks.len() == 2
+            && onto.marks.iter().all(|outcome| *outcome == BlockOutcome::Drawn);
+        let _ = writeln!(
+            report,
+            "\nPointing at the first {count} text lines: {}; two more marks onto the same frame: {} ({onto_ms:.0} ms round trip, first stroke {})",
+            if pointing_ok { "all drawn" } else { "FAILED" },
+            if onto_ok { "drawn" } else { "FAILED" },
+            onto.first_stroke_ms.map_or_else(|| "n/a".to_owned(), |ms| format!("{ms:.0} ms")),
+        );
+        shoot(board, shots, "t4-pointing");
+
+        // Refusals: what the model could send wrong never reaches the page.
+        let refusals = [
+            json!([{"kind": "circle", "x": 1.5, "y": 0.5, "r": 0.1}]),
+            json!([{"kind": "label", "x": 0.5, "y": 0.5, "text": "x".repeat(61)}]),
+            json!([{"kind": "box", "x": 0.1, "y": 0.1, "x2": 0.4, "y2": 0.4, "color": "red"}]),
+            json!([{"kind": "arrow", "x": 0.1, "y": 0.1}]),
+            json!(vec![json!({"kind": "label", "x": 0.5, "y": 0.5, "text": "a"}); 13]),
+        ];
+        let refused = refusals.iter().filter(|marks| parse_marks(marks).is_err()).count();
+        let _ = writeln!(report, "Bad marks refused before the page: {refused}/{}", refusals.len());
+
+        // The instructions each tutor mode gives.
+        let notes: Vec<String> =
+            TutorMode::ALL.into_iter().map(osd_engine::instructions::tutor_note).collect();
+        let are_distinct = notes[0] != notes[1] && notes[1] != notes[2] && notes[0] != notes[2];
+        let says = [
+            notes[0].contains("do not call `explain`"),
+            notes[1].contains("offer in one short sentence") && notes[1].contains("only if they agree"),
+            notes[2].contains("call `explain` straight away"),
+        ];
+        let modes_ok = are_distinct && says.iter().all(|ok| *ok);
+        let _ = writeln!(
+            report,
+            "\nTutor mode instructions: {}",
+            if modes_ok { "each mode says its own thing" } else { "FAILED" }
+        );
+        for (mode, note) in TutorMode::ALL.into_iter().zip(&notes) {
+            let _ = writeln!(report, "  {}: {}", mode.word(), note.trim().replace('\n', " | "));
+        }
+
+        first_strokes.sort_by(f64::total_cmp);
+        let median = first_strokes.get(first_strokes.len() / 2).copied();
+        let _ = writeln!(
+            report,
+            "\nSUMMARY: marks all drawn {}, pointing {}, onto {}, refusals {refused}/{}, modes {}; first stroke median {} (min {}, max {})",
+            all_drawn,
+            pointing_ok,
+            onto_ok,
+            refusals.len(),
+            modes_ok,
+            median.map_or_else(|| "n/a".to_owned(), |ms| format!("{ms:.0} ms")),
+            first_strokes.first().map_or_else(|| "n/a".to_owned(), |ms| format!("{ms:.0} ms")),
+            first_strokes.last().map_or_else(|| "n/a".to_owned(), |ms| format!("{ms:.0} ms")),
+        );
+        if !(all_drawn && pointing_ok && onto_ok && refused == refusals.len() && modes_ok) {
+            eprintln!("{report}");
+            return Err("a T4 check failed".to_owned());
+        }
+        Ok(report)
     }
 }

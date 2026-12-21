@@ -4,6 +4,7 @@
 //! fields, fields that do not belong to the action, empty or oversized text and control
 //! characters are refused with a short reason the model can act on.
 
+use crate::frame::{FramePicture, Mark};
 use serde_json::{Map, Value, json};
 
 /// The name the model calls the tool by.
@@ -66,6 +67,14 @@ pub enum Block {
         /// The words.
         text: String,
     },
+    /// The paused frame shown large, with chalk marks on it. Made by the app from its own
+    /// capture for a `frame` call; never read from a model's block.
+    Frame {
+        /// The picture.
+        picture: FramePicture,
+        /// The marks drawn on it, in order.
+        marks: Vec<Mark>,
+    },
 }
 
 impl Block {
@@ -78,6 +87,7 @@ impl Block {
             Self::Bullets { .. } => "bullets",
             Self::Text { .. } => "text",
             Self::Note { .. } => "note",
+            Self::Frame { .. } => "frame",
         }
     }
 
@@ -90,6 +100,7 @@ impl Block {
             Self::Bullets { .. } => "list",
             Self::Text { .. } => "text",
             Self::Note { .. } => "note",
+            Self::Frame { .. } => "frame",
         }
     }
 }
@@ -151,6 +162,11 @@ pub enum BoardCall {
         /// The short model answer, once it is to be shown.
         answer: Option<String>,
     },
+    /// Draws more marks onto the frame that is the board's last step.
+    Mark {
+        /// The marks, in order.
+        marks: Vec<Mark>,
+    },
     /// Lays the whole board out below the visible page for a PDF, or takes that copy away.
     Sheet {
         /// True to lay it out, false to take it away.
@@ -173,6 +189,7 @@ impl BoardCall {
             Self::Drill { .. } => "drill",
             Self::Up => "up",
             Self::Quiz { .. } => "quiz",
+            Self::Mark { .. } => "marks",
             Self::Sheet { .. } => "sheet",
         }
     }
@@ -195,7 +212,7 @@ pub enum Request {
     /// spoken line comes back, so the model never writes the blocks itself.
     Next,
     /// Puts the board away, as [`BoardCall::Close`]; with `resume_video`, the video that
-    /// `explain` paused is played again.
+    /// `explain` or `frame` paused is played again.
     Close {
         /// True when the paused video should play on.
         resume_video: bool,
@@ -214,21 +231,32 @@ pub enum Request {
     },
     /// Saves the lesson (with its closer looks) as notes and a PDF of the board.
     Save,
+    /// Shows the paused frame (or the front window) large on the board with chalk marks on
+    /// it, or draws the marks onto the frame already there.
+    Frame {
+        /// The board's title, used when the board is not open yet.
+        title: Option<String>,
+        /// The marks, in order; none just shows the frame.
+        marks: Vec<Mark>,
+    },
 }
 
 /// The tool's description and the JSON schema of its arguments, as offered to the model.
-/// `with_lessons` adds `next` and `resume_video`, which only mean something when the
-/// `explain` tool is offered too.
+/// `with_lessons` adds `next`, `again`, `quiz`, `up` and `answer_shown`, which only mean
+/// something when the `explain` tool is offered too.
 pub fn spec(with_lessons: bool) -> (String, Value) {
     let mut description = "A chalkboard shown over the screen for teaching; only the person sees it. \
         `open` it with a title (and optionally the first step's blocks), then `add` one small step \
         at a time while you talk about it. `focus` highlights an earlier step by number, `back` \
         takes the last step off, `clear` empties the board, `close` puts it away. `point` says which \
         part of the board is under the person's mouse pointer and circles it; `save` keeps the board \
-        as notes and a PDF in their Documents folder. Each result says what was drawn, or why a \
+        as notes and a PDF in their Documents folder. `frame` shows the paused video frame (or the front \
+        window) large as a step and draws `marks` on it; a `frame` right after another draws onto the \
+        same frame. Before a fresh frame it skips a YouTube ad and pauses a playing video itself; `close` \
+        with `resume_video: true` plays that video again. Each result says what was drawn, or why a \
         diagram did not parse."
         .to_owned();
-    let mut actions = vec!["open", "add", "focus", "back", "clear", "close", "point", "save"];
+    let mut actions = vec!["open", "add", "focus", "back", "clear", "close", "point", "save", "frame"];
     if with_lessons {
         description.push_str(
             " After `explain`, `next` draws the planned lesson's next step and gives the line to say: \
@@ -245,7 +273,7 @@ pub fn spec(with_lessons: bool) -> (String, Value) {
         "type": "object",
         "properties": {
             "action": { "type": "string", "enum": actions },
-            "title": { "type": "string", "description": "For open: a short title." },
+            "title": { "type": "string", "description": "For open (or frame, when the board is closed): a short title." },
             "blocks": {
                 "type": "array",
                 "description": "For add (or open): the blocks of one step, drawn top to bottom. One or two is best.",
@@ -265,15 +293,16 @@ pub fn spec(with_lessons: bool) -> (String, Value) {
                 },
             },
             "step": { "type": "integer", "minimum": 1, "description": "For focus: the step number." },
+            "marks": crate::frame::marks_schema(),
+            "resume_video": {
+                "type": "boolean",
+                "description": "For close: play the video that frame (or explain) paused.",
+            },
         },
         "required": ["action"],
         "additionalProperties": false,
     });
     if with_lessons {
-        parameters["properties"]["resume_video"] = json!({
-            "type": "boolean",
-            "description": "For close: play the video that explain paused.",
-        });
         parameters["properties"]["answer_shown"] = json!({
             "type": "boolean",
             "description": "For quiz: reveal the current question's short answer instead of the next question.",
@@ -308,6 +337,18 @@ pub fn parse_request(arguments: &str) -> Result<Request, String> {
             };
             only_keys(&object, &["action"], "quiz")?;
             Ok(Request::Quiz { answer_shown })
+        }
+        Some("frame") => {
+            only_keys(&object, &["action", "title", "marks"], "frame")?;
+            let title = match object.get("title") {
+                None => None,
+                Some(_) => Some(text_field(&object, "title", MAX_TITLE_CHARS, false)?),
+            };
+            let marks = match object.get("marks") {
+                None => Vec::new(),
+                Some(marks) => crate::frame::parse_marks(marks)?,
+            };
+            Ok(Request::Frame { title, marks })
         }
         Some("close") => {
             let resume_video = match object.remove("resume_video") {
@@ -523,12 +564,18 @@ mod tests {
     fn the_spec_names_every_action_and_block_type() {
         let (description, parameters) = spec(false);
         assert!(description.contains("`open`") && description.contains("`close`"));
-        assert!(!description.contains("`next`") && parameters["properties"].get("resume_video").is_none());
+        assert!(!description.contains("`next`"));
+        // `frame` pauses a video in any session, so `close` can always play it again.
+        assert_eq!(parameters["properties"]["resume_video"]["type"], "boolean");
+        assert!(
+            description.contains("pauses a playing video itself") && description.contains("resume_video")
+        );
         assert_eq!(
             parameters["properties"]["action"]["enum"],
-            json!(["open", "add", "focus", "back", "clear", "close", "point", "save"])
+            json!(["open", "add", "focus", "back", "clear", "close", "point", "save", "frame"])
         );
         assert!(parameters["properties"].get("answer_shown").is_none());
+        assert_eq!(parameters["properties"]["marks"]["maxItems"], crate::frame::MAX_MARKS);
         assert_eq!(
             parameters["properties"]["blocks"]["items"]["properties"]["type"]["enum"],
             json!(["mermaid", "math", "code", "bullets", "text", "note"])
@@ -659,8 +706,8 @@ mod tests {
         assert_eq!(
             parameters["properties"]["action"]["enum"],
             json!([
-                "open", "add", "focus", "back", "clear", "close", "point", "save", "next", "again", "quiz",
-                "up"
+                "open", "add", "focus", "back", "clear", "close", "point", "save", "frame", "next", "again",
+                "quiz", "up"
             ])
         );
         assert_eq!(parameters["properties"]["resume_video"]["type"], "boolean");
@@ -696,11 +743,37 @@ mod tests {
             }
         }
         // The app's own page actions are never something the model may send.
-        for action in ["hit", "nodes", "drill", "sheet"] {
+        for action in ["hit", "nodes", "drill", "sheet", "marks"] {
             let arguments = format!(r#"{{"action":"{action}"}}"#);
             assert!(parse_request(&arguments).is_err_and(|e| e.contains("unknown action")), "{action}");
         }
         assert!(parse_call(r#"{"action":"quiz"}"#).is_err() && parse_call(r#"{"action":"up"}"#).is_err());
+    }
+
+    #[test]
+    fn a_frame_request_takes_an_optional_title_and_checked_marks() {
+        assert_eq!(parse_request(r#"{"action":"frame"}"#), Ok(Request::Frame { title: None, marks: vec![] }));
+        let request = parse_request(
+            r#"{"action":"frame","title":" The slide ","marks":[{"kind":"circle","x":0.5,"y":0.4,"r":0.05}]}"#,
+        );
+        let Ok(Request::Frame { title, marks }) = request else { panic!("{request:?}") };
+        assert_eq!(title.as_deref(), Some("The slide"));
+        assert_eq!(marks.len(), 1);
+        for (arguments, reason) in [
+            (r#"{"action":"frame","blocks":[]}"#, "`blocks` does not belong in frame"),
+            (r#"{"action":"frame","src":"data:image/png;base64,AA=="}"#, "`src` does not belong in frame"),
+            (r#"{"action":"frame","marks":{}}"#, "must be a list"),
+            (r#"{"action":"frame","marks":[{"kind":"box","x":2,"y":0,"x2":0.5,"y2":0.5}]}"#, "mark 1: `x`"),
+            (r#"{"action":"frame","title":""}"#, "`title` is empty"),
+        ] {
+            match parse_request(arguments) {
+                Err(error) => assert!(error.contains(reason), "{arguments}: {error}"),
+                Ok(request) => panic!("{arguments} was accepted as {request:?}"),
+            }
+        }
+        // A frame block is the app's own: the model cannot send one in a step.
+        let block = r#"{"action":"add","blocks":[{"type":"frame","src":"data:image/jpeg;base64,AA=="}]}"#;
+        assert!(parse_call(block).is_err_and(|e| e.contains("unknown block type `frame`")));
     }
 
     #[test]
@@ -1102,5 +1175,40 @@ mod edge_cases {
         let nouns: Vec<_> = blocks.iter().map(Block::noun).collect();
         assert_eq!(nouns, ["diagram", "formula", "code", "list", "text", "note"]);
         assert!(BoardCall::Close.blocks().is_empty() && BoardCall::Focus { step: 1 }.blocks().is_empty());
+    }
+
+    #[test]
+    fn a_frame_block_is_refused_in_every_model_step_however_it_is_written() {
+        let picture = "data:image/jpeg;base64,/9j/4AAQ";
+        for arguments in [
+            format!(r#"{{"action":"add","blocks":[{{"type":"frame","src":"{picture}"}}]}}"#),
+            r#"{"action":"add","blocks":[{"type":"frame"}]}"#.to_owned(),
+            r#"{"action":"add","blocks":[{"type":"frame","marks":[{"kind":"label","x":0.5,"y":0.5,"text":"a"}]}]}"#
+                .to_owned(),
+            r#"{"action":"open","title":"T","blocks":[{"type":"frame"}]}"#.to_owned(),
+            r#"{"action":"add","blocks":[{"type":"text","text":"ok"},{"type":"frame"}]}"#.to_owned(),
+            r#"{"action":"add","blocks":[{"type":"Frame"}]}"#.to_owned(),
+        ] {
+            let error = parse_call(&arguments).expect_err(&arguments);
+            assert!(error.contains("unknown block type"), "{arguments}: {error}");
+            assert!(!error.contains(picture), "the picture is not echoed back: {error}");
+        }
+    }
+
+    #[test]
+    fn a_frame_call_takes_only_a_title_and_marks() {
+        for (arguments, reason) in [
+            (r#"{"action":"frame","step":2}"#, "`step` does not belong in frame"),
+            (r#"{"action":"frame","resume_video":true}"#, "does not belong in frame"),
+            (r#"{"action":"frame","marks":null}"#, "must be a list"),
+            (r#"{"action":"frame","marks":[{"kind":"star","x":0,"y":0}]}"#, "mark 1: unknown kind"),
+            (r#"{"action":"frame","title":5}"#, "title"),
+        ] {
+            let error = parse_request(arguments).expect_err(arguments);
+            assert!(error.contains(reason), "{arguments}: {error}");
+        }
+        let thirteen = vec![r#"{"kind":"label","x":0.5,"y":0.5,"text":"a"}"#; 13].join(",");
+        let call = format!(r#"{{"action":"frame","marks":[{thirteen}]}}"#);
+        assert!(parse_request(&call).is_err_and(|e| e.contains("at most 12 marks")));
     }
 }

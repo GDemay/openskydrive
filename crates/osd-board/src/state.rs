@@ -1,6 +1,7 @@
 //! What the board holds, the checks a call must pass before it reaches the page, and the
 //! short results the model gets back.
 
+use crate::frame::MAX_MARKS_ON_FRAME;
 use crate::page::{BlockOutcome, PageReply};
 use crate::tool::{Block, BoardCall};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,6 +69,13 @@ impl BoardState {
                 count => format!("There is no step {step}: the board has steps 1 to {count}."),
             }),
             BoardCall::Back if self.steps == 0 => Err("The board has no steps to take back.".to_owned()),
+            BoardCall::Mark { marks } => match self.contents.last().and_then(|step| frame_marks(step)) {
+                None => Err("The last step is not a frame: call `frame` to show it first.".to_owned()),
+                Some(held) if held + marks.len() > MAX_MARKS_ON_FRAME => Err(format!(
+                    "The frame already holds {held} marks (at most {MAX_MARKS_ON_FRAME}): show it again with `back` and `frame`."
+                )),
+                Some(_) => Ok(()),
+            },
             _ => Ok(()),
         }
     }
@@ -110,6 +118,15 @@ impl BoardState {
                 self.contents.clear();
             }
             BoardCall::Close => *self = Self::default(),
+            BoardCall::Mark { marks } => {
+                if let Some(Block::Frame { marks: held, .. }) = self
+                    .contents
+                    .last_mut()
+                    .and_then(|step| step.iter_mut().find(|block| matches!(block, Block::Frame { .. })))
+                {
+                    held.extend(marks.iter().cloned());
+                }
+            }
             BoardCall::Drill { title, .. } => {
                 *self = Self { is_open: true, title: title.clone(), ..Self::default() };
             }
@@ -140,6 +157,23 @@ impl BoardState {
         self.contents.truncate(self.steps);
         if !call.blocks().is_empty() {
             self.has_refused_diagram = is_refused(reply);
+        }
+        // `expect` counted the call's marks as held before the page drew them; keep only
+        // those it drew, so the mark limit and the saved notes match what is on the frame.
+        match call {
+            BoardCall::Mark { marks } => {
+                if let Some(step) = self.contents.last_mut() {
+                    keep_drawn_marks(step, marks.len(), reply);
+                }
+            }
+            _ if !call.blocks().is_empty() => {
+                if let Some(step) = self.contents.last_mut().filter(|step| step.as_slice() == call.blocks())
+                    && let Some(sent) = frame_marks(step)
+                {
+                    keep_drawn_marks(step, sent, reply);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -330,6 +364,31 @@ pub const STOPPED: &str = "Not drawn: the person stopped.";
 /// may still be drawing it.
 pub const NO_ANSWER: &str = "The board did not answer in time; it may still be drawing.";
 
+/// How many marks the frame in `step` holds, or `None` when the step shows no frame.
+fn frame_marks(step: &[Block]) -> Option<usize> {
+    step.iter().find_map(|block| match block {
+        Block::Frame { marks, .. } => Some(marks.len()),
+        _ => None,
+    })
+}
+
+/// Keeps, of the last `sent` marks on the frame in `step`, only those `reply` says were
+/// drawn: none when the page refused the call, and none past the outcomes it gave.
+fn keep_drawn_marks(step: &mut [Block], sent: usize, reply: &PageReply) {
+    let Some(Block::Frame { marks, .. }) = step.iter_mut().find(|block| matches!(block, Block::Frame { .. }))
+    else {
+        return;
+    };
+    let first_sent = marks.len().saturating_sub(sent);
+    let mut index = 0;
+    marks.retain(|_| {
+        let is_kept = index < first_sent
+            || (reply.is_ok && matches!(reply.marks.get(index - first_sent), Some(BlockOutcome::Drawn)));
+        index += 1;
+        is_kept
+    });
+}
+
 fn full() -> String {
     format!("The board is full ({MAX_STEPS} steps): `clear` it or `close` it first.")
 }
@@ -387,6 +446,9 @@ pub fn describe(call: &BoardCall, reply: &PageReply) -> String {
         BoardCall::Quiz { number, .. } => format!("The answer to question {number} is on the board."),
         BoardCall::Sheet { is_on: true } => "The board is laid out for a PDF.".to_owned(),
         BoardCall::Sheet { is_on: false } => "The copy laid out for a PDF is gone.".to_owned(),
+        BoardCall::Mark { marks } => {
+            format!("On the frame: {}", crate::frame::describe_marks(marks.len(), &reply.marks))
+        }
     }
 }
 
@@ -394,6 +456,14 @@ fn describe_step(call: &BoardCall, reply: &PageReply) -> String {
     let blocks = call.blocks();
     let name =
         |index: usize| format!("{} {}", blocks.get(index).map_or("block", |block| block.noun()), index + 1);
+    let frame_failure =
+        blocks.iter().zip(&reply.blocks).find_map(|(block, outcome)| match (block, outcome) {
+            (Block::Frame { .. }, BlockOutcome::Failed(error)) => Some(error),
+            _ => None,
+        });
+    if let Some(error) = frame_failure {
+        return format!("Step not added: the frame could not be shown ({error}).");
+    }
     if is_refused(reply) {
         let reasons: Vec<String> = reply
             .blocks
@@ -410,6 +480,12 @@ fn describe_step(call: &BoardCall, reply: &PageReply) -> String {
         );
     }
     let mut text = format!("Step {} is on the board.", reply.steps);
+    if let Some(Block::Frame { marks, .. }) = blocks.iter().find(|block| matches!(block, Block::Frame { .. }))
+        && !marks.is_empty()
+    {
+        text.push_str(" It shows the frame. ");
+        text.push_str(&crate::frame::describe_marks(marks.len(), &reply.marks));
+    }
     for (index, outcome) in reply.blocks.iter().enumerate() {
         if let BlockOutcome::FellBack(error) = outcome {
             let shown_as = match blocks.get(index) {
@@ -1031,5 +1107,219 @@ mod edge_cases {
         state.expect(&BoardCall::Nodes);
         state.expect(&BoardCall::Hit { x: 0, y: 0 });
         state == before
+    }
+}
+
+#[cfg(test)]
+mod frame_steps {
+    use super::*;
+    use crate::frame::{FramePicture, Mark, parse_marks};
+    use serde_json::json;
+
+    fn marks(count: usize) -> Vec<Mark> {
+        parse_marks(&json!(vec![json!({"kind": "label", "x": 0.5, "y": 0.5, "text": "here"}); count]))
+            .expect("marks")
+    }
+
+    fn frame_step(count: usize) -> BoardCall {
+        let picture = FramePicture::from_jpeg(&[0xff, 0xd8, 0xff, 0]).expect("a picture");
+        BoardCall::Add { blocks: vec![Block::Frame { picture, marks: marks(count) }] }
+    }
+
+    fn opened() -> BoardState {
+        let mut state = BoardState::default();
+        state.expect(&BoardCall::Open { title: "T".to_owned(), blocks: vec![] });
+        state
+    }
+
+    #[test]
+    fn marks_go_only_onto_a_frame_that_is_the_last_step() {
+        let mut state = opened();
+        let more = BoardCall::Mark { marks: marks(2) };
+        assert!(state.check(&more).is_err_and(|e| e.contains("not a frame")));
+        state.expect(&frame_step(1));
+        assert_eq!(state.check(&more), Ok(()));
+        state.expect(&more);
+        let Some(Block::Frame { marks: held, .. }) = state.contents()[0].first() else { panic!("no frame") };
+        assert_eq!(held.len(), 3);
+        state.expect(&BoardCall::Add { blocks: vec![Block::Text { text: "x".to_owned() }] });
+        assert!(state.check(&more).is_err_and(|e| e.contains("not a frame")));
+    }
+
+    #[test]
+    fn a_frame_holds_a_bounded_number_of_marks() {
+        let mut state = opened();
+        state.expect(&frame_step(crate::frame::MAX_MARKS));
+        state.expect(&BoardCall::Mark { marks: marks(crate::frame::MAX_MARKS) });
+        assert_eq!(state.check(&BoardCall::Mark { marks: marks(crate::frame::MAX_MARKS) }), Ok(()));
+        state.expect(&BoardCall::Mark { marks: marks(crate::frame::MAX_MARKS) });
+        assert!(state.check(&BoardCall::Mark { marks: marks(1) }).is_err_and(|e| e.contains("at most 36")));
+    }
+
+    #[test]
+    fn results_name_the_frame_and_its_marks() {
+        let drawn = PageReply {
+            steps: 2,
+            is_ok: true,
+            blocks: vec![BlockOutcome::Drawn],
+            marks: vec![BlockOutcome::Drawn, BlockOutcome::Failed("no size".to_owned())],
+            ..PageReply::default()
+        };
+        let text = describe(&frame_step(2), &drawn);
+        assert!(text.starts_with("Step 2 is on the board. It shows the frame."), "{text}");
+        assert!(text.contains("1 mark is drawn. mark 2 was not drawn (no size)."), "{text}");
+        let failed = PageReply {
+            steps: 1,
+            blocks: vec![BlockOutcome::Failed("the frame has no size".to_owned())],
+            ..PageReply::default()
+        };
+        assert_eq!(
+            describe(&frame_step(0), &failed),
+            "Step not added: the frame could not be shown (the frame has no size)."
+        );
+        let onto = PageReply { is_ok: true, marks: vec![BlockOutcome::Drawn], ..PageReply::default() };
+        assert_eq!(describe(&BoardCall::Mark { marks: marks(1) }, &onto), "On the frame: 1 mark is drawn.");
+    }
+
+    #[test]
+    fn the_frame_mark_limit_counts_what_is_held_across_calls() {
+        let limit = crate::frame::MAX_MARKS_ON_FRAME;
+        let mut state = opened();
+        state.expect(&frame_step(crate::frame::MAX_MARKS));
+        state.expect(&BoardCall::Mark { marks: marks(crate::frame::MAX_MARKS) });
+        // 24 held: 12 more fit exactly, 13 do not.
+        assert_eq!(state.check(&BoardCall::Mark { marks: marks(limit - 24) }), Ok(()));
+        let thirteen: Vec<Mark> = marks(12).into_iter().chain(marks(1)).collect();
+        let error = state.check(&BoardCall::Mark { marks: thirteen }).expect_err("over");
+        assert!(error.contains("already holds 24 marks") && error.contains("`back` and `frame`"));
+        // An empty call is never over the limit and a fresh frame starts at zero.
+        assert_eq!(state.check(&BoardCall::Mark { marks: vec![] }), Ok(()));
+        state.expect(&BoardCall::Back);
+        state.expect(&frame_step(0));
+        assert_eq!(state.check(&BoardCall::Mark { marks: marks(crate::frame::MAX_MARKS) }), Ok(()));
+    }
+
+    fn labelled(labels: &[&str]) -> Vec<Mark> {
+        let marks: Vec<serde_json::Value> =
+            labels.iter().map(|text| json!({"kind": "label", "x": 0.5, "y": 0.5, "text": text})).collect();
+        parse_marks(&json!(marks)).expect("marks")
+    }
+
+    fn held_labels(state: &BoardState) -> Vec<String> {
+        state
+            .contents()
+            .last()
+            .and_then(|step| {
+                step.iter().find_map(|block| match block {
+                    Block::Frame { marks, .. } => {
+                        Some(marks.iter().filter_map(|mark| mark.text.clone()).collect())
+                    }
+                    _ => None,
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    fn failed(reason: &str) -> BlockOutcome {
+        BlockOutcome::Failed(reason.to_owned())
+    }
+
+    #[test]
+    fn only_drawn_marks_stay_on_the_frame_and_in_its_notes() {
+        let mut state = opened();
+        let picture = FramePicture::from_jpeg(&[0xff, 0xd8, 0xff, 0]).expect("a picture");
+        let step =
+            BoardCall::Add { blocks: vec![Block::Frame { picture, marks: labelled(&["a", "b", "c"]) }] };
+        state.expect(&step);
+        let answer = PageReply {
+            steps: 1,
+            is_ok: true,
+            blocks: vec![BlockOutcome::Drawn],
+            marks: vec![
+                BlockOutcome::Drawn,
+                failed("off the frame"),
+                BlockOutcome::FellBack("odd".to_owned()),
+            ],
+            ..PageReply::default()
+        };
+        state.record(&step, &answer);
+        assert_eq!(held_labels(&state), ["a"]);
+
+        let more = BoardCall::Mark { marks: labelled(&["d", "e", "f"]) };
+        state.expect(&more);
+        assert_eq!(held_labels(&state), ["a", "d", "e", "f"], "counted while the page draws");
+        // The page gave outcomes for two marks only: the third is not known to be drawn.
+        let onto = PageReply {
+            is_ok: true,
+            marks: vec![failed("no size"), BlockOutcome::Drawn],
+            steps: 1,
+            ..PageReply::default()
+        };
+        state.record(&more, &onto);
+        assert_eq!(held_labels(&state), ["a", "e"]);
+
+        let refused = BoardCall::Mark { marks: labelled(&["g"]) };
+        state.expect(&refused);
+        let error =
+            PageReply { is_ok: false, error: Some("boom".to_owned()), steps: 1, ..PageReply::default() };
+        state.record(&refused, &error);
+        assert_eq!(held_labels(&state), ["a", "e"]);
+        let notes = crate::notes::notes_of(None, "T", state.contents(), vec![]);
+        let Some(Block::Frame { marks, .. }) = notes.steps[0].blocks.first() else { panic!("no frame") };
+        assert_eq!(marks.iter().filter_map(|mark| mark.text.as_deref()).collect::<Vec<_>>(), ["a", "e"]);
+    }
+
+    #[test]
+    fn refused_marks_do_not_count_toward_the_frame_limit() {
+        let mut state = opened();
+        state.expect(&frame_step(0));
+        // Four calls of 12 is past the limit of 36, were refused marks counted.
+        for _ in 0..4 {
+            let call = BoardCall::Mark { marks: marks(crate::frame::MAX_MARKS) };
+            assert_eq!(state.check(&call), Ok(()));
+            state.expect(&call);
+            let none_drawn = PageReply {
+                is_ok: true,
+                marks: vec![failed("off the frame"); crate::frame::MAX_MARKS],
+                steps: 1,
+                ..PageReply::default()
+            };
+            state.record(&call, &none_drawn);
+        }
+        assert_eq!(frame_marks(&state.contents()[0]), Some(0));
+        assert_eq!(state.check(&BoardCall::Mark { marks: marks(crate::frame::MAX_MARKS) }), Ok(()));
+    }
+
+    #[test]
+    fn a_refused_frame_step_leaves_the_earlier_frame_alone() {
+        let mut state = opened();
+        let first = frame_step(2);
+        state.expect(&first);
+        let drawn = PageReply {
+            steps: 1,
+            is_ok: true,
+            blocks: vec![BlockOutcome::Drawn],
+            marks: vec![BlockOutcome::Drawn; 2],
+            ..PageReply::default()
+        };
+        state.record(&first, &drawn);
+        let second = frame_step(3);
+        state.expect(&second);
+        let refused =
+            PageReply { steps: 1, blocks: vec![failed("the frame has no size")], ..PageReply::default() };
+        state.record(&second, &refused);
+        assert_eq!(state.steps(), 1);
+        assert_eq!(frame_marks(&state.contents()[0]), Some(2));
+    }
+
+    #[test]
+    fn marks_are_refused_on_a_closed_or_cleared_board() {
+        let mut state = BoardState::default();
+        let more = BoardCall::Mark { marks: marks(1) };
+        assert!(state.check(&more).is_err_and(|e| e.contains("not open")));
+        state.expect(&BoardCall::Open { title: "T".to_owned(), blocks: vec![] });
+        state.expect(&frame_step(0));
+        state.expect(&BoardCall::Clear);
+        assert!(state.check(&more).is_err_and(|e| e.contains("not a frame")));
     }
 }

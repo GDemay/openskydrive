@@ -1,5 +1,5 @@
 //! The menu-bar item: shows that a session is running and offers Stop, Quit and switches for
-//! the assistant's cursor and for spoken replies. When a newer version is known, a line in the menu says so.
+//! the assistant's cursor and for spoken replies, and the tutor mode. When a newer version is known, a line in the menu says so.
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -10,6 +10,7 @@ use objc2_app_kit::{
     NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSURL, ns_string};
+use osd_engine::tutor_mode::TutorMode;
 use std::cell::Cell;
 use std::sync::{Arc, OnceLock};
 
@@ -26,6 +27,21 @@ const REPLY_TAG: isize = 5;
 const HEADER: &str = "OpenSkyDrive is listening";
 /// Marks the menu line that shows the cost so far.
 const COST_ITEM_TAG: isize = 6;
+/// Marks the "Tutor" line, whose submenu holds one line per mode.
+const TUTOR_TAG: isize = 7;
+/// The tag of the first mode's line in the "Tutor" submenu; the others follow in menu order.
+const FIRST_TUTOR_MODE_TAG: isize = 10;
+
+/// The tag of `mode`'s line in the "Tutor" submenu.
+pub fn tutor_tag(mode: TutorMode) -> isize {
+    let index = TutorMode::ALL.iter().position(|each| *each == mode).unwrap_or_default();
+    FIRST_TUTOR_MODE_TAG + isize::try_from(index).unwrap_or_default()
+}
+
+/// The mode a line of the "Tutor" submenu stands for, or `None` for any other tag.
+pub fn tutor_mode_for_tag(tag: isize) -> Option<TutorMode> {
+    TutorMode::ALL.into_iter().find(|mode| tutor_tag(*mode) == tag)
+}
 
 /// The menu line for the cost so far, such as
 /// `Estimated API cost since start: $0.042 (prices of 2026-12)`.
@@ -72,6 +88,13 @@ pub struct Actions {
     /// False when the session has no sound (`--no-audio`): replies are always written, and
     /// the switch is shown greyed out.
     pub can_speak: bool,
+    /// The tutor mode now; read each time the menu opens, since the model can also change it.
+    pub tutor_mode: Box<dyn Fn() -> TutorMode>,
+    /// Sets the tutor mode the person picked.
+    pub on_tutor_mode: Box<dyn Fn(TutorMode)>,
+    /// False when the session has no board or no lesson planner: the "Tutor" line is shown
+    /// greyed out.
+    pub can_tutor: bool,
     /// Stop what the assistant is saying and doing; the session goes on.
     pub on_stop: Box<dyn Fn()>,
     /// End the session and the app.
@@ -133,6 +156,14 @@ define_class!(
             (actions.on_reply_spoken)(is_spoken);
         }
 
+        #[unsafe(method(chooseTutorMode:))]
+        fn choose_tutor_mode(&self, sender: Option<&AnyObject>) {
+            let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) else { return };
+            let Some(mode) = tutor_mode_for_tag(item.tag()) else { return };
+            // The ticks are set again from the mode each time the menu opens.
+            (self.ivars().on_tutor_mode)(mode);
+        }
+
         #[unsafe(method(toggleTask:))]
         fn toggle_task(&self, _sender: Option<&AnyObject>) {
             let actions = self.ivars();
@@ -179,6 +210,9 @@ define_class!(
             }
             if let Some(item) = menu.itemWithTag(REPLY_TAG) {
                 item.setState(tick((self.ivars().is_reply_spoken)()));
+            }
+            if let Some(submenu) = menu.itemWithTag(TUTOR_TAG).and_then(|item| item.submenu()) {
+                tick_tutor_mode(&submenu, (self.ivars().tutor_mode)());
             }
             let shown = (self.ivars().task_shown)();
             self.ivars().task_shown_at_open.set(shown);
@@ -264,6 +298,19 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     reply.setState(tick((target.ivars().is_reply_spoken)()));
     reply.setEnabled(target.ivars().can_speak);
     menu.addItem(&reply);
+    let tutor = menu_item(mtm, ns_string!("Tutor"), None, &target);
+    tutor.setTag(TUTOR_TAG);
+    tutor.setEnabled(target.ivars().can_tutor);
+    let modes = NSMenu::new(mtm);
+    modes.setAutoenablesItems(false);
+    for mode in TutorMode::ALL {
+        let line = menu_item(mtm, &NSString::from_str(mode.title()), Some(sel!(chooseTutorMode:)), &target);
+        line.setTag(tutor_tag(mode));
+        modes.addItem(&line);
+    }
+    tick_tutor_mode(&modes, (target.ivars().tutor_mode)());
+    tutor.setSubmenu(Some(&modes));
+    menu.addItem(&tutor);
     // Hidden until a newer version is known; see `menu_needs_update`.
     let update = menu_item(mtm, ns_string!(""), Some(sel!(openReleases:)), &target);
     update.setTag(UPDATE_ITEM_TAG);
@@ -275,6 +322,15 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     item.setMenu(Some(&menu));
     StatusItem { item, _target: target }
+}
+
+/// Ticks `mode`'s line in the "Tutor" submenu and unticks the others.
+fn tick_tutor_mode(submenu: &NSMenu, mode: TutorMode) {
+    for each in TutorMode::ALL {
+        if let Some(line) = submenu.itemWithTag(tutor_tag(each)) {
+            line.setState(tick(each == mode));
+        }
+    }
 }
 
 /// The tick beside a menu item that is switched on.
@@ -304,7 +360,23 @@ fn menu_item(
 
 #[cfg(test)]
 mod tests {
-    use super::{TaskShown, cost_title, task_toggle_title, update_title};
+    use super::{
+        TaskShown, TutorMode, cost_title, task_toggle_title, tutor_mode_for_tag, tutor_tag, update_title,
+    };
+
+    #[test]
+    fn each_tutor_mode_has_its_own_tag_and_reads_back() {
+        let tags: Vec<isize> = TutorMode::ALL.into_iter().map(tutor_tag).collect();
+        assert_eq!(tags, [10, 11, 12]);
+        for mode in TutorMode::ALL {
+            assert_eq!(tutor_mode_for_tag(tutor_tag(mode)), Some(mode));
+            assert_eq!(TutorMode::from_word(mode.title()), Some(mode));
+        }
+        // The other lines' tags are never taken for a mode.
+        for tag in [0, 1, 2, 3, 4, 5, 6, 7, 9, 13, -1, -10, 100, isize::MIN, isize::MAX] {
+            assert_eq!(tutor_mode_for_tag(tag), None, "{tag}");
+        }
+    }
 
     #[test]
     fn the_cost_line_shows_the_summary_and_when_the_prices_are_from() {

@@ -1,6 +1,6 @@
-//! What `explain` does about a YouTube ad in the way of the video: skip it when it shows a
-//! skip button, otherwise wait a little for the button or the ad's end, and give up after a
-//! few seconds so the model can wait and ask again.
+//! What `explain` and `board` `frame` do about a YouTube ad in the way of the video: skip it
+//! when it shows a skip button, otherwise wait a little for the button or the ad's end, and
+//! give up after a few seconds so the model can wait and ask again.
 //!
 //! Pure: [`AdSkipper`] turns each reading of the player into the next action, measured from
 //! when the ad was first seen, so every rule is tested without a browser or a clock.
@@ -82,9 +82,24 @@ impl AdSkipper {
 pub(super) fn still_playing_result() -> String {
     format!(
         "No lesson yet: an ad is still playing and cannot be skipped yet. Tell the person you will \
-         explain once it ends, wait about {RETRY_AFTER_S} seconds (`sleep {}`), then call `explain` again.",
-        RETRY_AFTER_S * 1000
+         explain once it ends, {}",
+        retry_directions("`explain`")
     )
+}
+
+/// The result for `board` `frame` when the ad could not be skipped in time: no board was
+/// opened and nothing was pressed on the video.
+pub(super) fn frame_ad_result() -> String {
+    format!(
+        "Not done: an ad is playing in the video and cannot be skipped yet, so no frame was taken and \
+         the board was not opened. Tell the person you will show the frame once it ends, {}",
+        retry_directions("`board` `frame`")
+    )
+}
+
+/// How long to wait and what to call again, as the end of a sentence.
+fn retry_directions(call: &str) -> String {
+    format!("wait about {RETRY_AFTER_S} seconds (`sleep {}`), then call {call} again.", RETRY_AFTER_S * 1000)
 }
 
 #[cfg(test)]
@@ -181,5 +196,15 @@ mod tests {
         assert!(result.contains("an ad is still playing and cannot be skipped yet"));
         assert!(result.contains("wait about 15 seconds (`sleep 15000`)"));
         assert!(result.ends_with("then call `explain` again."));
+    }
+
+    #[test]
+    fn the_frame_give_up_result_says_nothing_was_shown_and_to_call_frame_again() {
+        let result = frame_ad_result();
+        assert!(result.starts_with("Not done: an ad is playing"), "{result}");
+        assert!(result.contains("no frame was taken and the board was not opened"), "{result}");
+        assert!(result.contains("wait about 15 seconds (`sleep 15000`)"), "{result}");
+        assert!(result.ends_with("then call `board` `frame` again."), "{result}");
+        assert!(!result.contains("explain"), "{result}");
     }
 }

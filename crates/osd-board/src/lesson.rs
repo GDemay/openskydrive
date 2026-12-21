@@ -588,6 +588,8 @@ pub fn lesson_json(lesson: &Lesson) -> Value {
         Block::Bullets { items } => json!({ "type": "bullets", "items": items }),
         Block::Text { text } => json!({ "type": "text", "text": text }),
         Block::Note { text } => json!({ "type": "note", "text": text }),
+        // Only the marks: the picture is the screen's, not the lesson's.
+        Block::Frame { marks, .. } => json!({ "type": "frame", "marks": crate::frame::marks_json(marks) }),
     };
     json!({
         "lesson_title": lesson.title,

@@ -8,6 +8,7 @@
 //! use.
 
 pub mod drill;
+pub mod frame;
 pub mod layout;
 pub mod lesson;
 pub mod notes;

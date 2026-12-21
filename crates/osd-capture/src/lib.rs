@@ -203,8 +203,42 @@ pub struct TextLine {
     pub top: f64,
     /// The line's left edge, from 0 to 1.
     pub left: f64,
+    /// The line's width, as a fraction of the picture's width.
+    pub width: f64,
+    /// The line's height, as a fraction of the picture's height.
+    pub height: f64,
     /// What it says.
     pub text: String,
+}
+
+/// Where a line of text is on its picture, in fractions of the picture from its top-left
+/// corner, as a board's marks are placed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextBox {
+    /// The left edge, from 0 to 1.
+    pub x: f64,
+    /// The top edge, from 0 (top) to 1.
+    pub y: f64,
+    /// The width, from 0 to 1.
+    pub width: f64,
+    /// The height, from 0 to 1.
+    pub height: f64,
+}
+
+impl TextLine {
+    /// The line's box measured from the top-left, kept inside the picture, or `None` when
+    /// the recogniser gave something that is not a finite box.
+    pub fn top_left_box(&self) -> Option<TextBox> {
+        let numbers = [self.top, self.left, self.width, self.height];
+        if !numbers.iter().all(|n| n.is_finite()) || self.width < 0.0 || self.height < 0.0 {
+            return None;
+        }
+        let left = self.left.clamp(0.0, 1.0);
+        let right = (self.left + self.width).clamp(0.0, 1.0);
+        let top = (1.0 - self.top).clamp(0.0, 1.0);
+        let bottom = (1.0 - self.top + self.height).clamp(0.0, 1.0);
+        Some(TextBox { x: left, y: top, width: right - left, height: bottom - top })
+    }
 }
 
 /// How many rows a picture's height is split into for reading order: lines whose tops fall
@@ -220,9 +254,16 @@ fn text_row(top: f64) -> i64 {
 /// The lines' texts in reading order: top row first, each row left to right, blank lines
 /// left out. Rows are fixed bands rather than "close to the previous line", because closeness
 /// is not transitive and a sort needs a consistent order (Rust's sort may panic without one).
-pub fn reading_order(mut lines: Vec<TextLine>) -> Vec<String> {
+pub fn reading_order(lines: Vec<TextLine>) -> Vec<String> {
+    reading_order_lines(lines).into_iter().map(|line| line.text).collect()
+}
+
+/// The lines themselves in reading order, as [`reading_order`] orders their texts, blank
+/// lines left out.
+pub fn reading_order_lines(mut lines: Vec<TextLine>) -> Vec<TextLine> {
     lines.sort_by(|a, b| text_row(b.top).cmp(&text_row(a.top)).then(a.left.total_cmp(&b.left)));
-    lines.into_iter().map(|line| line.text).filter(|text| !text.trim().is_empty()).collect()
+    lines.retain(|line| !line.text.trim().is_empty());
+    lines
 }
 
 /// How carefully text is read off a picture.
@@ -402,7 +443,38 @@ mod tests {
     use super::*;
 
     fn line(top: f64, left: f64, text: &str) -> TextLine {
-        TextLine { top, left, text: text.to_owned() }
+        TextLine { top, left, width: 0.1, height: 0.05, text: text.to_owned() }
+    }
+
+    #[test]
+    fn a_line_box_is_measured_from_the_top_left_and_kept_inside_the_picture() {
+        let boxed = TextLine { top: 0.9, left: 0.25, width: 0.5, height: 0.1, text: "x".to_owned() };
+        let found = boxed.top_left_box().expect("a box");
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(
+            close(found.x, 0.25)
+                && close(found.y, 0.1)
+                && close(found.width, 0.5)
+                && close(found.height, 0.1)
+        );
+        // A box hanging over the edges is cut to the picture.
+        let over = TextLine { top: 1.05, left: -0.1, width: 0.3, height: 0.2, text: "x".to_owned() };
+        let cut = over.top_left_box().expect("a box");
+        assert!(close(cut.x, 0.0) && close(cut.y, 0.0) && close(cut.width, 0.2) && close(cut.height, 0.15));
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert!(TextLine { top: bad, ..boxed.clone() }.top_left_box().is_none());
+            assert!(TextLine { width: bad, ..boxed.clone() }.top_left_box().is_none());
+        }
+        assert!(TextLine { height: -0.1, ..boxed.clone() }.top_left_box().is_none());
+    }
+
+    #[test]
+    fn the_lines_in_reading_order_keep_their_boxes() {
+        let lines = vec![line(0.2, 0.1, "bottom"), line(0.9, 0.5, "title"), line(0.5, 0.0, " ")];
+        let ordered = reading_order_lines(lines);
+        let texts: Vec<&str> = ordered.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, ["title", "bottom"]);
+        assert!(ordered.iter().all(|line| line.width == 0.1));
     }
 
     #[test]
@@ -919,5 +991,42 @@ mod tests {
         };
         assert!(thumbnail(&[], total_overflow).is_empty());
         assert!(sample_coord(THUMBNAIL_COLUMNS - 1, 2, usize::MAX, THUMBNAIL_COLUMNS) < usize::MAX);
+    }
+
+    #[test]
+    fn a_line_box_flips_visions_bottom_left_origin_to_the_top_left() {
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        // A line at the very top of the picture (Vision y 0.9 to 1.0) is at y 0 from the top.
+        let top = TextLine { top: 1.0, left: 0.0, width: 1.0, height: 0.1, text: "t".to_owned() };
+        let found = top.top_left_box().expect("a box");
+        assert!(close(found.y, 0.0) && close(found.height, 0.1));
+        // A line at the very bottom (Vision y 0 to 0.1) is at y 0.9 from the top.
+        let bottom = TextLine { top: 0.1, left: 0.0, width: 1.0, height: 0.1, text: "b".to_owned() };
+        let found = bottom.top_left_box().expect("a box");
+        assert!(close(found.y, 0.9) && close(found.y + found.height, 1.0));
+        // A higher line (greater Vision top) has a smaller y, so reading order maps to rising y.
+        let high = TextLine { top: 0.8, ..bottom.clone() }.top_left_box().expect("a box");
+        let low = TextLine { top: 0.3, ..bottom }.top_left_box().expect("a box");
+        assert!(high.y < low.y);
+    }
+
+    #[test]
+    fn a_line_box_with_odd_numbers_is_cut_or_dropped_never_out_of_range() {
+        let base = TextLine { top: 0.5, left: 0.5, width: 0.2, height: 0.2, text: "x".to_owned() };
+        for bad in [f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+            assert!(TextLine { left: bad, ..base.clone() }.top_left_box().is_none());
+            assert!(TextLine { height: bad, ..base.clone() }.top_left_box().is_none());
+        }
+        assert!(TextLine { width: -0.001, ..base.clone() }.top_left_box().is_none());
+        // Wholly outside the picture gives an empty box on the edge, still within 0..1.
+        for (top, left) in [(5.0, 0.5), (-5.0, 0.5), (0.5, 5.0), (0.5, -5.0)] {
+            let found = TextLine { top, left, ..base.clone() }.top_left_box().expect("a box");
+            for n in [found.x, found.y, found.width, found.height] {
+                assert!((0.0..=1.0).contains(&n), "{top} {left}: {n}");
+            }
+            assert!(found.x + found.width <= 1.0 + 1e-9 && found.y + found.height <= 1.0 + 1e-9);
+        }
+        let zero = TextLine { width: 0.0, height: 0.0, ..base }.top_left_box().expect("a box");
+        assert!(zero.width == 0.0 && zero.height == 0.0);
     }
 }

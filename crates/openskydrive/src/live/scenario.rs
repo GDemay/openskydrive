@@ -87,6 +87,7 @@ impl Harness {
             is_menu_open: AtomicBool::new(false),
             menu_seen: AtomicU64::new(0),
             reply_mode: osd_engine::reply_mode::SharedReplyMode::default(),
+            tutor_mode: osd_engine::tutor_mode::SharedTutorMode::default(),
         });
         let (work, work_queue) = mpsc::channel();
         let (signals, signal_queue) = mpsc::channel();
@@ -116,6 +117,7 @@ impl Harness {
             captions: None,
             meter: Arc::default(),
             board: None,
+            instructed_tutor_mode: None,
         };
         std::thread::spawn(move || {
             let _ = ended.send(conductor.run(signal_queue));

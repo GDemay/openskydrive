@@ -173,6 +173,15 @@ pub fn block_markdown(block: &Block) -> String {
                 .collect();
             format!("> **Remember:**\n{}\n", lines.join("\n"))
         }
+        Block::Frame { marks, .. } => {
+            // The picture is in the PDF; the notes keep what was written on it.
+            let labels: String = marks
+                .iter()
+                .filter_map(|mark| mark.text.as_deref())
+                .map(|label| format!("- {}\n", defuse_fence(&prose_line(label))))
+                .collect();
+            format!("*The paused frame, marked on the board (see the PDF).*\n{labels}")
+        }
     }
 }
 

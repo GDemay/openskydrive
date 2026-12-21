@@ -180,6 +180,15 @@ body.shown #board { opacity: 1; transform: none; }
 .code .hljs-comment, .code .hljs-quote { color: rgba(243, 240, 230, 0.5); font-style: italic; }
 .code .hljs-title, .code .hljs-function, .code .hljs-type, .code .hljs-class { color: var(--chalk-yellow); }
 
+/* The paused frame shown large as a step, with chalk marks over it. While a frame is on the
+   board its columns are as wide as the board, so the frame can be. */
+#steps.has-frame { column-width: 100vw; }
+.block.frame { position: relative; margin: 4px auto 10px; transform: rotate(-0.4deg); }
+.block.frame img { display: block; border-radius: 2px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5); }
+.block.frame .frame-marks { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.frame-label { font-family: var(--hand); font-size: 30px; font-weight: 700; paint-order: stroke; stroke: rgba(12, 22, 16, 0.85); stroke-width: 7px; stroke-linejoin: round; }
+.sheet .block.frame, .sheet .block.frame img { max-width: 100%; height: auto; }
+
 .diagram svg { display: block; max-width: 100%; height: auto; max-height: calc(var(--steps-height, 60vh) - 40px); margin: 0 auto; }
 
 /* Reveal: text wipes in left to right, lists one point after another, drawings stroke on. */
