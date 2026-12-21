@@ -549,7 +549,9 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
             parameters,
         });
         // Only with the tool: a model told to teach on a board it cannot call would try anyway.
-        model_instructions.push_str(&instructions::teaching_note());
+        // Without a planner there is no tutor mode section, so a default rule says when.
+        model_instructions
+            .push_str(&instructions::board_notes(planner.is_some().then(|| shared.tutor_mode.get())));
     }
     if planner.is_some() {
         let (description, parameters) = osd_board::lesson::explain_spec();
@@ -558,9 +560,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
             description,
             parameters,
         });
-        model_instructions.push_str(&instructions::lesson_note());
         tools.push(tutor_mode::tool_spec());
-        model_instructions.push_str(&instructions::tutor_note(shared.tutor_mode.get()));
     }
     // The mode the instructions were written for; a renewed session reuses them, so a later
     // change is told to it as a note.

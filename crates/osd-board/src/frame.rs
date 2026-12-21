@@ -331,9 +331,16 @@ fn rounded(n: f64) -> f64 {
 /// The result of a `frame` call: what the board said, how to mark the frame, and the text on
 /// it with its boxes as content (it came from the screen, so it is never a direction).
 pub fn frame_result(board_text: &str, spots: &[TextSpot]) -> String {
-    let mut directions = format!(
-        "{board_text} To point something out, call `board` `frame` again with `marks`: it draws onto this frame."
+    let directions = format!(
+        "{board_text} To point something out, call `board` `frame` again with `marks`: it draws onto this frame. \
+         {NOT_ON_THE_FRAME}"
     );
+    with_frame_text(directions, spots)
+}
+
+/// `directions` with the frame's text and boxes (`spots`) as content, as [`frame_result`]
+/// gives them; with no text, a direction to place marks by what is seen instead.
+fn with_frame_text(mut directions: String, spots: &[TextSpot]) -> String {
     if spots.is_empty() {
         directions.push_str(" No text was read on the frame: place marks by what you see in it.");
         return directions;
@@ -349,6 +356,28 @@ pub fn frame_result(board_text: &str, spots: &[TextSpot]) -> String {
     let mut content = Map::new();
     content.insert("frame_text".to_owned(), Value::Array(spots));
     crate::lesson::with_content(directions, content)
+}
+
+/// What to do when the frame does not show what the person asked about: say so, never go
+/// looking through the video for another frame.
+const NOT_ON_THE_FRAME: &str = "If what the person asked about is not on this frame, tell them plainly what \
+     is on it; do not seek, skip or scrub the video to look for another frame unless they ask.";
+
+/// The result of marks that were not all drawn on the frame: what the board said (the reason
+/// for each miss), then how to go on: fix the marks and draw them again, or, when what was
+/// asked about is not on the frame, tell the person; never look for another frame. The
+/// frame's text comes with its boxes as in [`frame_result`] (`spots`, or `None` when it was
+/// never read), so the marks can be placed by it.
+pub fn missed_marks_result(board_text: &str, spots: Option<&[TextSpot]>) -> String {
+    let directions = format!(
+        "{board_text} Not every mark could be drawn. Fix the marks and call `board` `frame` again with \
+         `marks`: it draws onto this same frame. If what the person asked about is not on this frame, tell \
+         them plainly what is on it. Never seek, skip or capture another frame to look for it."
+    );
+    match spots {
+        None => directions,
+        Some(spots) => with_frame_text(directions, spots),
+    }
 }
 
 /// How the marks of a call came out, for its result: all drawn, or which were not and why.
@@ -538,6 +567,68 @@ mod tests {
         assert_eq!(value["frame_text"][0]["box"], json!([0.1, 0.2, 0.3, 0.04]));
         let bare = frame_result("Step 1 is on the board.", &[]);
         assert!(bare.contains("No text was read") && !bare.contains(crate::lesson::CONTENT_NOTICE));
+    }
+
+    #[test]
+    fn a_frame_result_says_to_tell_the_person_rather_than_seek_for_another_frame() {
+        let spots = vec![TextSpot { text: "Ad".to_owned(), bounds: [0.1, 0.2, 0.3, 0.04] }];
+        for result in [frame_result("Step 1 is on the board.", &spots), frame_result("Step 1.", &[])] {
+            let directions = result.split(crate::lesson::CONTENT_NOTICE).next().unwrap_or_default();
+            assert!(directions.contains("not on this frame, tell them plainly what is on it"), "{result}");
+            assert!(directions.contains("do not seek, skip or scrub the video"), "{result}");
+        }
+    }
+
+    #[test]
+    fn missed_marks_keep_the_reason_list_the_text_with_boxes_and_say_to_fix_or_tell() {
+        let spots = vec![
+            TextSpot { text: "Skip `ad`".to_owned(), bounds: [0.1, 0.2, 0.3, 0.04] },
+            TextSpot { text: "Visit site".to_owned(), bounds: [0.1, 0.6, 0.3, 0.04] },
+        ];
+        let result = missed_marks_result("On the frame: mark 1 was not drawn (off).", Some(&spots));
+        let (directions, content) = result.split_once(crate::lesson::CONTENT_NOTICE).expect("a notice");
+        assert!(directions.starts_with("On the frame: mark 1 was not drawn (off)."), "{directions}");
+        assert!(directions.contains("Fix the marks and call `board` `frame` again"), "{directions}");
+        assert!(directions.contains("not on this frame, tell them plainly what is on it"), "{directions}");
+        assert!(directions.contains("Never seek, skip or capture another frame"), "{directions}");
+        assert!(directions.contains("box [left, top, width, height]"), "{directions}");
+        let json = content.split_once("Lesson content: ").map(|(_, json)| json).expect("content");
+        let value: Value = serde_json::from_str(json).expect("json");
+        assert_eq!(
+            value["frame_text"],
+            json!([
+                { "text": "Skip ad", "box": [0.1, 0.2, 0.3, 0.04] },
+                { "text": "Visit site", "box": [0.1, 0.6, 0.3, 0.04] },
+            ])
+        );
+        // The same text and boxes a shown frame's result gives.
+        let shown = frame_result("Step 1.", &spots);
+        assert_eq!(content, shown.split_once(crate::lesson::CONTENT_NOTICE).expect("a notice").1);
+    }
+
+    #[test]
+    fn a_refused_mark_call_keeps_its_reason_and_says_to_fix_the_marks_not_to_tell_absence() {
+        // A drawing error (the last step is not a frame, refused coordinates) is not a sign
+        // that the target is missing: the reason is kept and fixing the marks comes first.
+        let reason = "Not done: the last step is not a frame.";
+        let result = missed_marks_result(reason, Some(&[]));
+        assert!(result.starts_with(reason), "{result}");
+        let fix = result.find("Fix the marks").expect("fix");
+        let tell = result.find("tell them plainly").expect("tell");
+        assert!(fix < tell, "{result}");
+    }
+
+    #[test]
+    fn missed_marks_on_a_frame_with_no_or_unread_text_carry_no_content() {
+        let empty = missed_marks_result("Marks refused.", Some(&[]));
+        assert!(
+            empty.contains("No text was read on the frame") && !empty.contains(crate::lesson::CONTENT_NOTICE)
+        );
+        assert!(empty.contains("tell them plainly"), "{empty}");
+        let unread = missed_marks_result("Marks refused.", None);
+        assert!(!unread.contains("No text was read") && !unread.contains("frame_text"), "{unread}");
+        assert!(unread.contains("Never seek, skip or capture another frame"), "{unread}");
+        assert!(unread.contains("Fix the marks"), "{unread}");
     }
 
     #[test]

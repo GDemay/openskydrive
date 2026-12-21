@@ -1,6 +1,7 @@
 //! `explain`: reads what is on the screen, pauses a playing YouTube video, has the planner
 //! write a lesson and opens it on the board; then `board` `next` draws each planned step and
-//! `board` `close` with `resume_video` plays the video again.
+//! `board` `close` with `resume_video` plays the video again. `board` `frame` gets the video ready
+//! the same way (ad skipped, video paused) before it captures a fresh frame.
 //!
 //! The order is set by what the person sees: the board comes up at once with the topic and
 //! chalk dots thinking, moves around the video with the paused frame pinned once the screen
@@ -322,6 +323,12 @@ fn own_press(last: Option<KeyPress>, turn: u64, now: Instant) -> OwnPress {
     }
 }
 
+/// The model's last `k` still worth reading once the page is ready: none when an ad was in
+/// the player first, since that press went to the ad and the video after it is read afresh.
+fn press_left_after_ad(last: Option<KeyPress>, had_ad: bool) -> Option<KeyPress> {
+    if had_ad { None } else { last }
+}
+
 /// How long after the model's `k` the player is read again when that press is in doubt: its
 /// label can lag the key for a moment.
 const RECHECK_AFTER: Duration = Duration::from_millis(400);
@@ -415,13 +422,71 @@ impl PausedVideo {
     }
 }
 
-/// The frame `explain` captured, and the lines of text read off it with their boxes. It lives
-/// exactly as long as the lesson that captured it.
+/// What came of playing a paused video again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Replay {
+    /// Its page is no longer in front: nothing was pressed.
+    NotInFront,
+    /// It already plays: nothing was pressed.
+    AlreadyPlaying,
+    /// `k` was pressed and it plays again.
+    Played,
+    /// `k` could not be pressed.
+    CouldNotPress,
+    /// Its player could not be read: nothing was pressed.
+    Unreadable,
+}
+
+impl Replay {
+    /// True when the video plays now.
+    pub(super) fn is_playing(self) -> bool {
+        matches!(self, Self::Played | Self::AlreadyPlaying)
+    }
+
+    /// The sentence for a `close` with `resume_video`.
+    fn sentence(self) -> &'static str {
+        match self {
+            Self::NotInFront => "The video was not resumed: its page is no longer in front.",
+            Self::AlreadyPlaying => "The video is already playing.",
+            Self::Played => "The video plays again.",
+            Self::CouldNotPress => "The video could not be resumed.",
+            Self::Unreadable => {
+                "The video was not resumed: its player could not be read, so the person can press play."
+            }
+        }
+    }
+}
+
+/// True when the video `paused` for an earlier board still belongs to a new one: the front
+/// page (`process_id` at `address`) is that same video and its player does not read as
+/// playing. Another page, or a video the person played again, drops it. A player that cannot
+/// be read keeps it: `close` with `resume_video` reads it again before pressing anything.
+fn keeps_paused_video(
+    paused: &PausedVideo,
+    process_id: i32,
+    address: Option<&str>,
+    is_playing: Option<bool>,
+) -> bool {
+    paused.is_on(process_id, address) && is_playing != Some(true)
+}
+
+/// Where a kept frame came from, which decides when a later `frame` shows it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FrameOrigin {
+    /// `explain` captured it for the lesson: every `frame` step of that lesson shows it.
+    Lesson,
+    /// A `frame` captured it: only marks go onto it; a new `frame` step captures afresh.
+    FrameBoard,
+}
+
+/// The frame `explain` (or a fresh `frame`) captured, and the lines of text read off it with
+/// their boxes. It lives exactly as long as the board that shows it.
 pub(super) struct PausedFrame {
     jpeg: Vec<u8>,
     /// `None` while the text has not been read (the read was skipped or came too late), so a
     /// `frame` reads it then; `Some` of an empty list when it was read and nothing was found.
     lines: Option<Vec<osd_capture::TextLine>>,
+    origin: FrameOrigin,
 }
 
 /// What the planner's thread reports.
@@ -503,7 +568,8 @@ struct Screen {
     video: Option<Rect>,
     /// The paused frame (or the window), from this app's own capture.
     jpeg: Option<Vec<u8>>,
-    /// Where the video was paused, when this call paused it.
+    /// Where the video is paused for this lesson: by this call, or kept from an earlier board
+    /// on the same paused video.
     paused_at: Option<f64>,
     /// True when an ad still plays in the YouTube player after it was waited on: nothing
     /// else was read, and the video was not paused.
@@ -518,6 +584,55 @@ enum AdOutcome {
     StillPlaying,
     /// The person stopped, or the session is ending.
     Stopped,
+}
+
+/// What came of getting the front video ready for a picture.
+pub(super) enum VideoReady {
+    /// No ad is in the way: the page as read, with the video paused when it played.
+    Ready(Box<ReadyPage>),
+    /// An ad still plays after the wait: nothing was pressed on the video or captured.
+    AdPlaying,
+    /// The person stopped, or the session is ending.
+    Stopped,
+}
+
+/// The front page once an ad is out of the way, and what was done about its video.
+pub(super) struct ReadyPage {
+    page: FrontPage,
+    /// How long reading the page (and waiting out an ad) took, in milliseconds.
+    page_ms: u128,
+    is_youtube: bool,
+    player: PlayerState,
+    /// Where the video was paused, when this call paused it (or took the model's own `k`).
+    paused_at: Option<f64>,
+    /// True when the video was paused for an earlier board and that pause was kept for this
+    /// one (see [`keeps_paused_video`]).
+    is_pause_kept: bool,
+    own: OwnPress,
+    step: PauseStep,
+}
+
+impl ReadyPage {
+    /// What is worth logging about the page and the pause.
+    fn summary(&self) -> String {
+        format!(
+            "page {} ms ({} items{}), youtube {}, playing {:?}, model's k {:?}, pause {:?}{}",
+            self.page_ms,
+            self.page.items.len(),
+            if self.page.is_partial { ", partial" } else { "" },
+            self.is_youtube,
+            self.player.is_playing,
+            self.own,
+            self.step,
+            if self.is_pause_kept { ", earlier pause kept" } else { "" },
+        )
+    }
+
+    /// Where the video is paused for the board: where this call paused it, or where it stands
+    /// when an earlier pause was kept (when the player says).
+    pub(super) fn paused_time(&self) -> Option<f64> {
+        self.paused_at.or(if self.is_pause_kept { self.player.time_s } else { None })
+    }
 }
 
 /// The front page, or an empty one when it cannot be read.
@@ -759,11 +874,12 @@ impl Worker {
         };
         let is_drill = closer_look.is_some();
         let title = closer_look.unwrap_or_else(|| lesson::thinking_title(&args.topic));
+        // A video paused for an earlier board is this lesson's only while it stays paused on
+        // the same page: `read_screen` keeps it then (or records this lesson's own pause);
+        // otherwise, and when the screen is not read, it is dropped.
+        let earlier_pause = if is_drill { None } else { self.paused_video.borrow_mut().take() };
         if !is_drill {
             self.forget_lesson();
-            // A video paused for an earlier lesson is not this one's; `read_screen` records it
-            // again if this lesson pauses it.
-            *self.paused_video.borrow_mut() = None;
             // On the screen at once, before anything slow: the person sees their request taken.
             let thinking = LessonStage { is_thinking: true, ..LessonStage::default() };
             board.call_staged(
@@ -778,7 +894,7 @@ impl Worker {
         let read_started = Instant::now();
         // A closer look keeps the board where it is: the screen under it is the same.
         let (mut screen, text) = if args.use_screen && !is_drill {
-            self.read_screen(turn, capturer)
+            self.read_screen(turn, capturer, earlier_pause)
         } else {
             (Screen::default(), None)
         };
@@ -816,7 +932,8 @@ impl Worker {
         // Kept for `board` `frame`, which shows this frame large and points at its text. A
         // closer look reads nothing new: the lesson's frame stays.
         if !is_drill {
-            *self.paused_frame.borrow_mut() = screen.jpeg.clone().map(|jpeg| PausedFrame { jpeg, lines });
+            *self.paused_frame.borrow_mut() =
+                screen.jpeg.clone().map(|jpeg| PausedFrame { jpeg, lines, origin: FrameOrigin::Lesson });
         }
 
         let events = self.start_planner(planner, &args, &screen);
@@ -1315,66 +1432,125 @@ impl Worker {
             return None;
         }
         let Some(paused) = paused else {
-            return Some("No video was paused for the lesson.".to_owned());
+            return Some("No video was paused for this board.".to_owned());
         };
+        Some(self.play_paused_video(&paused, turn, capturer).sentence().to_owned())
+    }
+
+    /// Plays the `paused` video again with `k`, only when its page is still in front and its
+    /// player reads as paused; see [`Replay`] for what came of it.
+    pub(super) fn play_paused_video(
+        &self,
+        paused: &PausedVideo,
+        turn: u64,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Replay {
         let page = osd_inspect::macos::read_front_page(RESUME_READ_BUDGET).ok();
         let is_same_video =
             page.as_ref().is_some_and(|page| paused.is_on(page.process_id, page.address.as_deref()));
         if !is_same_video {
             session_log::record("lesson", "video not resumed: its page is no longer in front");
-            return Some("The video was not resumed: its page is no longer in front.".to_owned());
+            return Replay::NotInFront;
         }
         let is_playing =
             page.as_ref().map(|page| video::read_player(&page.items, page.window_frame).is_playing);
         let focus = osd_inspect::macos::focused_role().ok().flatten();
         match is_playing.flatten() {
-            Some(true) => Some("The video is already playing.".to_owned()),
+            Some(true) => Replay::AlreadyPlaying,
             Some(false) if should_press_k(true, Some(false), true, focus.as_deref()) => {
                 if self.press_k(turn, capturer) {
                     session_log::record("lesson", "video resumed");
-                    Some("The video plays again.".to_owned())
+                    Replay::Played
                 } else {
-                    Some("The video could not be resumed.".to_owned())
+                    Replay::CouldNotPress
                 }
             }
-            _ => Some(
-                "The video was not resumed: its player could not be read, so the person can press play."
-                    .to_owned(),
-            ),
+            _ => Replay::Unreadable,
         }
     }
 
     /// Reads the front window, pauses a playing YouTube video, captures the frame and starts
     /// reading its text, which comes back to collect. What cannot be read is left out; a
-    /// protected app is not read at all.
-    fn read_screen(&self, turn: u64, capturer: &mut Option<ScreenCapturer>) -> (Screen, Option<PendingText>) {
+    /// protected app is not read at all. `earlier_pause` is a video paused for an earlier
+    /// board, kept when it is still paused in front (see [`Self::ready_video`]).
+    fn read_screen(
+        &self,
+        turn: u64,
+        capturer: &mut Option<ScreenCapturer>,
+        earlier_pause: Option<PausedVideo>,
+    ) -> (Screen, Option<PendingText>) {
         if self.shared.is_asleep.load(Ordering::SeqCst) || protected_frontmost_app().is_some() {
             return (Screen::default(), None);
         }
         let started = Instant::now();
+        let ready = match self.ready_video(turn, capturer, "lesson", earlier_pause) {
+            VideoReady::Ready(ready) => ready,
+            VideoReady::AdPlaying => return (Screen { is_ad_playing: true, ..Screen::default() }, None),
+            VideoReady::Stopped => return (Screen::default(), None),
+        };
+        let area = ready.player.player.or(ready.page.window_frame);
+        let jpeg = area.and_then(|area| self.capture_area(area, capturer));
+        let capture_ms = started.elapsed().as_millis();
+        let text = jpeg.clone().and_then(PendingText::start);
+        session_log::record(
+            "lesson",
+            &format!(
+                "screen: {}, transcript {} lines, capture {} ms",
+                ready.summary(),
+                ready.player.transcript.len(),
+                capture_ms.saturating_sub(ready.page_ms),
+            ),
+        );
+        let context = screen_context(&ready.page, &ready.player, ready.is_youtube, None);
+        let screen = Screen {
+            context,
+            video: ready.player.player.map(rect_of),
+            jpeg,
+            paused_at: ready.paused_time(),
+            is_ad_playing: false,
+        };
+        (screen, text)
+    }
+
+    /// Reads the front page and gets a YouTube video on it ready for a picture: an ad in its
+    /// player is skipped or waited out (see [`Self::wait_out_ad`]), then a playing video is
+    /// paused, taking the model's own `k` into account, and recorded so `board` `close` with
+    /// `resume_video` can play it again. Nothing is pressed off a YouTube video page. `tag`
+    /// is the session log's heading for what is recorded.
+    ///
+    /// `earlier_pause`, given for a new board, is a video paused for an earlier one (already
+    /// taken out of the record): it is recorded again when the page is still that video and
+    /// it is still paused ([`keeps_paused_video`]), and dropped otherwise, so a later `close`
+    /// with `resume_video` can play it. `None` leaves the record as it is.
+    pub(super) fn ready_video(
+        &self,
+        turn: u64,
+        capturer: &mut Option<ScreenCapturer>,
+        tag: &str,
+        earlier_pause: Option<PausedVideo>,
+    ) -> VideoReady {
+        let started = Instant::now();
         let mut page = read_page_for_lesson(PAGE_READ_BUDGET);
         let mut page_ms = started.elapsed().as_millis();
         // Decided before any press: an ad is neither paused nor captured. It is skipped or
-        // waited out first, so the lesson is about the video.
+        // waited out first, so the picture is of the video.
         let ad = ad_on(&page);
         if ad.is_playing {
             session_log::record(
-                "lesson",
+                tag,
                 &format!(
                     "screen: page {page_ms} ms ({} items), youtube true, ad playing, skip button {}",
                     page.items.len(),
                     ad.has_skip_button
                 ),
             );
-            match self.wait_out_ad(turn, ad, player_frame_on(&page)) {
+            match self.wait_out_ad(turn, ad, player_frame_on(&page), tag) {
                 AdOutcome::Gone(fresh) => {
                     page = fresh;
                     page_ms = started.elapsed().as_millis();
                 }
-                AdOutcome::StillPlaying => {
-                    return (Screen { is_ad_playing: true, ..Screen::default() }, None);
-                }
-                AdOutcome::Stopped => return (Screen::default(), None),
+                AdOutcome::StillPlaying => return VideoReady::AdPlaying,
+                AdOutcome::Stopped => return VideoReady::Stopped,
             }
         }
         let address = page.address.clone().unwrap_or_default();
@@ -1384,9 +1560,16 @@ impl Worker {
         } else {
             PlayerState::default()
         };
+        let kept_pause = earlier_pause.filter(|earlier| {
+            keeps_paused_video(earlier, page.process_id, page.address.as_deref(), player.is_playing)
+        });
+        let is_pause_kept = kept_pause.is_some();
+        if kept_pause.is_some() {
+            *self.paused_video.borrow_mut() = kept_pause;
+        }
         let mut paused_at = None;
-        // Taken either way: a press the model made is used for this lesson at most.
-        let last_press = self.last_k_press.take();
+        // Taken either way: a press the model made is used for this picture at most.
+        let last_press = press_left_after_ad(self.last_k_press.take(), ad.is_playing);
         let focus = if is_youtube { osd_inspect::macos::focused_role().ok().flatten() } else { None };
         let own = own_press(last_press, turn, Instant::now());
         let mut step = pause_step(is_youtube, player.is_playing, focus.as_deref(), own);
@@ -1398,14 +1581,11 @@ impl Worker {
             match &again {
                 Ok(player) => time_s = player.time_s.or(time_s),
                 Err(RereadMiss::Failed) => {
-                    session_log::record(
-                        "lesson",
-                        "the player could not be read again: the first read decides",
-                    );
+                    session_log::record(tag, "the player could not be read again: the first read decides");
                 }
                 Err(RereadMiss::Moved) => {
                     session_log::record(
-                        "lesson",
+                        tag,
                         "the page changed before the recheck: the video's state is unknown",
                     );
                 }
@@ -1422,23 +1602,16 @@ impl Worker {
             *self.paused_video.borrow_mut() = Some(PausedVideo { process_id: page.process_id, address });
             paused_at = Some(time_s.unwrap_or_default());
         }
-        let area = player.player.or(page.window_frame);
-        let jpeg = area.and_then(|area| self.capture_area(area, capturer));
-        let capture_ms = started.elapsed().as_millis();
-        let text = jpeg.clone().and_then(PendingText::start);
-        session_log::record(
-            "lesson",
-            &format!(
-                "screen: page {page_ms} ms ({} items{}), youtube {is_youtube}, playing {:?}, model's k {own:?}, pause {step:?}, transcript {} lines, capture {} ms",
-                page.items.len(),
-                if page.is_partial { ", partial" } else { "" },
-                player.is_playing,
-                player.transcript.len(),
-                capture_ms - page_ms,
-            ),
-        );
-        let context = screen_context(&page, &player, is_youtube, None);
-        (Screen { context, video: player.player.map(rect_of), jpeg, paused_at, is_ad_playing: false }, text)
+        VideoReady::Ready(Box::new(ReadyPage {
+            page,
+            page_ms,
+            is_youtube,
+            player,
+            paused_at,
+            is_pause_kept,
+            own,
+            step,
+        }))
     }
 
     /// Skips the YouTube ad read as `ad` when it shows a skip button, else waits for the
@@ -1449,6 +1622,7 @@ impl Worker {
         turn: u64,
         mut ad: video::AdState,
         mut player: Option<osd_inspect::Frame>,
+        tag: &str,
     ) -> AdOutcome {
         let started = Instant::now();
         let mut skipper = ad_skip::AdSkipper::default();
@@ -1460,7 +1634,7 @@ impl Worker {
                 ad_skip::AdAction::Proceed => break,
                 ad_skip::AdAction::GiveUp => {
                     session_log::record(
-                        "lesson",
+                        tag,
                         &format!(
                             "ad still playing after {} ms and {} skip presses",
                             started.elapsed().as_millis(),
@@ -1470,7 +1644,7 @@ impl Worker {
                     return AdOutcome::StillPlaying;
                 }
                 ad_skip::AdAction::Skip => {
-                    if !self.press_skip(turn, player) {
+                    if !self.press_skip(turn, player, tag) {
                         skipper.press_failed();
                     }
                 }
@@ -1490,7 +1664,7 @@ impl Worker {
         // The page is read again in full: the short reads above may have stopped early.
         let page = read_page_for_lesson(PAGE_READ_BUDGET);
         session_log::record(
-            "lesson",
+            tag,
             &format!(
                 "ad gone after {} ms and {} skip presses",
                 started.elapsed().as_millis(),
@@ -1502,7 +1676,7 @@ impl Worker {
 
     /// Presses the skip button of the ad on the front YouTube video page, inside `player`
     /// when its frame is known. True when it went.
-    fn press_skip(&self, turn: u64, player: Option<osd_inspect::Frame>) -> bool {
+    fn press_skip(&self, turn: u64, player: Option<osd_inspect::Frame>, tag: &str) -> bool {
         if self.is_interrupted(turn) || protected_frontmost_app().is_some() {
             return false;
         }
@@ -1511,15 +1685,15 @@ impl Worker {
         };
         match osd_inspect::macos::press_skip_button(SKIP_PRESS_BUDGET, player, &may_press) {
             Ok(video::SkipPress::Pressed) => {
-                session_log::record("lesson", "ad skipped");
+                session_log::record(tag, "ad skipped");
                 true
             }
             Ok(other) => {
-                session_log::record("lesson", &format!("ad skip failed: {}", other.word()));
+                session_log::record(tag, &format!("ad skip failed: {}", other.word()));
                 false
             }
             Err(error) => {
-                session_log::record("lesson", &format!("ad skip failed: {error}"));
+                session_log::record(tag, &format!("ad skip failed: {error}"));
                 false
             }
         }
@@ -1783,6 +1957,42 @@ mod tests {
         assert!(!video.is_on(4242, None), "an address that cannot be read is not a match");
         assert!(!video.is_on(0, None));
         assert!(!video.is_on(-1, Some("https://www.youtube.com/watch?v=abc")));
+    }
+
+    #[test]
+    fn an_earlier_pause_is_kept_for_a_new_board_only_on_the_same_still_paused_video() {
+        let video = paused();
+        let address = Some("https://www.youtube.com/watch?v=abc");
+        // Still paused on the same page: `close` with `resume_video` must be able to play it.
+        assert!(keeps_paused_video(&video, 4242, address, Some(false)));
+        // A player that cannot be read is kept: `close` reads it again before any press.
+        assert!(keeps_paused_video(&video, 4242, address, None));
+        // The person played it again: the pause is no longer this app's.
+        assert!(!keeps_paused_video(&video, 4242, address, Some(true)));
+        // Another video, tab or app: dropped whatever its player says.
+        for is_playing in [Some(false), None, Some(true)] {
+            assert!(!keeps_paused_video(
+                &video,
+                4242,
+                Some("https://www.youtube.com/watch?v=xyz"),
+                is_playing
+            ));
+            assert!(!keeps_paused_video(&video, 4243, address, is_playing));
+            assert!(!keeps_paused_video(&video, 4242, None, is_playing));
+        }
+    }
+
+    #[test]
+    fn a_replay_counts_as_playing_only_when_it_plays_and_close_keeps_its_wording() {
+        assert!(Replay::Played.is_playing() && Replay::AlreadyPlaying.is_playing());
+        for replay in [Replay::NotInFront, Replay::CouldNotPress, Replay::Unreadable] {
+            assert!(!replay.is_playing(), "{replay:?}");
+        }
+        assert_eq!(Replay::Played.sentence(), "The video plays again.");
+        assert_eq!(Replay::AlreadyPlaying.sentence(), "The video is already playing.");
+        assert_eq!(Replay::CouldNotPress.sentence(), "The video could not be resumed.");
+        assert!(Replay::NotInFront.sentence().contains("no longer in front"));
+        assert!(Replay::Unreadable.sentence().contains("the person can press play"));
     }
 
     #[test]
@@ -2090,6 +2300,19 @@ mod tests {
         // A press stamped after `now` (another thread's clock read) still counts.
         let later = Some(press_at(7, now + Duration::from_millis(5), Some(true)));
         assert_eq!(own_press(later, 7, now), OwnPress::PausedIt);
+    }
+
+    #[test]
+    fn a_k_pressed_while_an_ad_played_is_not_taken_as_the_videos_pause() {
+        let now = Instant::now();
+        let press = Some(press_at(7, now, Some(true)));
+        assert_eq!(press_left_after_ad(press, false), press);
+        assert_eq!(press_left_after_ad(press, true), None);
+        assert_eq!(press_left_after_ad(None, true), None);
+        // With the press dropped, a video that plays after the ad is paused by this app.
+        let own = own_press(press_left_after_ad(press, true), 7, now);
+        assert_eq!(own, OwnPress::Absent);
+        assert_eq!(pause_step(true, Some(true), None, own), PauseStep::Press);
     }
 
     #[test]

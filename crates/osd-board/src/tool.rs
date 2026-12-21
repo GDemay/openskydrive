@@ -212,7 +212,7 @@ pub enum Request {
     /// spoken line comes back, so the model never writes the blocks itself.
     Next,
     /// Puts the board away, as [`BoardCall::Close`]; with `resume_video`, the video that
-    /// `explain` paused is played again.
+    /// `explain` or `frame` paused is played again.
     Close {
         /// True when the paused video should play on.
         resume_video: bool,
@@ -242,8 +242,8 @@ pub enum Request {
 }
 
 /// The tool's description and the JSON schema of its arguments, as offered to the model.
-/// `with_lessons` adds `next` and `resume_video`, which only mean something when the
-/// `explain` tool is offered too.
+/// `with_lessons` adds `next`, `again`, `quiz`, `up` and `answer_shown`, which only mean
+/// something when the `explain` tool is offered too.
 pub fn spec(with_lessons: bool) -> (String, Value) {
     let mut description = "A chalkboard shown over the screen for teaching; only the person sees it. \
         `open` it with a title (and optionally the first step's blocks), then `add` one small step \
@@ -252,7 +252,9 @@ pub fn spec(with_lessons: bool) -> (String, Value) {
         part of the board is under the person's mouse pointer and circles it; `save` keeps the board \
         as notes and a PDF in their Documents folder. `frame` shows the paused video frame (or the front \
         window) large as a step and draws `marks` on it; a `frame` right after another draws onto the \
-        same frame. Each result says what was drawn, or why a diagram did not parse."
+        same frame. Before a fresh frame it skips a YouTube ad and pauses a playing video itself; `close` \
+        with `resume_video: true` plays that video again. Each result says what was drawn, or why a \
+        diagram did not parse."
         .to_owned();
     let mut actions = vec!["open", "add", "focus", "back", "clear", "close", "point", "save", "frame"];
     if with_lessons {
@@ -292,15 +294,15 @@ pub fn spec(with_lessons: bool) -> (String, Value) {
             },
             "step": { "type": "integer", "minimum": 1, "description": "For focus: the step number." },
             "marks": crate::frame::marks_schema(),
+            "resume_video": {
+                "type": "boolean",
+                "description": "For close: play the video that frame (or explain) paused.",
+            },
         },
         "required": ["action"],
         "additionalProperties": false,
     });
     if with_lessons {
-        parameters["properties"]["resume_video"] = json!({
-            "type": "boolean",
-            "description": "For close: play the video that explain paused.",
-        });
         parameters["properties"]["answer_shown"] = json!({
             "type": "boolean",
             "description": "For quiz: reveal the current question's short answer instead of the next question.",
@@ -562,7 +564,12 @@ mod tests {
     fn the_spec_names_every_action_and_block_type() {
         let (description, parameters) = spec(false);
         assert!(description.contains("`open`") && description.contains("`close`"));
-        assert!(!description.contains("`next`") && parameters["properties"].get("resume_video").is_none());
+        assert!(!description.contains("`next`"));
+        // `frame` pauses a video in any session, so `close` can always play it again.
+        assert_eq!(parameters["properties"]["resume_video"]["type"], "boolean");
+        assert!(
+            description.contains("pauses a playing video itself") && description.contains("resume_video")
+        );
         assert_eq!(
             parameters["properties"]["action"]["enum"],
             json!(["open", "add", "focus", "back", "clear", "close", "point", "save", "frame"])

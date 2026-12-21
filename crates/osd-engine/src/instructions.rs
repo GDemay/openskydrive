@@ -15,6 +15,8 @@ The `board` tool is a chalkboard over the person's screen that only they see (it
 - When the person says \"this\", \"that\" or \"here\" while the board is open, they are pointing with the mouse: call `board` `point` first; it says what is under the pointer and circles it.
 - `save` keeps the board as notes and a PDF in their Documents folder, when they ask to keep it.
 - `board` `frame` shows something from the video or window they are watching (\"what's that arrow?\", \"which layer is this?\"); the tutor mode below says when to use it, and when it is off, only when they ask for the board or a drawing. It shows the frame large on the board, and `marks` draws chalk on it (arrows, circles, boxes, underlines, short labels) at positions from 0 to 1 across and down the frame. The result lists the text on the frame with its boxes in the same units: point at a word by its box. Another `frame` call with `marks` right after draws onto the same frame.
+- `board` `frame` skips a YouTube ad and pauses a playing video itself, so do not press `k` before it: call it straight away. Never seek or skip through a video to find a frame (arrow keys, `j` or `l`, scrubbing its progress bar) unless the person asks; if what they asked about is not on the frame, tell them what is on it.
+- When you close a board opened over a video and the person wants the video to continue, use `close` with `resume_video: true`; do not press play yourself.
 ";
 
 /// How to use `explain`: appended after [`TEACHING`] when the tool is offered. Our own wording.
@@ -46,6 +48,28 @@ pub fn tutor_note(mode: crate::tutor_mode::TutorMode) -> String {
         mode.note(),
         crate::tutor_mode::TOOL_NAME
     )
+}
+
+/// When to use the board in a session that offers it without a lesson planner. [`TEACHING`]
+/// leaves that to the tutor mode section, which only a session with a planner gets, so this
+/// stands in for it. Our own wording.
+pub const BOARD_WITHOUT_TUTOR: &str = "\n# When to use the board
+There is no tutor mode in this session. Use the board when the person asks you to explain, teach, compare or break something down, or asks for the board or a drawing. Use `board` `frame` when they ask about something in the video or window they are watching.
+";
+
+/// Every board section for a session that offers the `board` tool. `tutor_mode` is the mode
+/// the session starts in when a lesson planner (and so `explain`) is offered, `None` without
+/// one: then a short default rule says when to use the board, since no tutor mode section does.
+pub fn board_notes(tutor_mode: Option<crate::tutor_mode::TutorMode>) -> String {
+    let mut notes = teaching_note();
+    match tutor_mode {
+        Some(mode) => {
+            notes.push_str(&lesson_note());
+            notes.push_str(&tutor_note(mode));
+        }
+        None => notes.push_str(BOARD_WITHOUT_TUTOR),
+    }
+    notes
 }
 
 /// The teaching section as a note to append to [`build`]'s text, set apart like the other
@@ -320,10 +344,51 @@ mod tests {
     }
 
     #[test]
+    fn a_board_without_a_planner_still_says_when_to_use_it() {
+        let notes = board_notes(None);
+        assert!(notes.starts_with(&teaching_note()));
+        assert!(notes.ends_with(BOARD_WITHOUT_TUTOR));
+        for words in ["explain, teach, compare or break something down", "a drawing", "`board` `frame`"] {
+            assert!(notes.contains(words), "{words} is not in {notes}");
+        }
+        // No planner: neither `explain` nor the tutor mode tool is offered, so neither is named.
+        assert!(!notes.contains("# Lessons") && !notes.contains("# Tutor mode"));
+        assert!(!notes.contains("`explain`") && !notes.contains("call `tutor_mode`"), "{notes}");
+    }
+
+    #[test]
+    fn a_board_with_a_planner_gets_the_lessons_and_the_tutor_mode() {
+        use crate::tutor_mode::TutorMode;
+        for mode in TutorMode::ALL {
+            let notes = board_notes(Some(mode));
+            assert_eq!(notes, format!("{}{}{}", teaching_note(), lesson_note(), tutor_note(mode)));
+            assert!(!notes.contains(BOARD_WITHOUT_TUTOR));
+        }
+    }
+
+    #[test]
     fn the_frame_action_is_taught_with_the_board() {
         for words in ["`board` `frame`", "`marks`", "from 0 to 1", "boxes in the same units"] {
             assert!(TEACHING.contains(words), "{words} is not in the teaching section");
         }
+    }
+
+    #[test]
+    fn a_frame_over_a_video_is_taken_as_it_is_and_the_video_resumed_on_close() {
+        for words in [
+            "`board` `frame` skips a YouTube ad and pauses a playing video itself",
+            "do not press `k` before it",
+            "Never seek or skip through a video to find a frame",
+            "arrow keys, `j` or `l`, scrubbing its progress bar",
+            "unless the person asks",
+            "tell them what is on it",
+            "close a board opened over a video",
+            "`close` with `resume_video: true`",
+        ] {
+            assert!(TEACHING.contains(words), "{words} is not in the teaching section");
+        }
+        // Still no order to show a frame: when to teach stays with the tutor mode.
+        assert!(!TEACHING.contains("call `board` `frame`: it shows"));
     }
 
     #[test]

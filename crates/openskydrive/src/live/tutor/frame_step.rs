@@ -5,7 +5,10 @@
 //! The picture is always this app's own capture. The text on it is read here, and its lines
 //! go back to the model with their boxes, so it can point at a word by where it is.
 
-use super::{PAGE_READ_BUDGET, PausedFrame, ReaderClaim, ReaderJob, player_frame_on, read_page_for_lesson};
+use super::{
+    FrameOrigin, PausedFrame, PausedVideo, ReaderClaim, ReaderJob, Replay, VideoReady, ad_skip,
+    player_frame_on,
+};
 use crate::batch;
 use crate::live::{BOARD_WAIT, IS_SHUTTING_DOWN, Worker, protected_frontmost_app};
 use crate::session_log;
@@ -82,12 +85,99 @@ fn frame_call_result(outcome: &Outcome, spots: &[frame::TextSpot]) -> String {
     if is_frame_shown(outcome) { frame::frame_result(&outcome.text, spots) } else { outcome.text.clone() }
 }
 
-/// The picture and lines kept from the lesson's frame, when the board shows that lesson.
+/// The picture and lines kept from the lesson's frame, when the board shows that lesson. A
+/// frame an earlier `frame` captured is only marked onto: a new step is a new capture, so it
+/// shows the screen as it is now.
 fn kept_frame(plan: FramePlan, paused: Option<&PausedFrame>) -> Option<(Vec<u8>, Option<Vec<TextLine>>)> {
     if plan != FramePlan::AddStep {
         return None;
     }
-    paused.map(|kept| (kept.jpeg.clone(), kept.lines.clone()))
+    paused
+        .filter(|kept| kept.origin == FrameOrigin::Lesson)
+        .map(|kept| (kept.jpeg.clone(), kept.lines.clone()))
+}
+
+/// What a `frame` that showed nothing does about the video it paused itself
+/// (`pause.paused_here`), or about a pause kept from an earlier board for the board it
+/// meant to open (`pause.is_pause_kept`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PauseUndo {
+    /// This call paused nothing and holds no earlier pause: nothing to do.
+    Nothing,
+    /// Play the video paused at this time again, as `close` with `resume_video` does.
+    PlayAgain(f64),
+    /// The person stopped, so nothing is pressed: the result says it is paused at this time.
+    Tell(f64),
+    /// A pause kept from an earlier board was meant for the board this call did not open:
+    /// with no board up it is no longer kept, and the result says the video is still paused
+    /// (at this time, when the player said).
+    HandBack(Option<f64>),
+}
+
+/// Decides [`PauseUndo`] for a `frame` that showed nothing: `is_stopped` when the person
+/// stopped or the session is ending, when no key may be pressed; `is_board_open` when a
+/// board is up, which keeps any pause for `close` with `resume_video`.
+fn pause_undo(pause: FramePause, is_stopped: bool, is_board_open: bool) -> PauseUndo {
+    match pause.paused_here {
+        Some(at) if is_stopped => PauseUndo::Tell(at),
+        Some(at) => PauseUndo::PlayAgain(at),
+        None if pause.is_pause_kept && !is_board_open => PauseUndo::HandBack(pause.paused_at),
+        None => PauseUndo::Nothing,
+    }
+}
+
+/// Takes, for a `frame` that opens a new board (`plan`), the video paused for an earlier
+/// board out of `record`, for `ready_video` to keep when it is still paused in front. A step
+/// on an open board leaves the record alone: a pause made while that board is up is its own.
+fn take_earlier_pause(plan: FramePlan, record: &mut Option<PausedVideo>) -> Option<PausedVideo> {
+    if plan == FramePlan::OpenBoard { record.take() } else { None }
+}
+
+/// Puts `earlier` back in `record` when the video could not be got ready (an ad still plays,
+/// or the person stopped) so the earlier board's pause is not lost; a pause recorded since
+/// stays.
+fn hand_back_earlier_pause(record: &mut Option<PausedVideo>, earlier: Option<PausedVideo>) {
+    if record.is_none() {
+        *record = earlier;
+    }
+}
+
+/// What became of the video a `frame` that showed nothing had paused.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PauseLeft {
+    /// Nothing was paused by the call.
+    NothingPaused,
+    /// It plays again.
+    PlaysAgain,
+    /// It is still paused at this time; `is_board_open` when a board (which keeps the pause
+    /// for `close` with `resume_video`) is up.
+    StillPaused { at: f64, is_board_open: bool },
+    /// A video paused for an earlier board stays paused (at this time, when known) and no
+    /// board is up to play it again.
+    EarlierStillPaused { at: Option<f64> },
+}
+
+/// `result` of a `frame` that showed nothing, with what became of the video it paused.
+fn unshown_frame_result(result: &str, left: PauseLeft) -> String {
+    match left {
+        PauseLeft::NothingPaused => result.to_owned(),
+        PauseLeft::PlaysAgain => {
+            format!("{result} The video this call had paused plays again.")
+        }
+        PauseLeft::StillPaused { at, is_board_open: true } => {
+            format!("{result} {}", paused_note(Some(at)).unwrap_or_default())
+        }
+        PauseLeft::StillPaused { at, is_board_open: false } => format!(
+            "{result} The video was paused at {} for this frame and could not be played again; tell the \
+             person it is paused so they can press play.",
+            osd_board::lesson::clock(at)
+        ),
+        PauseLeft::EarlierStillPaused { at } => format!(
+            "{result} The video paused for an earlier board is still paused{}; no board is up, so tell the \
+             person it is paused so they can press play.",
+            at.map(|at| format!(" at {}", osd_board::lesson::clock(at))).unwrap_or_default()
+        ),
+    }
 }
 
 impl Worker {
@@ -122,25 +212,53 @@ impl Worker {
                         outcome.text
                     ),
                 );
-                return outcome.text;
+                if !has_missed_marks(&outcome) {
+                    return outcome.text;
+                }
+                // The frame the board shows is the one kept: its text says what is there.
+                let spots =
+                    self.paused_frame.borrow().as_ref().and_then(|kept| {
+                        kept.lines.as_deref().map(|lines| frame::text_spots(spot_lines(lines)))
+                    });
+                return frame::missed_marks_result(&outcome.text, spots.as_deref());
             }
             FramePlan::AddStep | FramePlan::OpenBoard => {}
         }
         // The lesson's frame while its board is up; otherwise what is in front now.
         let kept = kept_frame(plan, self.paused_frame.borrow().as_ref());
         let is_fresh = kept.is_none();
-        let Some((jpeg, lines)) =
-            kept.or_else(|| self.capture_front_frame(capturer).map(|jpeg| (jpeg, None)))
-        else {
-            return "Not done: no frame could be captured (nothing readable in front, or a protected app). \
-                    Describe it in words instead."
-                .to_owned();
+        let (jpeg, lines, pause) = match kept {
+            Some((jpeg, lines)) => (jpeg, lines, FramePause::default()),
+            None => match self.capture_front_frame(plan, turn, capturer) {
+                FreshFrame::Captured { jpeg, pause } => (jpeg, None, pause),
+                FreshFrame::AdPlaying => {
+                    session_log::record("board", "frame not shown: an ad is still playing");
+                    return ad_skip::frame_ad_result();
+                }
+                FreshFrame::Stopped => return batch::INTERRUPTED.to_owned(),
+                FreshFrame::Missing { pause } => {
+                    return self.frame_not_shown(
+                        "Not done: no frame could be captured (nothing readable in front, or a protected \
+                         app). Describe it in words instead.",
+                        pause,
+                        plan,
+                        turn,
+                        capturer,
+                    );
+                }
+            },
         };
         let Some(picture) = FramePicture::from_jpeg(&jpeg) else {
-            return "Not done: the frame could not be put on the board.".to_owned();
+            return self.frame_not_shown(
+                "Not done: the frame could not be put on the board.",
+                pause,
+                plan,
+                turn,
+                capturer,
+            );
         };
-        let lines = match lines {
-            Some(lines) => lines,
+        let (lines, read) = match lines {
+            Some(lines) => (lines, None),
             None => {
                 let read = read_lines_now(&jpeg);
                 // The lesson's frame keeps a read that worked, so the next `frame` need not wait.
@@ -151,11 +269,11 @@ impl Worker {
                 {
                     kept.lines = Some(read.clone());
                 }
-                read.unwrap_or_default()
+                (read.clone().unwrap_or_default(), read)
             }
         };
         if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
-            return batch::INTERRUPTED.to_owned();
+            return self.frame_not_shown(batch::INTERRUPTED, pause, plan, turn, capturer);
         }
         let blocks = vec![Block::Frame { picture, marks }];
         let is_open = plan == FramePlan::AddStep;
@@ -168,15 +286,23 @@ impl Worker {
         let outcome = board.call_unless_stopped(call, since, BOARD_WAIT);
         // A board the model opens itself is not the planned lesson; one that did not open
         // leaves the lesson as it was.
-        if !is_open && is_frame_shown(&outcome) {
+        let is_shown = is_frame_shown(&outcome);
+        if !is_open && is_shown {
             self.forget_lesson();
+        }
+        // A fresh frame on the board is kept like a lesson's until the board closes, so a
+        // later `frame` and missed marks speak of the picture the person sees.
+        if is_fresh && is_shown {
+            *self.paused_frame.borrow_mut() =
+                Some(PausedFrame { jpeg, lines: read, origin: FrameOrigin::FrameBoard });
         }
         let spots = frame::text_spots(spot_lines(&lines));
         session_log::record(
             "board",
             &format!(
-                "frame ({}, {} text lines) in {} ms{}: {}",
+                "frame ({}{}, {} text lines) in {} ms{}: {}",
                 if is_fresh { "fresh capture" } else { "paused frame" },
+                if pause.paused_here.is_some() { ", video paused" } else { "" },
                 spots.len(),
                 started.elapsed().as_millis(),
                 outcome
@@ -188,23 +314,161 @@ impl Worker {
                 outcome.text
             ),
         );
-        let result = frame_call_result(&outcome, &spots);
+        if !is_shown {
+            return self.frame_not_shown(&outcome.text, pause, plan, turn, capturer);
+        }
+        let mut result = frame_call_result(&outcome, &spots);
+        if let Some(note) = paused_note(pause.paused_at) {
+            result = osd_board::lesson::add_directions(&result, &note);
+        }
         match lesson_note {
             Some(note) => osd_board::lesson::add_directions(&result, note),
             None => result,
         }
     }
 
-    /// The video player in front, or the front window, captured now; `None` while asleep, in
-    /// a protected app, or when nothing can be read or captured.
-    fn capture_front_frame(&self, capturer: &mut Option<ScreenCapturer>) -> Option<Vec<u8>> {
-        if self.shared.is_asleep.load(Ordering::SeqCst) || protected_frontmost_app().is_some() {
-            return None;
-        }
-        let page = read_page_for_lesson(PAGE_READ_BUDGET);
-        let area = player_frame_on(&page).or(page.window_frame)?;
-        self.capture_area(area, capturer)
+    /// The result of a `frame` that put nothing up (`result` says why). A video this call
+    /// paused (`pause.paused_here`) is played again through `close`'s resume path, unless the
+    /// person stopped; when it stays paused the result says so. The pause is kept only while
+    /// a board is up (`plan` is a step on an open board), for `close` with `resume_video`; a
+    /// pause kept from an earlier board for the board not opened is let go the same way.
+    fn frame_not_shown(
+        &self,
+        result: &str,
+        pause: FramePause,
+        plan: FramePlan,
+        turn: u64,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> String {
+        let is_board_open = plan == FramePlan::AddStep;
+        let left = match pause_undo(pause, self.is_interrupted(turn), is_board_open) {
+            PauseUndo::Nothing => PauseLeft::NothingPaused,
+            PauseUndo::HandBack(at) => {
+                *self.paused_video.borrow_mut() = None;
+                session_log::record("board", "frame not shown: the earlier board's pause is let go");
+                PauseLeft::EarlierStillPaused { at }
+            }
+            PauseUndo::Tell(at) => {
+                if !is_board_open {
+                    *self.paused_video.borrow_mut() = None;
+                }
+                PauseLeft::StillPaused { at, is_board_open }
+            }
+            PauseUndo::PlayAgain(at) => {
+                let paused = self.paused_video.borrow_mut().take();
+                let replay = paused.as_ref().map(|paused| self.play_paused_video(paused, turn, capturer));
+                session_log::record(
+                    "board",
+                    &format!("frame not shown, playing its paused video: {replay:?}"),
+                );
+                if replay.is_some_and(Replay::is_playing) {
+                    PauseLeft::PlaysAgain
+                } else {
+                    if is_board_open {
+                        *self.paused_video.borrow_mut() = paused;
+                    }
+                    PauseLeft::StillPaused { at, is_board_open }
+                }
+            }
+        };
+        unshown_frame_result(result, left)
     }
+
+    /// The video player in front, or the front window, captured now. A YouTube video goes
+    /// through the same handling as `explain`'s: an ad is skipped or waited out first and a
+    /// playing video is paused (and kept for `close` with `resume_video`), so the frame is of
+    /// the video and holds still while it is marked.
+    fn capture_front_frame(
+        &self,
+        plan: FramePlan,
+        turn: u64,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> FreshFrame {
+        // Before the earlier pause is taken: nothing here touches the video, so the record
+        // stays as it was.
+        if self.shared.is_asleep.load(Ordering::SeqCst) || protected_frontmost_app().is_some() {
+            return FreshFrame::Missing { pause: FramePause::default() };
+        }
+        // A video paused for an earlier board is this one's only while it stays paused on the
+        // same page (`ready_video` keeps it then); one paused while this board is up stays its
+        // own.
+        let earlier_pause = take_earlier_pause(plan, &mut self.paused_video.borrow_mut());
+        let held_back = earlier_pause.clone();
+        let started = Instant::now();
+        let ready = match self.ready_video(turn, capturer, "board", earlier_pause) {
+            VideoReady::Ready(ready) => ready,
+            VideoReady::AdPlaying => {
+                hand_back_earlier_pause(&mut self.paused_video.borrow_mut(), held_back);
+                return FreshFrame::AdPlaying;
+            }
+            VideoReady::Stopped => {
+                hand_back_earlier_pause(&mut self.paused_video.borrow_mut(), held_back);
+                return FreshFrame::Stopped;
+            }
+        };
+        let pause = FramePause {
+            paused_at: ready.paused_time(),
+            paused_here: ready.paused_at,
+            is_pause_kept: ready.is_pause_kept,
+        };
+        let area = ready.player.player.or_else(|| player_frame_on(&ready.page)).or(ready.page.window_frame);
+        let jpeg = area.and_then(|area| self.capture_area(area, capturer));
+        session_log::record(
+            "board",
+            &format!(
+                "frame screen: {}, capture {} ms",
+                ready.summary(),
+                started.elapsed().as_millis().saturating_sub(ready.page_ms)
+            ),
+        );
+        match jpeg {
+            Some(jpeg) => FreshFrame::Captured { jpeg, pause },
+            None => FreshFrame::Missing { pause },
+        }
+    }
+}
+
+/// Where the video under a fresh frame is paused.
+#[derive(Debug, Clone, Copy, Default)]
+struct FramePause {
+    /// Where it is paused for the board: by this call, or kept from an earlier board.
+    paused_at: Option<f64>,
+    /// Where this call itself paused it, to play it again when nothing is shown.
+    paused_here: Option<f64>,
+    /// True when the pause was kept from an earlier board for the board this call opens.
+    is_pause_kept: bool,
+}
+
+/// What came of capturing a fresh frame.
+enum FreshFrame {
+    /// The picture, and where the video is paused.
+    Captured { jpeg: Vec<u8>, pause: FramePause },
+    /// An ad plays and could not be skipped in time: nothing is shown.
+    AdPlaying,
+    /// The person stopped, or the session is ending.
+    Stopped,
+    /// Nothing could be read or captured (asleep, a protected app, no window), with where
+    /// the video was paused, by this call or kept from an earlier board, before it failed.
+    Missing { pause: FramePause },
+}
+
+/// The direction added to a shown frame's result when this call paused the video at
+/// `paused_at` seconds: it stays paused while the board is up, and how to play it again.
+fn paused_note(paused_at: Option<f64>) -> Option<String> {
+    let time = paused_at?;
+    Some(format!(
+        "The video is paused at {} for this frame; do not pause, play or seek it yourself. If the person \
+         wants it to continue, close the board with `close` and `resume_video: true`.",
+        osd_board::lesson::clock(time)
+    ))
+}
+
+/// True when the board answered a `Mark` call and not every mark was drawn: it refused the
+/// call, or a mark failed or fell back. A stop or no answer in time is not a miss.
+fn has_missed_marks(outcome: &Outcome) -> bool {
+    outcome.reply.as_ref().is_some_and(|reply| {
+        !reply.is_ok || reply.marks.iter().any(|mark| !matches!(mark, BlockOutcome::Drawn))
+    })
 }
 
 /// Reads the text on `jpeg` now, unless the reader is busy; waits up to [`FRESH_TEXT_WAIT`].
@@ -317,9 +581,13 @@ mod tests {
         assert_eq!(plan_frame(Some(&with_text), true), FramePlan::AddStep);
     }
 
+    fn lesson_frame(jpeg: Vec<u8>, lines: Option<Vec<TextLine>>) -> PausedFrame {
+        PausedFrame { jpeg, lines, origin: FrameOrigin::Lesson }
+    }
+
     #[test]
     fn the_lessons_frame_is_reused_only_for_a_step_on_its_open_board() {
-        let paused = PausedFrame { jpeg: vec![1, 2, 3], lines: None };
+        let paused = lesson_frame(vec![1, 2, 3], None);
         for plan in [FramePlan::Busy, FramePlan::MarkShownFrame, FramePlan::OpenBoard] {
             assert!(kept_frame(plan, Some(&paused)).is_none(), "{plan:?}");
         }
@@ -328,14 +596,31 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_boards_own_capture_takes_marks_but_a_new_step_captures_afresh() {
+        let own = PausedFrame {
+            jpeg: vec![4, 5],
+            lines: Some(vec![line("784", 0.9)]),
+            origin: FrameOrigin::FrameBoard,
+        };
+        // A `frame` without marks after the screen changed must not show the old picture.
+        assert!(kept_frame(FramePlan::AddStep, Some(&own)).is_none());
+        for plan in [FramePlan::Busy, FramePlan::MarkShownFrame, FramePlan::OpenBoard] {
+            assert!(kept_frame(plan, Some(&own)).is_none(), "{plan:?}");
+        }
+        // Marks still go onto the frame the board shows.
+        let board = open_board(vec![frame_step()]);
+        assert_eq!(plan_frame(Some(&board), true), FramePlan::MarkShownFrame);
+    }
+
+    #[test]
     fn unread_text_stays_unread_and_text_read_as_empty_stays_read() {
-        let unread = PausedFrame { jpeg: vec![9], lines: None };
+        let unread = lesson_frame(vec![9], None);
         let (_, lines) = kept_frame(FramePlan::AddStep, Some(&unread)).expect("kept");
         assert!(lines.is_none(), "an unread frame is read again by `frame`");
-        let empty = PausedFrame { jpeg: vec![9], lines: Some(vec![]) };
+        let empty = lesson_frame(vec![9], Some(vec![]));
         let (_, lines) = kept_frame(FramePlan::AddStep, Some(&empty)).expect("kept");
         assert_eq!(lines.map(|lines| lines.len()), Some(0));
-        let found = PausedFrame { jpeg: vec![9], lines: Some(vec![line("784", 0.9)]) };
+        let found = lesson_frame(vec![9], Some(vec![line("784", 0.9)]));
         let (_, lines) = kept_frame(FramePlan::AddStep, Some(&found)).expect("kept");
         assert_eq!(lines.expect("read")[0].text, "784");
     }
@@ -380,6 +665,130 @@ mod tests {
             assert_eq!(result, failed.text);
             assert!(!result.contains("marks") && !result.contains("frame_text") && !result.contains("784"));
         }
+    }
+
+    #[test]
+    fn a_frame_that_paused_the_video_says_where_and_how_to_play_it_again() {
+        assert_eq!(paused_note(None), None);
+        let note = paused_note(Some(83.6)).expect("a note");
+        assert!(note.contains("paused at 1:23"), "{note}");
+        assert!(note.contains("do not pause, play or seek it yourself"), "{note}");
+        assert!(note.contains("`close` and `resume_video: true`"), "{note}");
+        // It goes with the directions, ahead of the text read off the frame.
+        let spots = frame::text_spots(spot_lines(&[line("784", 0.9)]));
+        let shown = outcome("Step 1 is on the board.", reply(true, vec![BlockOutcome::Drawn]));
+        let result = osd_board::lesson::add_directions(&frame_call_result(&shown, &spots), &note);
+        let notice = result.find("Lesson content").expect("content");
+        assert!(result.find("resume_video").is_some_and(|at| at < notice), "{result}");
+    }
+
+    fn mark_reply(is_ok: bool, marks: Vec<BlockOutcome>) -> Option<PageReply> {
+        Some(PageReply { id: 2, is_ok, marks, steps: 1, ..PageReply::default() })
+    }
+
+    #[test]
+    fn marks_count_as_missed_only_when_the_board_answered_and_one_was_not_drawn() {
+        let drawn =
+            outcome("2 marks are drawn.", mark_reply(true, vec![BlockOutcome::Drawn, BlockOutcome::Drawn]));
+        assert!(!has_missed_marks(&drawn));
+        let missed = [
+            mark_reply(true, vec![BlockOutcome::Drawn, BlockOutcome::Failed("off".to_owned())]),
+            mark_reply(true, vec![BlockOutcome::FellBack("size".to_owned())]),
+            mark_reply(false, vec![]),
+        ];
+        for reply in missed {
+            assert!(has_missed_marks(&outcome("x", reply)));
+        }
+        assert!(!has_missed_marks(&outcome(osd_board::state::STOPPED, None)));
+        assert!(!has_missed_marks(&outcome(osd_board::state::NO_ANSWER, None)));
+    }
+
+    #[test]
+    fn missed_marks_on_the_kept_frame_give_its_text_with_boxes_and_say_to_fix_or_tell() {
+        let kept = lesson_frame(vec![9], Some(vec![line("Skip ad", 0.9), line("Visit site", 0.5)]));
+        let spots = kept.lines.as_deref().map(|lines| frame::text_spots(spot_lines(lines)));
+        let result = frame::missed_marks_result("On the frame: mark 1 was not drawn.", spots.as_deref());
+        assert!(result.starts_with("On the frame: mark 1 was not drawn."), "{result}");
+        assert!(result.contains("Fix the marks and call `board` `frame` again"), "{result}");
+        assert!(result.contains("tell them plainly what is on it"), "{result}");
+        assert!(result.contains("Skip ad") && result.contains("Visit site"), "{result}");
+        assert!(result.contains("\"box\""), "{result}");
+    }
+
+    #[test]
+    fn a_frame_that_showed_nothing_plays_its_own_pause_again_unless_the_person_stopped() {
+        let here = |at: Option<f64>| FramePause { paused_at: at, paused_here: at, is_pause_kept: false };
+        for is_board_open in [false, true] {
+            assert_eq!(pause_undo(here(None), false, is_board_open), PauseUndo::Nothing);
+            assert_eq!(pause_undo(here(None), true, is_board_open), PauseUndo::Nothing);
+            assert_eq!(pause_undo(here(Some(83.6)), false, is_board_open), PauseUndo::PlayAgain(83.6));
+            // After a stop nothing is pressed: the result says where it is paused instead.
+            assert_eq!(pause_undo(here(Some(83.6)), true, is_board_open), PauseUndo::Tell(83.6));
+        }
+    }
+
+    #[test]
+    fn a_kept_earlier_pause_is_handed_back_when_the_board_did_not_open() {
+        let kept = |at: Option<f64>| FramePause { paused_at: at, paused_here: None, is_pause_kept: true };
+        // No board came up: the earlier pause is let go and the model told, stopped or not.
+        assert_eq!(pause_undo(kept(Some(83.6)), false, false), PauseUndo::HandBack(Some(83.6)));
+        assert_eq!(pause_undo(kept(Some(83.6)), true, false), PauseUndo::HandBack(Some(83.6)));
+        assert_eq!(pause_undo(kept(None), false, false), PauseUndo::HandBack(None));
+        // A board that is up keeps its pause for `close` with `resume_video`.
+        assert_eq!(pause_undo(kept(Some(83.6)), false, true), PauseUndo::Nothing);
+        let reason = "Not done: the frame could not be put on the board.";
+        let told = unshown_frame_result(reason, PauseLeft::EarlierStillPaused { at: Some(83.6) });
+        assert!(told.starts_with(reason) && told.contains("still paused at 1:23"), "{told}");
+        assert!(told.contains("press play") && !told.contains("resume_video"), "{told}");
+        let untimed = unshown_frame_result(reason, PauseLeft::EarlierStillPaused { at: None });
+        assert!(untimed.contains("is still paused; no board is up"), "{untimed}");
+    }
+
+    fn paused_video(process_id: i32) -> PausedVideo {
+        PausedVideo { process_id, address: "https://www.youtube.com/watch?v=x".to_owned() }
+    }
+
+    #[test]
+    fn only_a_new_board_takes_the_earlier_pause_and_a_failed_ready_puts_it_back() {
+        let mut record = Some(paused_video(1));
+        for plan in [FramePlan::AddStep, FramePlan::MarkShownFrame, FramePlan::Busy] {
+            assert_eq!(take_earlier_pause(plan, &mut record), None, "{plan:?}");
+            assert_eq!(record, Some(paused_video(1)), "{plan:?}");
+        }
+        let earlier = take_earlier_pause(FramePlan::OpenBoard, &mut record);
+        assert_eq!((earlier.clone(), record.clone()), (Some(paused_video(1)), None));
+        // An ad or a stop before the video was got ready: the earlier pause is put back.
+        hand_back_earlier_pause(&mut record, earlier);
+        assert_eq!(record, Some(paused_video(1)));
+        // A pause recorded since is newer and stays.
+        let mut newer = Some(paused_video(2));
+        hand_back_earlier_pause(&mut newer, Some(paused_video(1)));
+        assert_eq!(newer, Some(paused_video(2)));
+        hand_back_earlier_pause(&mut newer, None);
+        assert_eq!(newer, Some(paused_video(2)));
+    }
+
+    #[test]
+    fn a_frame_that_showed_nothing_says_what_became_of_the_video_it_paused() {
+        let reason = "Not done: the frame could not be put on the board.";
+        assert_eq!(unshown_frame_result(reason, PauseLeft::NothingPaused), reason);
+        let played = unshown_frame_result(reason, PauseLeft::PlaysAgain);
+        assert!(played.starts_with(reason) && played.contains("plays again"), "{played}");
+        // A board is up: it keeps the pause, so `close` with `resume_video` plays it.
+        let on_board = unshown_frame_result(reason, PauseLeft::StillPaused { at: 83.6, is_board_open: true });
+        assert!(on_board.starts_with(reason), "{on_board}");
+        assert!(on_board.contains("paused at 1:23") && on_board.contains("resume_video: true"), "{on_board}");
+        // No board is up: the person is told to press play; no `close` is suggested.
+        let no_board =
+            unshown_frame_result(reason, PauseLeft::StillPaused { at: 83.6, is_board_open: false });
+        assert!(no_board.starts_with(reason), "{no_board}");
+        assert!(no_board.contains("paused at 1:23") && no_board.contains("press play"), "{no_board}");
+        assert!(!no_board.contains("resume_video"), "{no_board}");
+        let stopped = unshown_frame_result(
+            batch::INTERRUPTED,
+            PauseLeft::StillPaused { at: 5.0, is_board_open: false },
+        );
+        assert!(stopped.starts_with(batch::INTERRUPTED) && stopped.contains("paused at 0:05"), "{stopped}");
     }
 
     #[test]
