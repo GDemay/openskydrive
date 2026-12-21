@@ -435,6 +435,8 @@ pub(super) enum Replay {
     CouldNotPress,
     /// Its player could not be read: nothing was pressed.
     Unreadable,
+    /// Listening is asleep or paused: nothing was read or pressed.
+    Quiet,
 }
 
 impl Replay {
@@ -453,6 +455,7 @@ impl Replay {
             Self::Unreadable => {
                 "The video was not resumed: its player could not be read, so the person can press play."
             }
+            Self::Quiet => "The video was not resumed: listening is asleep or paused.",
         }
     }
 }
@@ -1445,6 +1448,11 @@ impl Worker {
         turn: u64,
         capturer: &mut Option<ScreenCapturer>,
     ) -> Replay {
+        // Asleep or paused, the page is not read and no key is pressed.
+        if self.shared.is_quiet() {
+            session_log::record("lesson", "video not resumed: asleep or paused");
+            return Replay::Quiet;
+        }
         let page = osd_inspect::macos::read_front_page(RESUME_READ_BUDGET).ok();
         let is_same_video =
             page.as_ref().is_some_and(|page| paused.is_on(page.process_id, page.address.as_deref()));
@@ -1479,7 +1487,7 @@ impl Worker {
         capturer: &mut Option<ScreenCapturer>,
         earlier_pause: Option<PausedVideo>,
     ) -> (Screen, Option<PendingText>) {
-        if self.shared.is_asleep.load(Ordering::SeqCst) || protected_frontmost_app().is_some() {
+        if self.shared.is_quiet() || protected_frontmost_app().is_some() {
             return (Screen::default(), None);
         }
         let started = Instant::now();
@@ -1744,10 +1752,7 @@ impl Worker {
     /// Whether the front page's YouTube player is playing, read just before the model's own
     /// `k`; `None` when it is not a YouTube video, cannot be read, or this app presses the key.
     pub(super) fn player_before_model_k(&self) -> Option<bool> {
-        if self.is_pressing_own_k.get()
-            || self.shared.is_asleep.load(Ordering::SeqCst)
-            || protected_frontmost_app().is_some()
-        {
+        if self.is_pressing_own_k.get() || self.shared.is_quiet() || protected_frontmost_app().is_some() {
             return None;
         }
         let page = osd_inspect::macos::read_front_page(BEFORE_K_READ_BUDGET).ok()?;
@@ -1985,7 +1990,7 @@ mod tests {
     #[test]
     fn a_replay_counts_as_playing_only_when_it_plays_and_close_keeps_its_wording() {
         assert!(Replay::Played.is_playing() && Replay::AlreadyPlaying.is_playing());
-        for replay in [Replay::NotInFront, Replay::CouldNotPress, Replay::Unreadable] {
+        for replay in [Replay::NotInFront, Replay::CouldNotPress, Replay::Unreadable, Replay::Quiet] {
             assert!(!replay.is_playing(), "{replay:?}");
         }
         assert_eq!(Replay::Played.sentence(), "The video plays again.");

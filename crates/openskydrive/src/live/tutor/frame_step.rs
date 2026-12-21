@@ -386,7 +386,7 @@ impl Worker {
     ) -> FreshFrame {
         // Before the earlier pause is taken: nothing here touches the video, so the record
         // stays as it was.
-        if self.shared.is_asleep.load(Ordering::SeqCst) || protected_frontmost_app().is_some() {
+        if self.shared.is_quiet() || protected_frontmost_app().is_some() {
             return FreshFrame::Missing { pause: FramePause::default() };
         }
         // A video paused for an earlier board is this one's only while it stays paused on the
