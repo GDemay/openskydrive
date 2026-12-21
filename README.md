@@ -114,8 +114,9 @@ Applications and opens it. The app then asks for two things, once:
    right page of System Settings for each.
 
 After that it is listening. Open OpenSkyDrive from Applications or Spotlight whenever you want
-it; `◉ OSD` in the menu bar stops or quits it and shows an estimate of what the API use has cost
-since it started, and pressing Escape twice stops what it is doing.
+it; `◉ OSD` in the menu bar pauses or quits it and shows an estimate of what the API use has
+cost since it started, and pressing Escape twice stops what it is doing and pauses listening
+until pressed again.
 
 > Releases are not yet notarised by Apple. The command above works as it is; an app
 > downloaded in a browser is blocked by macOS until you allow it under System Settings >
@@ -168,7 +169,8 @@ While a session runs:
 
 - **Just talk.** A real request stops the assistant and gets an answer. Noise, a hum or a
   "wow" only pauses it for a moment, and it carries on where it was.
-- **Press Escape twice** to stop it without speaking.
+- **Press Escape twice** to stop it without speaking; it stops listening until you press
+  Escape twice again.
 - **Use the mouse or keyboard yourself** and the running batch of actions is abandoned.
 - **Watch the wing.** The assistant has its own cursor, shaped like the logo, with the tip
   where it clicks. It flies to where it acts and leaves a short trail, and a ring spreads
