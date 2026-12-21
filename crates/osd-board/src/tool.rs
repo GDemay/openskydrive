@@ -120,6 +120,42 @@ pub enum BoardCall {
     Clear,
     /// Fades the board out.
     Close,
+    /// Asks what is at a point of the page, in CSS pixels from its top-left corner, and
+    /// circles it briefly. Made by the app from the pointer, never read from the model.
+    Hit {
+        /// Distance from the page's left edge.
+        x: i32,
+        /// Distance from the page's top edge.
+        y: i32,
+    },
+    /// Lists every diagram node on the board with its centre: for checks and measurements.
+    Nodes,
+    /// Sets the board aside and opens a child board in its place, for a closer look at one
+    /// part; the board's frame and pinned picture stay.
+    Drill {
+        /// The child board's title, with the way down to it.
+        title: String,
+        /// True while the child's lesson is being written.
+        is_thinking: bool,
+    },
+    /// Puts the board set aside by the last [`BoardCall::Drill`] back, as it was.
+    Up,
+    /// Shows one check question on the board, and its short answer when revealed.
+    Quiz {
+        /// The question's number, from 1.
+        number: usize,
+        /// How many questions there are.
+        total: usize,
+        /// The question.
+        question: String,
+        /// The short model answer, once it is to be shown.
+        answer: Option<String>,
+    },
+    /// Lays the whole board out below the visible page for a PDF, or takes that copy away.
+    Sheet {
+        /// True to lay it out, false to take it away.
+        is_on: bool,
+    },
 }
 
 impl BoardCall {
@@ -132,6 +168,12 @@ impl BoardCall {
             Self::Back => "back",
             Self::Clear => "clear",
             Self::Close => "close",
+            Self::Hit { .. } => "hit",
+            Self::Nodes => "nodes",
+            Self::Drill { .. } => "drill",
+            Self::Up => "up",
+            Self::Quiz { .. } => "quiz",
+            Self::Sheet { .. } => "sheet",
         }
     }
 
@@ -158,6 +200,20 @@ pub enum Request {
         /// True when the paused video should play on.
         resume_video: bool,
     },
+    /// Says which board element is under the person's pointer, and circles it.
+    Point,
+    /// Leaves a closer-look board and returns to the board it was opened from.
+    Up,
+    /// Repeats the current lesson step's line.
+    Again,
+    /// Shows the lesson's next check question; with `answer_shown`, reveals the current
+    /// question's short answer instead.
+    Quiz {
+        /// True to reveal the current question's answer.
+        answer_shown: bool,
+    },
+    /// Saves the lesson (with its closer looks) as notes and a PDF of the board.
+    Save,
 }
 
 /// The tool's description and the JSON schema of its arguments, as offered to the model.
@@ -167,18 +223,23 @@ pub fn spec(with_lessons: bool) -> (String, Value) {
     let mut description = "A chalkboard shown over the screen for teaching; only the person sees it. \
         `open` it with a title (and optionally the first step's blocks), then `add` one small step \
         at a time while you talk about it. `focus` highlights an earlier step by number, `back` \
-        takes the last step off, `clear` empties the board, `close` puts it away. Each result \
-        says what was drawn, or why a diagram did not parse."
+        takes the last step off, `clear` empties the board, `close` puts it away. `point` says which \
+        part of the board is under the person's mouse pointer and circles it; `save` keeps the board \
+        as notes and a PDF in their Documents folder. Each result says what was drawn, or why a \
+        diagram did not parse."
         .to_owned();
-    let mut actions = vec!["open", "add", "focus", "back", "clear", "close"];
+    let mut actions = vec!["open", "add", "focus", "back", "clear", "close", "point", "save"];
     if with_lessons {
         description.push_str(
             " After `explain`, `next` draws the planned lesson's next step and gives the line to say: \
-             use it for every step of the lesson, not `add` (an `add` while planned steps are left draws \
-             the next planned step instead of your blocks). To leave a lesson, `open` a new board or `close` \
-             this one. `close` with `resume_video: true` also plays the video `explain` paused.",
+             use `next` for each planned step, and `add` only for an extra step of your own, such as \
+             answering a question (the lesson keeps its place). `again` gives the current step's line once \
+             more and `back` steps the lesson back too; `quiz` shows the check questions one at a time \
+             (`answer_shown: true` reveals the current one's answer); `up` leaves a closer look for the \
+             board it came from. To leave a lesson, `open` a new board or `close` this one. `close` with \
+             `resume_video: true` also plays the video `explain` paused.",
         );
-        actions.push("next");
+        actions.extend(["next", "again", "quiz", "up"]);
     }
     let mut parameters = json!({
         "type": "object",
@@ -213,21 +274,40 @@ pub fn spec(with_lessons: bool) -> (String, Value) {
             "type": "boolean",
             "description": "For close: play the video that explain paused.",
         });
+        parameters["properties"]["answer_shown"] = json!({
+            "type": "boolean",
+            "description": "For quiz: reveal the current question's short answer instead of the next question.",
+        });
     }
     (description, parameters)
 }
 
-/// Reads a call's arguments, including the lesson actions: `next`, and `close` with
-/// `resume_video`.
+/// Reads a call's arguments, including the actions the app carries out beyond drawing:
+/// `next`, `again`, `quiz`, `up`, `point`, `save`, and `close` with `resume_video`.
 ///
 /// # Errors
 /// Returns a short reason, meant for the model, when the arguments are not a valid call.
 pub fn parse_request(arguments: &str) -> Result<Request, String> {
     let mut object = parse_object(arguments)?;
     match object.get("action").and_then(Value::as_str) {
-        Some("next") => {
-            only_keys(&object, &["action"], "next")?;
-            Ok(Request::Next)
+        Some(action @ ("next" | "point" | "up" | "again" | "save")) => {
+            only_keys(&object, &["action"], action)?;
+            Ok(match action {
+                "next" => Request::Next,
+                "point" => Request::Point,
+                "up" => Request::Up,
+                "again" => Request::Again,
+                _ => Request::Save,
+            })
+        }
+        Some("quiz") => {
+            let answer_shown = match object.remove("answer_shown") {
+                None => false,
+                Some(Value::Bool(shown)) => shown,
+                Some(_) => return Err("`answer_shown` must be true or false".to_owned()),
+            };
+            only_keys(&object, &["action"], "quiz")?;
+            Ok(Request::Quiz { answer_shown })
         }
         Some("close") => {
             let resume_video = match object.remove("resume_video") {
@@ -446,8 +526,9 @@ mod tests {
         assert!(!description.contains("`next`") && parameters["properties"].get("resume_video").is_none());
         assert_eq!(
             parameters["properties"]["action"]["enum"],
-            json!(["open", "add", "focus", "back", "clear", "close"])
+            json!(["open", "add", "focus", "back", "clear", "close", "point", "save"])
         );
+        assert!(parameters["properties"].get("answer_shown").is_none());
         assert_eq!(
             parameters["properties"]["blocks"]["items"]["properties"]["type"]["enum"],
             json!(["mermaid", "math", "code", "bullets", "text", "note"])
@@ -572,13 +653,54 @@ mod tests {
     fn the_lesson_spec_adds_next_and_resume_video() {
         let (description, parameters) = spec(true);
         assert!(description.contains("`next`") && description.contains("resume_video"));
-        assert!(description.contains("not `add`"), "{description}");
+        assert!(description.contains("use `next` for each planned step"), "{description}");
+        assert!(description.contains("`add` only for an extra step of your own"), "{description}");
         assert!(description.contains("To leave a lesson, `open` a new board or `close`"), "{description}");
         assert_eq!(
             parameters["properties"]["action"]["enum"],
-            json!(["open", "add", "focus", "back", "clear", "close", "next"])
+            json!([
+                "open", "add", "focus", "back", "clear", "close", "point", "save", "next", "again", "quiz",
+                "up"
+            ])
         );
         assert_eq!(parameters["properties"]["resume_video"]["type"], "boolean");
+        assert_eq!(parameters["properties"]["answer_shown"]["type"], "boolean");
+        for word in ["`again`", "`quiz`", "`up`", "answer_shown"] {
+            assert!(description.contains(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn the_lesson_and_pointer_actions_take_no_extra_keys() {
+        assert_eq!(parse_request(r#"{"action":"point"}"#), Ok(Request::Point));
+        assert_eq!(parse_request(r#"{"action":"up"}"#), Ok(Request::Up));
+        assert_eq!(parse_request(r#"{"action":"again"}"#), Ok(Request::Again));
+        assert_eq!(parse_request(r#"{"action":"save"}"#), Ok(Request::Save));
+        assert_eq!(parse_request(r#"{"action":"quiz"}"#), Ok(Request::Quiz { answer_shown: false }));
+        assert_eq!(
+            parse_request(r#"{"action":"quiz","answer_shown":true}"#),
+            Ok(Request::Quiz { answer_shown: true })
+        );
+        for (arguments, reason) in [
+            (r#"{"action":"point","x":3}"#, "`x` does not belong in point"),
+            (r#"{"action":"save","title":"x"}"#, "`title` does not belong in save"),
+            (r#"{"action":"up","step":1}"#, "`step` does not belong in up"),
+            (r#"{"action":"again","blocks":[]}"#, "`blocks` does not belong in again"),
+            (r#"{"action":"quiz","answer_shown":"yes"}"#, "true or false"),
+            (r#"{"action":"quiz","step":2}"#, "`step` does not belong in quiz"),
+            (r#"{"action":"next","answer_shown":true}"#, "does not belong in next"),
+        ] {
+            match parse_request(arguments) {
+                Err(error) => assert!(error.contains(reason), "{arguments}: {error}"),
+                Ok(request) => panic!("{arguments} was accepted as {request:?}"),
+            }
+        }
+        // The app's own page actions are never something the model may send.
+        for action in ["hit", "nodes", "drill", "sheet"] {
+            let arguments = format!(r#"{{"action":"{action}"}}"#);
+            assert!(parse_request(&arguments).is_err_and(|e| e.contains("unknown action")), "{action}");
+        }
+        assert!(parse_call(r#"{"action":"quiz"}"#).is_err() && parse_call(r#"{"action":"up"}"#).is_err());
     }
 
     #[test]

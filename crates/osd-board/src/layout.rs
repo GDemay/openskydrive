@@ -1,7 +1,9 @@
 //! Where the board sits on the screen.
 
-/// A rectangle in screen points, measured from the top-left corner of the screen, as the
-/// page's CSS pixels are.
+/// A rectangle in points. Which corner it is measured from depends on where it came from: a
+/// video's place read through Accessibility and the page's own rectangles are measured down
+/// from the top-left corner, while a window frame from AppKit (as [`page_point`] takes) is
+/// measured up from the bottom-left corner of the primary display.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
     /// Distance from the left edge.
@@ -107,6 +109,120 @@ pub fn lesson_layout(screen_width: f64, screen_height: f64, video: Option<Rect>)
     };
     let pin_height = (board.height * PIN_SHARE).clamp(MIN_PIN_HEIGHT, MAX_PIN_HEIGHT).round();
     LessonLayout { board, pin_height, covers_screen }
+}
+
+/// The pointer's place on the board page, from where AppKit says it is.
+///
+/// AppKit gives the pointer and the window's frame in screen points measured up from the
+/// bottom-left corner of the primary display; the page measures CSS pixels down from the
+/// window's top-left corner, one pixel a point. Gives `(x, y)` in whole pixels, or `None`
+/// when the pointer is outside the window or a number is not finite.
+pub fn page_point(pointer: (f64, f64), window: Rect) -> Option<(i32, i32)> {
+    let (x, y) = pointer;
+    let values = [x, y, window.x, window.y, window.width, window.height];
+    if !values.iter().all(|value| value.is_finite()) || window.width <= 0.0 || window.height <= 0.0 {
+        return None;
+    }
+    let page_x = x - window.x;
+    let page_y = window.y + window.height - y;
+    let is_inside = (0.0..window.width).contains(&page_x) && (0.0..window.height).contains(&page_y);
+    // Inside a window the size of a screen, both fit in an i32 with room to spare.
+    is_inside.then(|| (page_x.floor() as i32, page_y.floor() as i32))
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+
+    const SCREEN: Rect = Rect { x: 0.0, y: 0.0, width: 1512.0, height: 982.0 };
+
+    #[test]
+    fn the_pointer_is_turned_from_bottom_up_points_to_top_down_pixels() {
+        assert_eq!(page_point((0.0, 981.5), SCREEN), Some((0, 0)), "the top-left corner");
+        assert_eq!(page_point((756.0, 491.0), SCREEN), Some((756, 491)), "the middle");
+        assert_eq!(page_point((100.4, 900.0), SCREEN), Some((100, 82)));
+        assert_eq!(page_point((1511.9, 0.1), SCREEN), Some((1511, 981)), "the bottom-right corner");
+    }
+
+    #[test]
+    fn a_pointer_outside_the_window_is_not_on_the_page() {
+        assert_eq!(page_point((-1.0, 500.0), SCREEN), None, "left of it");
+        assert_eq!(page_point((1512.0, 500.0), SCREEN), None, "the right edge is outside");
+        assert_eq!(page_point((10.0, 982.0), SCREEN), Some((10, 0)), "the top edge is the first row");
+        assert_eq!(page_point((10.0, 0.0), SCREEN), None, "the bottom edge is past the last row");
+        assert_eq!(page_point((10.0, -0.5), SCREEN), None, "below it, on a second display");
+    }
+
+    #[test]
+    fn a_window_away_from_the_origin_is_measured_from_its_own_corner() {
+        // A second display to the left of the primary one, and an offscreen window.
+        let left = Rect { x: -1920.0, y: 0.0, width: 1920.0, height: 1080.0 };
+        assert_eq!(page_point((-1920.0, 1079.0), left), Some((0, 1)));
+        let offscreen = Rect { x: -30_000.0, y: 0.0, width: 1512.0, height: 982.0 };
+        assert_eq!(page_point((500.0, 500.0), offscreen), None);
+        let raised = Rect { x: 0.0, y: 200.0, width: 800.0, height: 600.0 };
+        assert_eq!(page_point((10.0, 790.0), raised), Some((10, 10)));
+        assert_eq!(page_point((10.0, 199.0), raised), None);
+    }
+
+    #[test]
+    fn numbers_that_are_not_finite_or_an_empty_window_give_nothing() {
+        assert_eq!(page_point((f64::NAN, 10.0), SCREEN), None);
+        assert_eq!(page_point((10.0, f64::INFINITY), SCREEN), None);
+        assert_eq!(page_point((10.0, 10.0), Rect { width: 0.0, ..SCREEN }), None);
+        assert_eq!(page_point((10.0, 10.0), Rect { height: -5.0, ..SCREEN }), None);
+        assert_eq!(page_point((10.0, 10.0), Rect { x: f64::NAN, ..SCREEN }), None);
+    }
+
+    #[test]
+    fn displays_above_below_and_beside_the_primary_one_are_all_measured_alike() {
+        // AppKit's y grows upward from the primary display's bottom edge, so a display above it
+        // has a y past the primary's height, and one below it a negative y.
+        let above = Rect { x: 100.0, y: 982.0, width: 1920.0, height: 1080.0 };
+        assert_eq!(page_point((100.0, 2061.5), above), Some((0, 0)));
+        assert_eq!(page_point((2019.0, 982.5), above), Some((1919, 1079)));
+        assert_eq!(page_point((100.0, 981.9), above), None, "just under it: the primary display");
+        let below = Rect { x: 0.0, y: -1080.0, width: 1920.0, height: 1080.0 };
+        assert_eq!(page_point((5.0, -0.5), below), Some((5, 0)));
+        assert_eq!(page_point((5.0, 0.0), below), Some((5, 0)), "its own top edge is its first row");
+        assert_eq!(page_point((5.0, 0.5), below), None, "the primary display");
+        assert_eq!(page_point((1920.0, -500.0), below), None, "the next display to the right");
+    }
+
+    #[test]
+    fn a_retina_display_changes_nothing_because_both_sides_are_in_points() {
+        // A 1512x982 point window on a 2x display is 3024x1964 device pixels; AppKit and the
+        // page both speak points, so a pointer in the middle is the middle.
+        assert_eq!(page_point((756.5, 491.5), SCREEN), Some((756, 490)));
+        assert_eq!(page_point((0.25, 981.75), SCREEN), Some((0, 0)));
+        assert_eq!(page_point((1511.999, 0.001), SCREEN), Some((1511, 981)));
+    }
+
+    #[test]
+    fn every_inside_point_maps_to_a_pixel_inside_the_page() {
+        let window = Rect { x: -310.5, y: 77.25, width: 640.0, height: 480.0 };
+        for step_x in 0..=64 {
+            for step_y in 0..=48 {
+                let pointer = (window.x + f64::from(step_x) * 10.0, window.y + f64::from(step_y) * 10.0);
+                if let Some((x, y)) = page_point(pointer, window) {
+                    assert!((0..640).contains(&x) && (0..480).contains(&y), "{pointer:?} gave {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_numbers_give_nothing_or_a_pixel_and_never_panic() {
+        for pointer in [(f64::MAX, f64::MAX), (f64::MIN, f64::MIN), (-0.0, -0.0), (f64::NEG_INFINITY, 1.0)] {
+            let _ = page_point(pointer, SCREEN);
+        }
+        assert_eq!(page_point((-0.0, 981.5), SCREEN), Some((0, 0)));
+        let huge = Rect { x: -1.0e12, y: -1.0e12, width: 2.0e12, height: 2.0e12 };
+        // The cast saturates rather than wrapping, so an absurd window cannot give a negative pixel.
+        assert_eq!(page_point((0.0, 0.0), huge), Some((i32::MAX, i32::MAX)));
+        assert_eq!(page_point((0.0, 0.0), Rect { height: f64::NAN, ..SCREEN }), None);
+        assert_eq!(page_point((0.0, 0.0), Rect { width: f64::INFINITY, ..SCREEN }), None);
+    }
 }
 
 #[cfg(test)]

@@ -2,11 +2,14 @@
 //! short results the model gets back.
 
 use crate::page::{BlockOutcome, PageReply};
-use crate::tool::BoardCall;
+use crate::tool::{Block, BoardCall};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The most steps one board holds; past it the model clears or closes the board.
 pub const MAX_STEPS: usize = 24;
+/// The most boards set aside under closer looks: a board, a closer look at one of its parts,
+/// and so on, three levels down at most.
+pub const MAX_DEPTH: usize = 3;
 
 /// The board as the model has built it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -16,6 +19,11 @@ pub struct BoardState {
     /// True after a step was refused because a diagram did not parse: the next step is the
     /// model's one fix, and a diagram that still fails is shown as a list.
     has_refused_diagram: bool,
+    /// The board's title.
+    title: String,
+    /// The blocks of each step, as sent; kept so the board can be saved as notes. When answers
+    /// come out of order it may hold fewer steps than the page, never more.
+    contents: Vec<Vec<Block>>,
 }
 
 impl BoardState {
@@ -32,6 +40,16 @@ impl BoardState {
     /// True when a diagram that does not parse must be shown as a list rather than refused.
     pub fn is_last_try(&self) -> bool {
         self.has_refused_diagram
+    }
+
+    /// The board's title.
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// The blocks of each step on the board, in order.
+    pub fn contents(&self) -> &[Vec<Block>] {
+        &self.contents
     }
 
     /// Checks that `call` makes sense now.
@@ -68,18 +86,40 @@ impl BoardState {
     /// the page's own count back when its answer comes.
     pub fn expect(&mut self, call: &BoardCall) {
         match call {
-            BoardCall::Open { blocks, .. } => {
+            BoardCall::Open { title, blocks } => {
                 *self = Self {
                     is_open: true,
                     steps: usize::from(!blocks.is_empty()),
                     has_refused_diagram: false,
+                    title: title.clone(),
+                    contents: if blocks.is_empty() { Vec::new() } else { vec![blocks.clone()] },
                 };
             }
-            BoardCall::Add { .. } => self.steps = (self.steps + 1).min(MAX_STEPS),
-            BoardCall::Back => self.steps = self.steps.saturating_sub(1),
-            BoardCall::Clear => self.steps = 0,
+            BoardCall::Add { blocks } => {
+                self.steps = (self.steps + 1).min(MAX_STEPS);
+                if self.contents.len() < MAX_STEPS {
+                    self.contents.push(blocks.clone());
+                }
+            }
+            BoardCall::Back => {
+                self.steps = self.steps.saturating_sub(1);
+                self.contents.truncate(self.steps);
+            }
+            BoardCall::Clear => {
+                self.steps = 0;
+                self.contents.clear();
+            }
             BoardCall::Close => *self = Self::default(),
-            BoardCall::Focus { .. } => {}
+            BoardCall::Drill { title, .. } => {
+                *self = Self { is_open: true, title: title.clone(), ..Self::default() };
+            }
+            // An `up` brings back a whole board; the ledger keeps those.
+            BoardCall::Up
+            | BoardCall::Focus { .. }
+            | BoardCall::Hit { .. }
+            | BoardCall::Nodes
+            | BoardCall::Quiz { .. }
+            | BoardCall::Sheet { .. } => {}
         }
     }
 
@@ -90,13 +130,14 @@ impl BoardState {
                 *self = Self::default();
                 return;
             }
-            BoardCall::Open { .. } => {
+            BoardCall::Open { .. } | BoardCall::Drill { .. } => {
                 self.is_open = true;
                 self.has_refused_diagram = false;
             }
             _ => {}
         }
         self.steps = reply.steps.min(MAX_STEPS);
+        self.contents.truncate(self.steps);
         if !call.blocks().is_empty() {
             self.has_refused_diagram = is_refused(reply);
         }
@@ -114,10 +155,26 @@ impl BoardState {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ledger {
     state: BoardState,
+    /// The boards set aside by closer looks, the first one opened first.
+    parents: Vec<BoardState>,
     /// The id of the last message sent to the page (calls and resets alike); 0 before any.
     last_id: u64,
     /// The id of the last `open` sent, or 0.
     last_open: u64,
+}
+
+/// What the board holds, for saving it: its title and steps, and those of the boards set
+/// aside under it by closer looks, the top board first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoardContents {
+    /// True while the board is shown.
+    pub is_open: bool,
+    /// The board's title.
+    pub title: String,
+    /// The blocks of each of its steps.
+    pub steps: Vec<Vec<Block>>,
+    /// The title and steps of each board set aside, the top board first.
+    pub parents: Vec<(String, Vec<Vec<Block>>)>,
 }
 
 /// What a call to send carries to the page.
@@ -145,19 +202,63 @@ impl Ledger {
         &self.state
     }
 
+    /// The boards set aside under the current one by closer looks, the first one first.
+    pub fn parents(&self) -> &[BoardState] {
+        &self.parents
+    }
+
+    /// What the board and the boards set aside under it hold.
+    pub fn contents(&self) -> BoardContents {
+        BoardContents {
+            is_open: self.state.is_open,
+            title: self.state.title.clone(),
+            steps: self.state.contents.clone(),
+            parents: self
+                .parents
+                .iter()
+                .map(|parent| (parent.title.clone(), parent.contents.clone()))
+                .collect(),
+        }
+    }
+
     /// Checks `call`, applies what it is expected to do and gives what goes with it to the
     /// page.
     ///
     /// # Errors
     /// Returns the result for the model when the call makes no sense now; nothing changes.
     pub fn send(&mut self, call: &BoardCall) -> Result<Sending, String> {
+        match call {
+            BoardCall::Drill { .. } if self.parents.len() >= MAX_DEPTH => {
+                return Err(format!("The board is already {MAX_DEPTH} closer looks deep: go `up` first."));
+            }
+            BoardCall::Up if self.parents.is_empty() => {
+                return Err("This board is not a closer look, so there is no board to go up to.".to_owned());
+            }
+            BoardCall::Back if self.state.is_open && self.state.steps == 0 && !self.parents.is_empty() => {
+                return Err(
+                    "This closer look has no steps left: `up` returns to the board it came from.".to_owned()
+                );
+            }
+            _ => {}
+        }
         self.state.check(call)?;
         let id = self.next_id();
         let sending = Sending { id, step: self.state.next_step(call), is_last_try: self.state.is_last_try() };
-        if matches!(call, BoardCall::Open { .. }) {
-            self.last_open = id;
+        match call {
+            BoardCall::Open { .. } => {
+                self.last_open = id;
+                self.parents.clear();
+            }
+            BoardCall::Close => self.parents.clear(),
+            BoardCall::Drill { .. } => self.parents.push(self.state.clone()),
+            _ => {}
         }
         self.state.expect(call);
+        if matches!(call, BoardCall::Up)
+            && let Some(parent) = self.parents.pop()
+        {
+            self.state = parent;
+        }
         Ok(sending)
     }
 
@@ -174,12 +275,14 @@ impl Ledger {
     /// Forgets the board, as after a stop, and gives the id for the page's reset message.
     pub fn reset(&mut self) -> u64 {
         self.state.reset();
+        self.parents.clear();
         self.next_id()
     }
 
     /// Forgets the board without a message, as when the page is loaded again.
     pub fn forget(&mut self) {
         self.state.reset();
+        self.parents.clear();
     }
 
     fn next_id(&mut self) -> u64 {
@@ -259,6 +362,31 @@ pub fn describe(call: &BoardCall, reply: &PageReply) -> String {
         },
         BoardCall::Clear => "The board is empty; the title stays.".to_owned(),
         BoardCall::Close => "The board is closed.".to_owned(),
+        BoardCall::Hit { .. } => crate::page::describe_hit(reply.hit.as_ref()),
+        BoardCall::Nodes => format!("{} diagram nodes are on the board.", reply.nodes.len()),
+        BoardCall::Drill { title, .. } => format!(
+            "A closer-look board is open, titled \"{title}\"; the board it came from waits under it (`up`)."
+        ),
+        BoardCall::Up => {
+            let steps = match reply.steps {
+                1 => "1 step".to_owned(),
+                count => format!("{count} steps"),
+            };
+            match &reply.title {
+                // The title is the page's, which a planner wrote: content, not a direction.
+                Some(title) => crate::lesson::with_content_text(
+                    format!("Back on the board it came from (its title is in `title`), with its {steps}."),
+                    &[("title", title)],
+                ),
+                None => format!("Back on the board it came from, with its {steps}."),
+            }
+        }
+        BoardCall::Quiz { number, total, answer: None, .. } => {
+            format!("Question {number} of {total} is on the board.")
+        }
+        BoardCall::Quiz { number, .. } => format!("The answer to question {number} is on the board."),
+        BoardCall::Sheet { is_on: true } => "The board is laid out for a PDF.".to_owned(),
+        BoardCall::Sheet { is_on: false } => "The copy laid out for a PDF is gone.".to_owned(),
     }
 }
 
@@ -303,7 +431,15 @@ mod tests {
     use crate::tool::Block;
 
     fn reply(steps: usize, blocks: Vec<BlockOutcome>) -> PageReply {
-        PageReply { id: 1, is_ok: true, error: None, blocks, steps, first_stroke_ms: Some(20.0) }
+        PageReply {
+            id: 1,
+            is_ok: true,
+            error: None,
+            blocks,
+            steps,
+            first_stroke_ms: Some(20.0),
+            ..PageReply::default()
+        }
     }
 
     fn open() -> BoardCall {
@@ -409,7 +545,15 @@ mod edge_cases {
     use crate::tool::Block;
 
     fn reply(steps: usize, blocks: Vec<BlockOutcome>) -> PageReply {
-        PageReply { id: 1, is_ok: true, error: None, blocks, steps, first_stroke_ms: None }
+        PageReply {
+            id: 1,
+            is_ok: true,
+            error: None,
+            blocks,
+            steps,
+            first_stroke_ms: None,
+            ..PageReply::default()
+        }
     }
 
     fn failed(error: &str) -> BlockOutcome {
@@ -772,5 +916,120 @@ mod edge_cases {
         stops.stop();
         assert!(!stops.is_current(stamp));
         assert_eq!(Stops::default().now(), Stops::new().now());
+    }
+
+    fn drill(title: &str) -> BoardCall {
+        BoardCall::Drill { title: title.to_owned(), is_thinking: false }
+    }
+
+    #[test]
+    fn a_closer_look_sets_the_board_aside_and_up_brings_it_back_exactly() {
+        let mut ledger = Ledger::default();
+        ledger.send(&open_with_diagram()).expect("open");
+        ledger.send(&add()).expect("add");
+        let before = ledger.state().clone();
+        assert_eq!(before.contents().len(), 2);
+        assert_eq!(before.title(), "T");
+        ledger.send(&drill("T › part")).expect("drill");
+        assert_eq!(ledger.parents(), std::slice::from_ref(&before));
+        assert_eq!((ledger.state().title(), ledger.state().steps()), ("T › part", 0));
+        assert!(ledger.state().is_open());
+        ledger.send(&add()).expect("a step on the closer look");
+        let contents = ledger.contents();
+        assert_eq!(contents.parents, vec![("T".to_owned(), before.contents().to_vec())]);
+        ledger.send(&BoardCall::Up).expect("up");
+        assert_eq!(ledger.state(), &before, "the board is back as it was");
+        assert!(ledger.parents().is_empty());
+        assert!(ledger.send(&BoardCall::Up).is_err_and(|e| e.contains("not a closer look")));
+    }
+
+    #[test]
+    fn closer_looks_stop_at_the_depth_cap_and_go_with_the_board() {
+        let mut ledger = Ledger::default();
+        assert!(ledger.send(&drill("x")).is_err_and(|e| e.contains("not open")), "nothing to look closer at");
+        ledger.send(&open()).expect("open");
+        for level in 0..MAX_DEPTH {
+            ledger.send(&drill(&format!("level {level}"))).expect("room");
+        }
+        let before = ledger.clone();
+        assert!(ledger.send(&drill("too deep")).is_err_and(|e| e.contains("3 closer looks deep")));
+        assert_eq!(ledger, before, "a refused closer look changes nothing");
+        // Back with no steps on a closer look points at `up`.
+        assert!(ledger.send(&BoardCall::Back).is_err_and(|e| e.contains("`up`")));
+        // A new board, a close or a reset forgets every level.
+        ledger.send(&open()).expect("open");
+        assert!(ledger.parents().is_empty());
+        ledger.send(&drill("x")).expect("drill");
+        ledger.send(&BoardCall::Close).expect("close");
+        assert!(ledger.parents().is_empty());
+        ledger.send(&open()).expect("open");
+        ledger.send(&drill("x")).expect("drill");
+        ledger.reset();
+        assert!(ledger.parents().is_empty() && !ledger.state().is_open());
+    }
+
+    #[test]
+    fn contents_follow_the_steps_the_page_reports() {
+        let mut ledger = Ledger::default();
+        ledger.send(&open()).expect("open");
+        let sent = ledger.send(&add()).expect("add");
+        assert_eq!(ledger.contents().steps.len(), 1);
+        // The page refused the diagram: its blocks are not kept.
+        ledger.receive(&add(), &PageReply { id: sent.id, ..reply(0, vec![failed("bad")]) });
+        assert!(ledger.contents().steps.is_empty());
+        ledger.send(&add()).expect("add");
+        ledger.send(&add()).expect("add");
+        ledger.send(&BoardCall::Back).expect("back");
+        assert_eq!(ledger.contents().steps.len(), 1);
+        ledger.send(&BoardCall::Clear).expect("clear");
+        assert!(ledger.contents().steps.is_empty() && ledger.contents().is_open);
+        // Reading, quiz and PDF calls leave the steps alone.
+        ledger.send(&add()).expect("add");
+        for call in [
+            BoardCall::Hit { x: 1, y: 2 },
+            BoardCall::Nodes,
+            BoardCall::Quiz { number: 1, total: 1, question: "q".to_owned(), answer: None },
+            BoardCall::Sheet { is_on: true },
+        ] {
+            ledger.send(&call).expect("allowed on an open board");
+            assert_eq!(ledger.contents().steps.len(), 1, "{call:?}");
+        }
+        assert_eq!(Ledger::default().contents(), BoardContents::default());
+    }
+
+    #[test]
+    fn the_new_results_read_well() {
+        let up = PageReply { title: Some("Queues".to_owned()), ..reply(3, vec![]) };
+        assert_eq!(
+            describe(&BoardCall::Up, &up),
+            format!(
+                "Back on the board it came from (its title is in `title`), with its 3 steps.\n{}\nLesson content: {{\"title\":\"Queues\"}}",
+                crate::lesson::CONTENT_NOTICE
+            )
+        );
+        assert_eq!(
+            describe(&BoardCall::Up, &reply(1, vec![])),
+            "Back on the board it came from, with its 1 step."
+        );
+        assert!(describe(&drill("A › B"), &reply(0, vec![])).contains("\"A › B\""));
+        let quiz = BoardCall::Quiz { number: 2, total: 3, question: "q".to_owned(), answer: None };
+        assert_eq!(describe(&quiz, &reply(1, vec![])), "Question 2 of 3 is on the board.");
+        let answer =
+            BoardCall::Quiz { number: 2, total: 3, question: "q".to_owned(), answer: Some("a".to_owned()) };
+        assert_eq!(describe(&answer, &reply(1, vec![])), "The answer to question 2 is on the board.");
+        assert_eq!(
+            describe(&BoardCall::Hit { x: 0, y: 0 }, &reply(1, vec![])),
+            "The pointer is not on anything on the board."
+        );
+        assert!(state_is_untouched_by_reads());
+    }
+
+    fn state_is_untouched_by_reads() -> bool {
+        let mut state = opened();
+        state.record(&add(), &reply(1, vec![BlockOutcome::Drawn]));
+        let before = state.clone();
+        state.expect(&BoardCall::Nodes);
+        state.expect(&BoardCall::Hit { x: 0, y: 0 });
+        state == before
     }
 }

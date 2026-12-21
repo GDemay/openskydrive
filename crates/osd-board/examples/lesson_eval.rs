@@ -298,7 +298,13 @@ fn teach(
     pin: &mut Option<Vec<u8>>,
     dir: &Path,
 ) -> Trial {
-    let args = ExplainArgs { topic: fixture.topic.to_owned(), depth: fixture.depth, use_screen: true };
+    let args = ExplainArgs {
+        topic: fixture.topic.to_owned(),
+        depth: fixture.depth,
+        use_screen: true,
+        about: None,
+        parent_title: None,
+    };
     let context = context_of(fixture);
     let mut trial = Trial {
         topic: fixture.topic,

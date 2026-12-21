@@ -597,6 +597,8 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         lesson: std::cell::RefCell::default(),
         paused_video: std::cell::RefCell::default(),
         lesson_rest: std::cell::RefCell::default(),
+        drill: std::cell::RefCell::default(),
+        closer_looks: std::cell::RefCell::default(),
         last_k_press: std::cell::Cell::new(None),
         is_pressing_own_k: std::cell::Cell::new(false),
     };
@@ -1949,6 +1951,10 @@ struct Worker {
     paused_video: std::cell::RefCell<Option<tutor::PausedVideo>>,
     /// The rest of the lesson on the board, while the planner still writes it.
     lesson_rest: std::cell::RefCell<Option<tutor::PendingRest>>,
+    /// The lessons set aside under closer looks, the top one first.
+    drill: std::cell::RefCell<osd_board::drill::DrillStack<tutor::Parked>>,
+    /// The notes of the closer looks already left from the current board, for `save`.
+    closer_looks: std::cell::RefCell<Vec<osd_board::notes::NotesBoard>>,
     /// When the model last pressed a plain `k` (YouTube's play/pause key) itself, and in which
     /// turn, so `explain` does not press it a second time.
     last_k_press: std::cell::Cell<Option<tutor::KeyPress>>,
@@ -2377,20 +2383,26 @@ impl Worker {
                 return format!("Not done: {reason}.");
             }
         };
-        // The model's own step while the plan still has steps: the planned one goes up. When
-        // none can, its own step does, with a note that the lesson ended.
-        let mut lesson_note = None;
-        if matches!(request, osd_board::Request::Draw(osd_board::BoardCall::Add { .. }))
-            && self.lesson_has_steps_left()
-        {
-            match self.add_during_lesson(board, turn) {
-                Ok(result) => return result,
-                Err(note) => lesson_note = Some(note),
-            }
-        }
+        // The model's own step during a lesson (an answer to a question, say) is drawn as an
+        // extra step; the lesson keeps its place, and the result reminds it to use `next`.
+        let lesson_note = if matches!(request, osd_board::Request::Draw(osd_board::BoardCall::Add { .. })) {
+            self.own_step_note()
+        } else {
+            None
+        };
         let (call, resume_video) = match request {
             osd_board::Request::Next => return self.next_lesson_step(board, turn),
+            osd_board::Request::Up => return self.go_up(board, turn),
+            osd_board::Request::Again => return self.repeat_step(board, turn),
+            osd_board::Request::Quiz { answer_shown } => return self.quiz(board, answer_shown, turn),
+            osd_board::Request::Point => return self.point(board, turn),
+            osd_board::Request::Save => return self.save_notes(board, turn),
             osd_board::Request::Close { resume_video } => (osd_board::BoardCall::Close, resume_video),
+            osd_board::Request::Draw(call @ (osd_board::BoardCall::Back | osd_board::BoardCall::Clear))
+                if self.lesson.borrow().is_some() || self.drill.borrow().is_deeper() =>
+            {
+                return self.step_back(board, call, turn);
+            }
             osd_board::Request::Draw(call) => {
                 // A board the model opens itself is not the planned lesson.
                 if matches!(call, osd_board::BoardCall::Open { .. }) {
@@ -2421,7 +2433,7 @@ impl Worker {
             return format!("{} {note}", outcome.text);
         }
         match lesson_note {
-            Some(note) => format!("{} {note}", outcome.text),
+            Some(note) => osd_board::lesson::add_directions(&outcome.text, note),
             None => outcome.text,
         }
     }

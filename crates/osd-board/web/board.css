@@ -193,3 +193,26 @@ body.shown #board { opacity: 1; transform: none; }
 .reveal .step-number { animation: appear 200ms ease-out both; }
 .draw-on { animation: draw var(--draw, 500ms) ease-out both; }
 .fade-on { animation: appear 300ms ease-out both; }
+
+/* The chalk circle around what the pointer is on. */
+#marks { position: fixed; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; transition: opacity 400ms ease-out; }
+#marks.fading { opacity: 0; }
+
+/* A check question at the end of a lesson, with its answer once revealed. */
+.quiz { position: relative; break-inside: avoid; margin: 6px 0 18px; padding: 14px 18px; }
+.quiz-head { font-size: 18px; font-weight: 700; color: var(--chalk-pink); letter-spacing: 0.04em; }
+.quiz-question { margin-top: 6px; font-size: 26px; line-height: 1.3; }
+.quiz-answer { margin-top: 12px; padding-top: 8px; border-top: 1px dashed rgba(243, 240, 230, 0.3); font-size: 22px; line-height: 1.3; color: var(--chalk-green); }
+.quiz .quiz-frame { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.quiz.reveal .quiz-question { animation: wipe var(--wipe, 600ms) steps(24, end) both; }
+.reveal-answer { animation: rise 300ms ease-out both; }
+
+/* The copy of the whole board laid out below the visible page for a PDF: every step one
+   under another, drawn as it ends up, never animated. */
+html.printing, html.printing body { height: auto; overflow: visible; }
+.sheet { position: absolute; left: 0; top: calc(100vh + 40px); box-sizing: border-box; width: 960px; padding: 36px 44px; background-color: var(--slate); color: var(--chalk); }
+.sheet *, .sheet *::before, .sheet *::after { animation: none !important; transition: none !important; }
+.sheet .sheet-title { margin: 0 0 22px; font-size: 34px; font-weight: 700; color: var(--chalk-yellow); }
+.sheet .step, .sheet .quiz { opacity: 1 !important; }
+.sheet .diagram svg { max-height: none; }
+.sheet .text, .sheet .note > span, .sheet .code, .sheet .math, .sheet .quiz-question { clip-path: none; }
