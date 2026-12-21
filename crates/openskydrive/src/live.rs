@@ -1371,9 +1371,7 @@ impl Conductor {
                 }
                 Signal::Failed(reason) => {
                     // As for the other failures: nothing may keep running or stay held down.
-                    self.is_shutting_down.store(true, Ordering::SeqCst);
-                    self.shared.cancel.store(true, Ordering::SeqCst);
-                    (self.let_go)();
+                    self.stop_and_let_go();
                     session_log::record("error", &reason);
                     tracing::error!(reason, "the session cannot go on");
                     return Ending::Failed(reason);
@@ -1711,11 +1709,13 @@ impl Conductor {
                     }
                     if self.options.exit_when_idle && is_idle {
                         self.wait_for_playback();
+                        self.stop_and_let_go();
                         return Ending::Exit(0);
                     }
                     had_call = false;
                 }
                 EngineEvent::Error(message) if !self.is_ready.load(Ordering::SeqCst) => {
+                    self.stop_and_let_go();
                     let message = batch::without_key(&message);
                     session_log::record("error", &format!("the service rejected the session: {message}"));
                     tracing::error!(message, "the service rejected the session");
@@ -1738,12 +1738,20 @@ impl Conductor {
                     }
                     // With nothing running, no reply will end and trigger the exit below.
                     if self.options.exit_when_idle && !self.is_reply_active {
+                        self.stop_and_let_go();
                         return Ending::Exit(1);
                     }
                 }
             }
         }
         Ending::Closed
+    }
+
+    /// Marks shutdown, cancels any running command and lifts every held key and button.
+    fn stop_and_let_go(&self) {
+        self.is_shutting_down.store(true, Ordering::SeqCst);
+        self.shared.cancel.store(true, Ordering::SeqCst);
+        (self.let_go)();
     }
 
     /// True while the person is speaking or the assistant waits to learn what they said:

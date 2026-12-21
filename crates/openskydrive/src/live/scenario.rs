@@ -477,13 +477,17 @@ mod tests {
 
     #[test]
     fn a_session_the_service_rejects_ends_without_the_key() {
-        Harness::start(&[]).play(vec![
+        let mut harness = Harness::start(&[]);
+        harness.play(vec![
             event(EngineEvent::Error("invalid key sk-test-123456789".to_owned())),
+            Step::LetGo,
             Step::Ends(Ending::Failed(format!(
                 "the service rejected the session: {}",
                 batch::without_key("invalid key sk-test-123456789")
             ))),
+            Step::Check("the running command is told to stop", |shared| shared.cancel.load(Ordering::SeqCst)),
         ]);
+        assert!(harness.is_shutting_down.load(Ordering::SeqCst), "nothing new may start");
     }
 
     #[test]
@@ -511,7 +515,8 @@ mod tests {
 
     #[test]
     fn with_exit_when_idle_a_reply_without_commands_ends_the_session() {
-        Harness::start(&["--exit-when-idle", "--linger", "0"]).play(vec![
+        let mut harness = Harness::start(&["--exit-when-idle", "--linger", "0"]);
+        harness.play(vec![
             event(EngineEvent::Ready),
             Step::Work(Work::Picture),
             event(EngineEvent::ResponseStarted { is_cancelled: false }),
@@ -521,18 +526,25 @@ mod tests {
             Step::Quiet,
             event(EngineEvent::ResponseStarted { is_cancelled: false }),
             reply_done("completed"),
+            Step::LetGo,
             Step::Ends(Ending::Exit(0)),
+            Step::Check("the running command is told to stop", |shared| shared.cancel.load(Ordering::SeqCst)),
         ]);
+        assert!(harness.is_shutting_down.load(Ordering::SeqCst), "nothing new may start");
     }
 
     #[test]
     fn with_exit_when_idle_a_service_error_with_nothing_running_ends_it() {
-        Harness::start(&["--exit-when-idle"]).play(vec![
+        let mut harness = Harness::start(&["--exit-when-idle"]);
+        harness.play(vec![
             event(EngineEvent::Ready),
             Step::Work(Work::Picture),
             event(EngineEvent::Error("rate limited".to_owned())),
+            Step::LetGo,
             Step::Ends(Ending::Exit(1)),
+            Step::Check("the running command is told to stop", |shared| shared.cancel.load(Ordering::SeqCst)),
         ]);
+        assert!(harness.is_shutting_down.load(Ordering::SeqCst), "nothing new may start");
     }
 
     #[test]
