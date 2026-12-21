@@ -22,6 +22,14 @@ const TASK_STOP_TAG: isize = 3;
 const HEADER_TAG: isize = 4;
 /// The first line of the menu while no task is open.
 const HEADER: &str = "OpenSkyDrive is listening";
+/// Marks the menu line that shows the cost so far.
+const COST_ITEM_TAG: isize = 6;
+
+/// The menu line for the cost so far, such as
+/// `Estimated API cost since start: $0.042 (prices of 2026-12)`.
+pub fn cost_title(summary: &str) -> String {
+    format!("Estimated API cost since start: {summary} (prices of {})", osd_engine::cost::PRICES_CHECKED)
+}
 
 /// What the menu shows of the task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +83,8 @@ pub struct Actions {
     /// The newer version, once it is known. Filled in from another thread; the menu reads
     /// it each time it opens.
     pub newer_version: Arc<OnceLock<String>>,
+    /// The cost of the API use so far, for the menu, such as `$0.042`.
+    pub cost: Box<dyn Fn() -> String>,
 }
 
 define_class!(
@@ -157,6 +167,12 @@ define_class!(
             if let Some(item) = menu.itemWithTag(TASK_STOP_TAG) {
                 item.setHidden(title.is_none());
             }
+            if let Some(item) = menu.itemWithTag(COST_ITEM_TAG) {
+                item.setTitle(&NSString::from_str(&cost_title(&(self.ivars().cost)())));
+                item.setToolTip(Some(ns_string!(
+                    "An estimate from the tokens each answer reports and OpenAI's list prices, not the bill."
+                )));
+            }
             let Some(version) = self.ivars().newer_version.get() else { return };
             if let Some(item) = menu.itemWithTag(UPDATE_ITEM_TAG) {
                 item.setTitle(&NSString::from_str(&update_title(version)));
@@ -201,6 +217,11 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     header.setEnabled(false);
     header.setTag(HEADER_TAG);
     menu.addItem(&header);
+    // Filled in each time the menu opens; see `menu_needs_update`.
+    let cost = menu_item(mtm, &NSString::from_str(&cost_title(&(target.ivars().cost)())), None, &target);
+    cost.setTag(COST_ITEM_TAG);
+    cost.setEnabled(false);
+    menu.addItem(&cost);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&menu_item(mtm, ns_string!("Stop (Esc Esc)"), Some(sel!(stop:)), &target));
     // Hidden until a task is open; see `menu_needs_update`.
@@ -255,7 +276,12 @@ fn menu_item(
 
 #[cfg(test)]
 mod tests {
-    use super::{TaskShown, task_toggle_title, update_title};
+    use super::{TaskShown, cost_title, task_toggle_title, update_title};
+
+    #[test]
+    fn the_cost_line_shows_the_summary_and_when_the_prices_are_from() {
+        assert_eq!(cost_title("$0.042"), "Estimated API cost since start: $0.042 (prices of 2026-12)");
+    }
 
     #[test]
     fn the_task_line_says_what_it_will_do() {
