@@ -183,10 +183,15 @@ impl LocateClient {
         Self { agent }
     }
 
-    /// Asks the lookup model where the targets are. Blocks until it answers.
+    /// Asks the lookup model where the targets are. Blocks until it answers. The tokens an
+    /// answer used are passed to `on_usage`, also when the answer cannot be read.
     ///
     /// # Errors
     /// Returns an error when the service cannot be reached, refuses, or answers unreadably.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the picture's parts and the usage hook read best as plain arguments"
+    )]
     pub fn locate(
         &self,
         api_key: &ApiKey,
@@ -195,6 +200,7 @@ impl LocateClient {
         width: u32,
         height: u32,
         targets: &[String],
+        on_usage: &dyn Fn(&crate::cost::TextUsage),
     ) -> Result<Vec<Option<(u32, u32)>>, LocateError> {
         // Errors are reduced to their kind: a transport error's text can include request details.
         let mut response = self
@@ -209,6 +215,9 @@ impl LocateClient {
             return Err(LocateError::Refused(status, refusal_reason(status, body.as_ref())));
         }
         let body: Value = response.body_mut().read_json().map_err(|_| LocateError::Unreadable)?;
+        if let Some(usage) = crate::cost::from_response(&body) {
+            on_usage(&usage);
+        }
         parse_response(&body, targets.len(), width, height)
     }
 }
