@@ -144,18 +144,46 @@ impl BoardCall {
     }
 }
 
+/// What a call to the `board` tool asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    /// Something the page draws or changes.
+    Draw(BoardCall),
+    /// The next step of the lesson `explain` planned: its blocks go on the board and its
+    /// spoken line comes back, so the model never writes the blocks itself.
+    Next,
+    /// Puts the board away, as [`BoardCall::Close`]; with `resume_video`, the video that
+    /// `explain` paused is played again.
+    Close {
+        /// True when the paused video should play on.
+        resume_video: bool,
+    },
+}
+
 /// The tool's description and the JSON schema of its arguments, as offered to the model.
-pub fn spec() -> (String, Value) {
-    let description = "A chalkboard shown over the screen for teaching; only the person sees it. \
+/// `with_lessons` adds `next` and `resume_video`, which only mean something when the
+/// `explain` tool is offered too.
+pub fn spec(with_lessons: bool) -> (String, Value) {
+    let mut description = "A chalkboard shown over the screen for teaching; only the person sees it. \
         `open` it with a title (and optionally the first step's blocks), then `add` one small step \
         at a time while you talk about it. `focus` highlights an earlier step by number, `back` \
         takes the last step off, `clear` empties the board, `close` puts it away. Each result \
         says what was drawn, or why a diagram did not parse."
         .to_owned();
-    let parameters = json!({
+    let mut actions = vec!["open", "add", "focus", "back", "clear", "close"];
+    if with_lessons {
+        description.push_str(
+            " After `explain`, `next` draws the planned lesson's next step and gives the line to say: \
+             use it for every step of the lesson, not `add` (an `add` while planned steps are left draws \
+             the next planned step instead of your blocks). To leave a lesson, `open` a new board or `close` \
+             this one. `close` with `resume_video: true` also plays the video `explain` paused.",
+        );
+        actions.push("next");
+    }
+    let mut parameters = json!({
         "type": "object",
         "properties": {
-            "action": { "type": "string", "enum": ["open", "add", "focus", "back", "clear", "close"] },
+            "action": { "type": "string", "enum": actions },
             "title": { "type": "string", "description": "For open: a short title." },
             "blocks": {
                 "type": "array",
@@ -180,7 +208,38 @@ pub fn spec() -> (String, Value) {
         "required": ["action"],
         "additionalProperties": false,
     });
+    if with_lessons {
+        parameters["properties"]["resume_video"] = json!({
+            "type": "boolean",
+            "description": "For close: play the video that explain paused.",
+        });
+    }
     (description, parameters)
+}
+
+/// Reads a call's arguments, including the lesson actions: `next`, and `close` with
+/// `resume_video`.
+///
+/// # Errors
+/// Returns a short reason, meant for the model, when the arguments are not a valid call.
+pub fn parse_request(arguments: &str) -> Result<Request, String> {
+    let mut object = parse_object(arguments)?;
+    match object.get("action").and_then(Value::as_str) {
+        Some("next") => {
+            only_keys(&object, &["action"], "next")?;
+            Ok(Request::Next)
+        }
+        Some("close") => {
+            let resume_video = match object.remove("resume_video") {
+                None => false,
+                Some(Value::Bool(resume)) => resume,
+                Some(_) => return Err("`resume_video` must be true or false".to_owned()),
+            };
+            only_keys(&object, &["action"], "close")?;
+            Ok(Request::Close { resume_video })
+        }
+        _ => parse_fields(&object).map(Request::Draw),
+    }
 }
 
 /// Reads a call's arguments.
@@ -188,6 +247,10 @@ pub fn spec() -> (String, Value) {
 /// # Errors
 /// Returns a short reason, meant for the model, when the arguments are not a valid call.
 pub fn parse_call(arguments: &str) -> Result<BoardCall, String> {
+    parse_fields(&parse_object(arguments)?)
+}
+
+fn parse_object(arguments: &str) -> Result<Map<String, Value>, String> {
     if arguments.len() > MAX_ARGUMENT_BYTES {
         return Err(format!(
             "the arguments are too long (at most {MAX_ARGUMENT_BYTES} bytes): use smaller steps"
@@ -195,7 +258,13 @@ pub fn parse_call(arguments: &str) -> Result<BoardCall, String> {
     }
     let value: Value =
         serde_json::from_str(arguments).map_err(|_| "the arguments are not valid JSON".to_owned())?;
-    let object = value.as_object().ok_or("the arguments must be a JSON object")?;
+    match value {
+        Value::Object(object) => Ok(object),
+        _ => Err("the arguments must be a JSON object".to_owned()),
+    }
+}
+
+fn parse_fields(object: &Map<String, Value>) -> Result<BoardCall, String> {
     let action = object.get("action").and_then(Value::as_str).ok_or("`action` is missing")?;
     let allowed: &[&str] = match action {
         "open" => &["action", "title", "blocks"],
@@ -232,7 +301,7 @@ pub fn parse_call(arguments: &str) -> Result<BoardCall, String> {
     }
 }
 
-fn only_keys(object: &Map<String, Value>, allowed: &[&str], context: &str) -> Result<(), String> {
+pub(crate) fn only_keys(object: &Map<String, Value>, allowed: &[&str], context: &str) -> Result<(), String> {
     match object.keys().find(|key| !allowed.contains(&key.as_str())) {
         Some(key) => Err(format!("`{}` does not belong in {context}", clip(key, 20))),
         None => Ok(()),
@@ -253,7 +322,11 @@ fn parse_blocks(value: &Value, may_be_empty: bool) -> Result<Vec<Block>, String>
         .collect()
 }
 
-fn parse_block(value: &Value) -> Result<Block, String> {
+/// Reads one block in the tool's format, with the same checks and limits as a call's.
+///
+/// # Errors
+/// Returns a short reason when the block is not valid.
+pub fn parse_block(value: &Value) -> Result<Block, String> {
     let object = value.as_object().ok_or("a block must be an object")?;
     let kind = object.get("type").and_then(Value::as_str).ok_or("`type` is missing")?;
     let block = match kind {
@@ -326,7 +399,12 @@ fn text_field(
 
 /// Trims `text` and checks it is non-empty, short enough and free of control characters
 /// (line breaks and tabs are allowed where the text may span lines; `\r` is dropped).
-fn checked_text(text: &str, name: &str, max_chars: usize, is_multiline: bool) -> Result<String, String> {
+pub(crate) fn checked_text(
+    text: &str,
+    name: &str,
+    max_chars: usize,
+    is_multiline: bool,
+) -> Result<String, String> {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     // Multi-line text keeps the first line's indent, which matters in code.
     let text = if is_multiline { text.trim_start_matches('\n').trim_end() } else { text.trim() }.to_owned();
@@ -353,7 +431,7 @@ fn check_lines(text: &str, max_lines: usize) -> Result<(), String> {
 }
 
 /// The first `max` characters of `text`, for quoting the model's words back to it.
-fn clip(text: &str, max: usize) -> String {
+pub(crate) fn clip(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
@@ -363,8 +441,9 @@ mod tests {
 
     #[test]
     fn the_spec_names_every_action_and_block_type() {
-        let (description, parameters) = spec();
+        let (description, parameters) = spec(false);
         assert!(description.contains("`open`") && description.contains("`close`"));
+        assert!(!description.contains("`next`") && parameters["properties"].get("resume_video").is_none());
         assert_eq!(
             parameters["properties"]["action"]["enum"],
             json!(["open", "add", "focus", "back", "clear", "close"])
@@ -487,6 +566,86 @@ mod tests {
         assert!(parse_call(&nine).is_err());
         let huge = format!(r#"{{"action":"close","pad":"{}"}}"#, "x".repeat(MAX_ARGUMENT_BYTES));
         assert!(parse_call(&huge).is_err_and(|e| e.contains("too long")));
+    }
+
+    #[test]
+    fn the_lesson_spec_adds_next_and_resume_video() {
+        let (description, parameters) = spec(true);
+        assert!(description.contains("`next`") && description.contains("resume_video"));
+        assert!(description.contains("not `add`"), "{description}");
+        assert!(description.contains("To leave a lesson, `open` a new board or `close`"), "{description}");
+        assert_eq!(
+            parameters["properties"]["action"]["enum"],
+            json!(["open", "add", "focus", "back", "clear", "close", "next"])
+        );
+        assert_eq!(parameters["properties"]["resume_video"]["type"], "boolean");
+    }
+
+    #[test]
+    fn requests_read_next_close_and_everything_else() {
+        assert_eq!(parse_request(r#"{"action":"next"}"#), Ok(Request::Next));
+        assert_eq!(parse_request(r#"{"action":"close"}"#), Ok(Request::Close { resume_video: false }));
+        assert_eq!(
+            parse_request(r#"{"action":"close","resume_video":true}"#),
+            Ok(Request::Close { resume_video: true })
+        );
+        assert_eq!(
+            parse_request(r#"{"action":"open","title":"T"}"#),
+            Ok(Request::Draw(BoardCall::Open { title: "T".to_owned(), blocks: vec![] }))
+        );
+        for (arguments, reason) in [
+            (r#"{"action":"next","step":2}"#, "`step` does not belong in next"),
+            (r#"{"action":"close","resume_video":"yes"}"#, "true or false"),
+            (r#"{"action":"close","title":"x"}"#, "`title` does not belong in close"),
+            (r#"{"action":"add","resume_video":true,"blocks":[]}"#, "does not belong in add"),
+            ("[]", "JSON object"),
+            (r#"{"action":"draw"}"#, "unknown action"),
+        ] {
+            match parse_request(arguments) {
+                Err(error) => assert!(error.contains(reason), "{arguments}: {error}"),
+                Ok(request) => panic!("{arguments} was accepted as {request:?}"),
+            }
+        }
+        // The plain parser still refuses the lesson actions.
+        assert!(parse_call(r#"{"action":"next"}"#).is_err());
+    }
+
+    #[test]
+    fn lesson_requests_are_strict_about_their_keys_and_case() {
+        for (arguments, reason) in [
+            (r#"{"action":"next","resume_video":true}"#, "`resume_video` does not belong in next"),
+            (r#"{"action":"next","blocks":[]}"#, "does not belong in next"),
+            (r#"{"action":"close","resume_video":null}"#, "true or false"),
+            (r#"{"action":"close","resume_video":1}"#, "true or false"),
+            (r#"{"action":"close","resume_video":[true]}"#, "true or false"),
+            (r#"{"action":"Next"}"#, "unknown action"),
+            (r#"{"action":"CLOSE"}"#, "unknown action"),
+            (r#"{"action":"next "}"#, "unknown action"),
+            (r#"{"action":null}"#, "action"),
+            (r#"{}"#, "action"),
+            ("", "valid JSON"),
+        ] {
+            match parse_request(arguments) {
+                Err(error) => assert!(error.contains(reason), "{arguments}: {error}"),
+                Ok(request) => panic!("{arguments} was accepted as {request:?}"),
+            }
+        }
+        assert_eq!(
+            parse_request(r#"{"action":"close","resume_video":false}"#),
+            Ok(Request::Close { resume_video: false })
+        );
+        // Every action other than the two lesson ones still goes through the plain checks.
+        assert!(matches!(parse_request(r#"{"action":"clear"}"#), Ok(Request::Draw(BoardCall::Clear))));
+        assert!(matches!(parse_request(r#"{"action":"back"}"#), Ok(Request::Draw(BoardCall::Back))));
+    }
+
+    #[test]
+    fn a_plain_board_session_offers_no_lesson_actions_and_refuses_them() {
+        let (_, parameters) = spec(false);
+        let actions = parameters["properties"]["action"]["enum"].as_array().cloned().unwrap_or_default();
+        assert!(!actions.contains(&json!("next")));
+        assert!(parse_call(r#"{"action":"close","resume_video":true}"#).is_err());
+        assert!(matches!(parse_call(r#"{"action":"close"}"#), Ok(BoardCall::Close)));
     }
 
     #[test]
@@ -800,7 +959,7 @@ mod edge_cases {
 
     #[test]
     fn spec_limits_match_the_checks() {
-        let (_, parameters) = spec();
+        let (_, parameters) = spec(false);
         assert_eq!(parameters["properties"]["blocks"]["maxItems"], MAX_BLOCKS);
         assert_eq!(parameters["properties"]["blocks"]["items"]["additionalProperties"], false);
         assert_eq!(parameters["properties"]["step"]["minimum"], 1);

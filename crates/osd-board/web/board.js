@@ -270,8 +270,10 @@
   function drawUnderline() {
     const { underline, title } = page;
     while (underline.firstChild) underline.removeChild(underline.firstChild);
-    const width = Math.min(title.scrollWidth, page.heading.clientWidth);
+    const width = Math.min(title.scrollWidth, title.clientWidth);
     if (width < 4) return;
+    // Under the title, wherever the pinned frame makes the heading end.
+    underline.style.top = `${title.offsetTop + title.offsetHeight - 4}px`;
     underline.setAttribute('viewBox', `0 0 ${page.heading.clientWidth} 14`);
     const pen = rough.svg(underline);
     underline.appendChild(pen.line(0, 7, width, 9, { stroke: YELLOW, strokeWidth: 2.2, roughness: 1.4 }));
@@ -325,6 +327,53 @@
     while (page.steps.firstChild) page.steps.removeChild(page.steps.firstChild);
   }
 
+  // Chalk dots that pulse while a lesson is being written; the first step replaces them.
+  function showThinking() {
+    const holder = make('div', 'thinking');
+    for (let index = 0; index < 3; index += 1) {
+      const dot = make('span', 'thinking-dot');
+      dot.style.animationDelay = `${index * 180}ms`;
+      holder.appendChild(dot);
+    }
+    page.steps.appendChild(holder);
+  }
+
+  function hideThinking() {
+    page.steps.querySelectorAll(':scope > .thinking').forEach((holder) => holder.remove());
+  }
+
+  // The paused frame pinned in the board's top corner. It comes from the app's own screen
+  // capture as a JPEG data URL; anything else is refused, and the policy allows only data:
+  // images besides the page's own.
+  function setPin(pin) {
+    const holder = page.pin;
+    while (holder.firstChild) holder.removeChild(holder.firstChild);
+    const isPin = pin && typeof pin.src === 'string' && pin.src.startsWith('data:image/jpeg;base64,')
+      && Number.isFinite(pin.height) && pin.height > 0;
+    holder.classList.toggle('shown', Boolean(isPin));
+    if (!isPin) return;
+    const image = make('img');
+    image.alt = '';
+    image.src = pin.src;
+    image.style.height = `${pin.height}px`;
+    holder.appendChild(image);
+    const frame = roughBoxLater(holder);
+    if (frame) drawOn(frame, 0);
+  }
+
+  // The rough outline around the pin, once the picture has a size.
+  function roughBoxLater(holder) {
+    const image = holder.querySelector('img');
+    if (image && !image.complete) {
+      image.addEventListener('load', () => {
+        const frame = roughBox(holder, 'pin-frame', CHALK, 'rectangle');
+        if (frame) drawOn(frame, 0);
+      }, { once: true });
+      return null;
+    }
+    return roughBox(holder, 'pin-frame', CHALK, 'rectangle');
+  }
+
   async function addStep(message, start) {
     const step = make('div', 'step');
     const number = make('span', 'step-number');
@@ -351,6 +400,7 @@
       return reply(message, { ok: false, error: 'a block could not be drawn', blocks: outcomes });
     }
     unfocus();
+    hideThinking();
     step.classList.add('reveal');
     page.steps.appendChild(step);
     Array.from(step.children).forEach((holder, index) => {
@@ -374,9 +424,11 @@
       case 'open': {
         setFrame(message.frame);
         emptyBoard();
+        setPin(message.pin);
         page.title.textContent = message.title;
         document.body.classList.add('shown');
         drawUnderline();
+        if (message.thinking === true) showThinking();
         if (Array.isArray(message.blocks) && message.blocks.length > 0) return addStep(message, start);
         return reply(message, {});
       }
@@ -407,10 +459,12 @@
         document.body.classList.remove('shown');
         await sleep(FADE_MS);
         emptyBoard();
+        setPin(null);
         return reply(message, {});
       case 'reset':
         document.body.classList.remove('shown');
         emptyBoard();
+        setPin(null);
         return reply(message, {});
       default:
         return reply(message, { ok: false, error: 'unknown action' });
@@ -434,6 +488,7 @@
       heading: document.getElementById('heading'),
       title: document.getElementById('title'),
       underline: document.getElementById('underline'),
+      pin: document.getElementById('pin'),
       steps: document.getElementById('steps'),
     };
     initMermaid();

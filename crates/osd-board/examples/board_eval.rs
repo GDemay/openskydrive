@@ -400,7 +400,7 @@ fn quantile(sorted: &[f64], q: f64) -> String {
 }
 
 fn system_prompt() -> String {
-    let (description, parameters) = osd_board::spec();
+    let (description, parameters) = osd_board::spec(false);
     format!(
         "{}\nThe `{}` tool: {description}\nIts arguments follow this JSON schema: {parameters}",
         osd_engine::instructions::TEACHING,

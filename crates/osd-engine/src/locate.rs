@@ -10,8 +10,13 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 const ENDPOINT: &str = "https://api.openai.com/v1/responses";
-/// How long one lookup may take before it is given up.
+/// How long one lookup may take before it is given up; also how long connecting may take.
 const TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a streamed answer may take in all. Longer than a lookup: a lesson is a long
+/// answer, and its caller keeps its own, shorter deadline, so this only frees the thread.
+pub const STREAM_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest a streamed answer may go without a byte arriving before it is given up.
+const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most things one lookup may ask for.
 pub const MAX_TARGETS: usize = 8;
 
@@ -28,6 +33,42 @@ pub enum LocateError {
     /// The answer was not in the expected form.
     #[error("the lookup service gave an answer that could not be read")]
     Unreadable,
+    /// A streamed answer stopped before it was complete, with the service's reason.
+    #[error("the service stopped before the answer was complete: {0}")]
+    Stopped(String),
+}
+
+/// One server-sent event of a streamed Responses API answer, as far as it matters here.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamEvent {
+    /// More of the answer's text.
+    Delta(String),
+    /// The answer is complete; the whole response, with its usage.
+    Completed(Value),
+    /// The answer ended without completing, with the reason.
+    Stopped(String),
+    /// Anything else: progress, reasoning, the parts' starts and ends.
+    Other,
+}
+
+/// Reads the data of one server-sent event of a streamed answer.
+pub fn stream_event(data: &str) -> StreamEvent {
+    let Ok(value) = serde_json::from_str::<Value>(data) else { return StreamEvent::Other };
+    let reason =
+        |value: &Value| -> String { value.as_str().unwrap_or("no reason given").chars().take(300).collect() };
+    match value["type"].as_str() {
+        Some("response.output_text.delta") => match value["delta"].as_str() {
+            Some(delta) => StreamEvent::Delta(delta.to_owned()),
+            None => StreamEvent::Other,
+        },
+        Some("response.completed") => StreamEvent::Completed(value["response"].clone()),
+        Some("response.failed") => StreamEvent::Stopped(reason(&value["response"]["error"]["message"])),
+        Some("response.incomplete") => {
+            StreamEvent::Stopped(reason(&value["response"]["incomplete_details"]["reason"]))
+        }
+        Some("error") => StreamEvent::Stopped(reason(&value["message"])),
+        _ => StreamEvent::Other,
+    }
 }
 
 impl LocateError {
@@ -103,16 +144,7 @@ pub fn parse_response(
     width: u32,
     height: u32,
 ) -> Result<Vec<Option<(u32, u32)>>, LocateError> {
-    let text: String = response["output"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|item| item["type"].as_str() == Some("message"))
-        .filter_map(|item| item["content"].as_array())
-        .flatten()
-        .filter(|part| part["type"].as_str() == Some("output_text"))
-        .filter_map(|part| part["text"].as_str())
-        .collect();
+    let text = output_text(response);
     let answer = last_json_object(&text).ok_or(LocateError::Unreadable)?;
     let position = |value: &Value| -> Option<(u32, u32)> {
         let pair = value.as_array().filter(|pair| pair.len() == 2)?;
@@ -123,6 +155,21 @@ pub fn parse_response(
         is_inside.then_some((x as u32, y as u32))
     };
     Ok((1..=count).map(|number| position(&answer[number.to_string()])).collect())
+}
+
+/// The text a Responses API answer gives: its messages' output text, joined. Reasoning and
+/// refusals are left out.
+pub fn output_text(response: &Value) -> String {
+    response["output"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"].as_str() == Some("message"))
+        .filter_map(|item| item["content"].as_array())
+        .flatten()
+        .filter(|part| part["type"].as_str() == Some("output_text"))
+        .filter_map(|part| part["text"].as_str())
+        .collect()
 }
 
 /// Returns the last complete top-level JSON object in `text`, ignoring stray braces in
@@ -162,6 +209,9 @@ pub fn describe(targets: &[String], positions: &[Option<(u32, u32)>]) -> String 
 #[derive(Debug, Clone)]
 pub struct LocateClient {
     agent: ureq::Agent,
+    /// For streamed answers: the lookup's overall limit would cut a long answer off while it
+    /// is still arriving, so this one has a longer overall limit and a per-read one.
+    stream_agent: ureq::Agent,
 }
 
 impl Default for LocateClient {
@@ -180,7 +230,15 @@ impl LocateClient {
             .http_status_as_error(false)
             .build()
             .into();
-        Self { agent }
+        let stream_agent = ureq::Agent::config_builder()
+            .timeout_global(Some(STREAM_TIMEOUT))
+            .timeout_connect(Some(TIMEOUT))
+            .timeout_per_read(Some(STREAM_READ_TIMEOUT))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .into();
+        Self { agent, stream_agent }
     }
 
     /// Asks the lookup model where the targets are. Blocks until it answers. The tokens an
@@ -202,12 +260,73 @@ impl LocateClient {
         targets: &[String],
         on_usage: &dyn Fn(&crate::cost::TextUsage),
     ) -> Result<Vec<Option<(u32, u32)>>, LocateError> {
+        let body = self.respond(api_key, request_body(model, jpeg, width, height, targets), on_usage)?;
+        parse_response(&body, targets.len(), width, height)
+    }
+
+    /// As [`Self::respond`], but streamed: each piece of the answer's text is passed to
+    /// `on_text` as it arrives, so a caller can act on the start of a long answer. Returns the
+    /// whole response once it is complete.
+    ///
+    /// # Errors
+    /// Returns an error when the service cannot be reached, refuses, or the answer stops
+    /// before it is complete.
+    pub fn respond_streaming(
+        &self,
+        api_key: &ApiKey,
+        mut request: Value,
+        on_text: &mut dyn FnMut(&str),
+        on_usage: &dyn Fn(&crate::cost::TextUsage),
+    ) -> Result<Value, LocateError> {
+        use std::io::BufRead as _;
+        request["stream"] = Value::Bool(true);
+        let mut response = self
+            .stream_agent
+            .post(ENDPOINT)
+            .header("Authorization", &format!("Bearer {}", api_key.expose()))
+            .send_json(request)
+            .map_err(|error| LocateError::Network(kind_of(&error)))?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            let body = response.body_mut().read_json::<Value>().ok();
+            return Err(LocateError::Refused(status, refusal_reason(status, body.as_ref())));
+        }
+        let reader = std::io::BufReader::new(response.body_mut().as_reader());
+        for line in reader.lines() {
+            let line = line.map_err(|_| LocateError::Network("the answer stopped arriving".to_owned()))?;
+            let Some(data) = line.strip_prefix("data:") else { continue };
+            match stream_event(data.trim()) {
+                StreamEvent::Delta(text) => on_text(&text),
+                StreamEvent::Completed(response) => {
+                    if let Some(usage) = crate::cost::from_response(&response) {
+                        on_usage(&usage);
+                    }
+                    return Ok(response);
+                }
+                StreamEvent::Stopped(reason) => return Err(LocateError::Stopped(reason)),
+                StreamEvent::Other => {}
+            }
+        }
+        Err(LocateError::Unreadable)
+    }
+
+    /// Sends `request` to the Responses API, always the same fixed endpoint, and returns its
+    /// answer. Blocks until it answers. The tokens it used are passed to `on_usage`.
+    ///
+    /// # Errors
+    /// Returns an error when the service cannot be reached, refuses, or answers unreadably.
+    pub fn respond(
+        &self,
+        api_key: &ApiKey,
+        request: Value,
+        on_usage: &dyn Fn(&crate::cost::TextUsage),
+    ) -> Result<Value, LocateError> {
         // Errors are reduced to their kind: a transport error's text can include request details.
         let mut response = self
             .agent
             .post(ENDPOINT)
             .header("Authorization", &format!("Bearer {}", api_key.expose()))
-            .send_json(request_body(model, jpeg, width, height, targets))
+            .send_json(request)
             .map_err(|error| LocateError::Network(kind_of(&error)))?;
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
@@ -218,7 +337,7 @@ impl LocateClient {
         if let Some(usage) = crate::cost::from_response(&body) {
             on_usage(&usage);
         }
-        parse_response(&body, targets.len(), width, height)
+        Ok(body)
     }
 }
 
@@ -235,6 +354,18 @@ fn kind_of(error: &ureq::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_streamed_answer_has_a_longer_overall_limit_and_a_per_read_one() {
+        let client = LocateClient::new();
+        assert_eq!(client.agent.config().timeouts().global, Some(TIMEOUT));
+        let stream = client.stream_agent.config();
+        assert_eq!(stream.timeouts().global, Some(STREAM_TIMEOUT));
+        assert_eq!(stream.timeouts().connect, Some(TIMEOUT));
+        assert_eq!(stream.timeout_per_read(), Some(STREAM_READ_TIMEOUT));
+        assert_eq!(stream.max_redirects(), 0, "the planner's request only goes to the fixed endpoint");
+        assert!(STREAM_TIMEOUT > TIMEOUT && STREAM_READ_TIMEOUT < STREAM_TIMEOUT);
+    }
 
     fn response(text: &str) -> Value {
         json!({ "output": [{ "type": "reasoning" }, { "type": "message", "content": [{ "type": "output_text", "text": text }] }] })
@@ -298,6 +429,75 @@ mod tests {
         }
         assert!(!refused(500).is_permanent() && !refused(500).is_refusal());
         assert!(!LocateError::Unreadable.is_refusal());
+    }
+
+    #[test]
+    fn stream_events_are_read_by_their_type() {
+        assert_eq!(
+            stream_event(r#"{"type":"response.output_text.delta","delta":"{\"ti"}"#),
+            StreamEvent::Delta("{\"ti".to_owned())
+        );
+        assert_eq!(
+            stream_event(r#"{"type":"response.completed","response":{"id":"r","usage":{}}}"#),
+            StreamEvent::Completed(json!({"id": "r", "usage": {}}))
+        );
+        assert_eq!(
+            stream_event(r#"{"type":"response.failed","response":{"error":{"message":"overloaded"}}}"#),
+            StreamEvent::Stopped("overloaded".to_owned())
+        );
+        assert_eq!(
+            stream_event(
+                r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#
+            ),
+            StreamEvent::Stopped("max_output_tokens".to_owned())
+        );
+        assert_eq!(
+            stream_event(r#"{"type":"error","message":"bad"}"#),
+            StreamEvent::Stopped("bad".to_owned())
+        );
+        assert_eq!(stream_event(r#"{"type":"error"}"#), StreamEvent::Stopped("no reason given".to_owned()));
+        for other in [
+            r#"{"type":"response.created"}"#,
+            r#"{"type":"response.output_text.delta"}"#,
+            r#"{"type":"response.reasoning_summary_text.delta","delta":"x"}"#,
+            "[DONE]",
+            "",
+            "not json",
+        ] {
+            assert_eq!(stream_event(other), StreamEvent::Other, "{other}");
+        }
+    }
+
+    #[test]
+    fn stream_event_edge_cases_never_panic_and_bound_what_they_keep() {
+        // A delta that is not text, or a completed event with no response, is not an error.
+        assert_eq!(stream_event(r#"{"type":"response.output_text.delta","delta":5}"#), StreamEvent::Other);
+        assert_eq!(stream_event(r#"{"type":"response.output_text.delta","delta":null}"#), StreamEvent::Other);
+        assert_eq!(
+            stream_event(r#"{"type":"response.output_text.delta","delta":""}"#),
+            StreamEvent::Delta(String::new())
+        );
+        assert_eq!(stream_event(r#"{"type":"response.completed"}"#), StreamEvent::Completed(Value::Null));
+        assert_eq!(stream_event("[]"), StreamEvent::Other);
+        assert_eq!(stream_event(r#"{"type":5}"#), StreamEvent::Other);
+        // Deltas carry escapes and wide characters through whole.
+        assert_eq!(
+            stream_event(r#"{"type":"response.output_text.delta","delta":"\\\"\u00e9\ud83d\ude00"}"#),
+            StreamEvent::Delta("\\\"é😀".to_owned())
+        );
+        // A long reason is cut by characters, not bytes.
+        let long = json!({"type": "error", "message": "é".repeat(1000)}).to_string();
+        let StreamEvent::Stopped(reason) = stream_event(&long) else { panic!("not stopped") };
+        assert_eq!(reason.chars().count(), 300);
+        // A reason that is not text gets the stock words.
+        assert_eq!(
+            stream_event(r#"{"type":"error","message":{"a":1}}"#),
+            StreamEvent::Stopped("no reason given".to_owned())
+        );
+        assert_eq!(
+            stream_event(r#"{"type":"response.failed","response":{}}"#),
+            StreamEvent::Stopped("no reason given".to_owned())
+        );
     }
 
     #[test]

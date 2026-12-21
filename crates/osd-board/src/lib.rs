@@ -8,6 +8,7 @@
 //! use.
 
 pub mod layout;
+pub mod lesson;
 pub mod page;
 pub mod state;
 pub mod tool;
@@ -15,10 +16,10 @@ pub mod tool;
 #[cfg(target_os = "macos")]
 mod window;
 
-pub use tool::{Block, BoardCall, TOOL_NAME, parse_call, spec};
+pub use tool::{Block, BoardCall, Request, TOOL_NAME, parse_call, parse_request, spec};
 
 #[cfg(target_os = "macos")]
-pub use handle::{BoardHandle, Outcome, Placement, install};
+pub use handle::{BoardHandle, LessonStage, Outcome, Placement, install};
 
 use std::path::{Path, PathBuf};
 
@@ -42,8 +43,9 @@ pub fn web_folder(executable: &Path) -> Option<PathBuf> {
 
 #[cfg(target_os = "macos")]
 mod handle {
+    use crate::layout::Rect;
     use crate::page::PageReply;
-    use crate::state::{Generation, STOPPED, Stops};
+    use crate::state::{Generation, NO_ANSWER, STOPPED, Stops};
     use crate::tool::BoardCall;
     use crate::window::BoardWindow;
     use dispatch2::DispatchQueue;
@@ -79,6 +81,18 @@ mod handle {
         pub text: String,
         /// The page's own answer, when one came in time.
         pub reply: Option<PageReply>,
+    }
+
+    /// How a lesson's `open` is staged: placed around the video, with the paused frame pinned,
+    /// and showing that the lesson is still being written.
+    #[derive(Debug, Clone, Default, PartialEq)]
+    pub struct LessonStage {
+        /// Where the video is on the screen, in points from the top-left, if one was found.
+        pub video: Option<Rect>,
+        /// The paused frame as a JPEG from this app's own capture; never from a model.
+        pub pin_jpeg: Option<Vec<u8>>,
+        /// True while the lesson is being written.
+        pub is_thinking: bool,
     }
 
     /// Creates the board's window on the main thread and starts loading its page. The board
@@ -119,18 +133,28 @@ mod handle {
         /// came after `since` was read: checking and drawing are then one step as far as a
         /// stop is concerned, so a stop can never be followed by a board drawn for before it.
         pub fn call_unless_stopped(&self, call: BoardCall, since: Generation, timeout: Duration) -> Outcome {
+            self.call_staged(call, None, since, timeout)
+        }
+
+        /// As [`Self::call_unless_stopped`], with `stage` placing an `open` for a lesson.
+        pub fn call_staged(
+            &self,
+            call: BoardCall,
+            stage: Option<LessonStage>,
+            since: Generation,
+            timeout: Duration,
+        ) -> Outcome {
             let (sender, receiver) = mpsc::channel();
             Self::on_main(move |board| {
                 if !STOPS.is_current(since) {
                     let _ = sender.send(Outcome { text: STOPPED.to_owned(), reply: None });
                     return;
                 }
-                board.call(call, sender);
+                board.call(call, stage, sender);
             });
-            receiver.recv_timeout(timeout).unwrap_or_else(|_| Outcome {
-                text: "The board did not answer in time; it may still be drawing.".to_owned(),
-                reply: None,
-            })
+            receiver
+                .recv_timeout(timeout)
+                .unwrap_or_else(|_| Outcome { text: NO_ANSWER.to_owned(), reply: None })
         }
 
         /// Hides the board at once and empties it, as after a stop. Returns immediately.

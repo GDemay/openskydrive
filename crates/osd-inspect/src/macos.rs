@@ -407,6 +407,85 @@ pub fn front_window_document() -> Result<Option<String>, InspectError> {
     Ok(web_area_address(&application, &window))
 }
 
+/// Most elements looked at while collecting a page's player and transcript.
+const MAX_PAGE_ELEMENTS: usize = 6000;
+
+/// The frontmost window's title, frame and address, and the sliders, buttons and texts of
+/// its page in document order, read within `budget`: enough to tell what a video player
+/// shows and to find an open transcript. Long sections that never hold either (comments,
+/// recommendations) are skipped. Text fields are never read.
+///
+/// # Errors
+/// Returns an error when Accessibility permission is missing or no app is frontmost.
+pub fn read_front_page(budget: Duration) -> Result<crate::video::FrontPage, InspectError> {
+    expose_accessibility_of_front_app();
+    let (app, application) = frontmost_application()?;
+    let deadline = Instant::now() + budget;
+    let window =
+        attribute(&application, "AXFocusedWindow").and_then(|value| value.downcast::<AXUIElement>().ok());
+    let mut page = crate::video::FrontPage {
+        app_name: app.name,
+        bundle_id: app.bundle_id,
+        process_id: app.process_id,
+        ..crate::video::FrontPage::default()
+    };
+    let Some(window) = window else { return Ok(page) };
+    page.window_title = text_attribute(&window, "AXTitle").filter(|title| !title.trim().is_empty());
+    page.window_frame = frame(&window);
+    page.address = text_attribute(&window, "AXDocument").or_else(|| web_area_address(&application, &window));
+    // Depth first, so the items come in the page's order, which pairs a transcript's times
+    // with their words.
+    let mut stack = vec![CFRetained::from(&*window)];
+    let mut looked_at = 0;
+    while let Some(element) = stack.pop() {
+        looked_at += 1;
+        if looked_at > MAX_PAGE_ELEMENTS || Instant::now() >= deadline {
+            page.is_partial = true;
+            break;
+        }
+        let role = text_attribute(&element, "AXRole").unwrap_or_default();
+        match role.as_str() {
+            "AXSlider" => page.items.push(crate::video::PageItem {
+                role: "Slider".to_owned(),
+                title: named(&element),
+                value: text_attribute(&element, "AXValue"),
+                value_text: text_attribute(&element, "AXValueDescription"),
+                max_value: text_attribute(&element, "AXMaxValue"),
+                frame: frame(&element),
+            }),
+            "AXButton" => page.items.push(crate::video::PageItem {
+                role: "Button".to_owned(),
+                title: named(&element),
+                ..crate::video::PageItem::default()
+            }),
+            "AXStaticText" => page.items.push(crate::video::PageItem {
+                role: "StaticText".to_owned(),
+                value: text_attribute(&element, "AXValue"),
+                ..crate::video::PageItem::default()
+            }),
+            // Never a text field's value: it may hold what the person is typing.
+            "AXTextField" | "AXTextArea" | "AXSecureTextField" | "AXComboBox" => continue,
+            "AXGroup" => {
+                let id = text_attribute(&element, "AXDOMIdentifier").unwrap_or_default();
+                if crate::video::is_skipped_section(&id) {
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        // Reversed onto the stack, so the first child is read next.
+        stack.extend(child_elements(&element).into_iter().rev());
+    }
+    Ok(page)
+}
+
+/// An element's title, else its description.
+fn named(element: &AXUIElement) -> Option<String> {
+    text_attribute(element, "AXTitle")
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| text_attribute(element, "AXDescription"))
+}
+
 /// Most elements looked at while searching a window for its web page.
 const MAX_WEB_AREA_SEARCH: usize = 400;
 
