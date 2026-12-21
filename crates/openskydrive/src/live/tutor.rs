@@ -507,13 +507,18 @@ fn read_page_for_lesson(budget: Duration) -> FrontPage {
     })
 }
 
-/// What `page` shows of an ad: nothing unless it is a YouTube video page.
+/// What `page` shows of an ad in its player: nothing unless it is a YouTube video page.
 fn ad_on(page: &FrontPage) -> video::AdState {
     if page.address.as_deref().is_some_and(video::is_youtube_video) {
-        video::read_ad(&page.items)
+        video::read_ad(&page.items, player_frame_on(page))
     } else {
         video::AdState::default()
     }
+}
+
+/// Where `page`'s player is on the screen, when its progress bar shows it.
+fn player_frame_on(page: &FrontPage) -> Option<osd_inspect::Frame> {
+    video::player_of(&page.items, page.window_frame)
 }
 
 /// True when the keyboard focus is somewhere a `k` would be typed rather than reach the
@@ -1325,7 +1330,7 @@ impl Worker {
                     ad.has_skip_button
                 ),
             );
-            match self.wait_out_ad(turn, ad) {
+            match self.wait_out_ad(turn, ad, player_frame_on(&page)) {
                 AdOutcome::Gone(fresh) => {
                     page = fresh;
                     page_ms = started.elapsed().as_millis();
@@ -1403,7 +1408,12 @@ impl Worker {
     /// Skips the YouTube ad read as `ad` when it shows a skip button, else waits for the
     /// button or the ad's end, reading the page again between steps; see [`ad_skip`]. Nothing
     /// is pressed once the person stops, in a protected app, or off a YouTube video page.
-    fn wait_out_ad(&self, turn: u64, mut ad: video::AdState) -> AdOutcome {
+    fn wait_out_ad(
+        &self,
+        turn: u64,
+        mut ad: video::AdState,
+        mut player: Option<osd_inspect::Frame>,
+    ) -> AdOutcome {
         let started = Instant::now();
         let mut skipper = ad_skip::AdSkipper::default();
         loop {
@@ -1424,7 +1434,7 @@ impl Worker {
                     return AdOutcome::StillPlaying;
                 }
                 ad_skip::AdAction::Skip => {
-                    if !self.press_skip(turn) {
+                    if !self.press_skip(turn, player) {
                         skipper.press_failed();
                     }
                 }
@@ -1439,6 +1449,7 @@ impl Worker {
             }
             let page = read_page_for_lesson(AD_READ_BUDGET);
             ad = ad_on(&page);
+            player = player_frame_on(&page);
         }
         // The page is read again in full: the short reads above may have stopped early.
         let page = read_page_for_lesson(PAGE_READ_BUDGET);
@@ -1453,15 +1464,16 @@ impl Worker {
         AdOutcome::Gone(page)
     }
 
-    /// Presses the skip button of the ad on the front YouTube video page. True when it went.
-    fn press_skip(&self, turn: u64) -> bool {
+    /// Presses the skip button of the ad on the front YouTube video page, inside `player`
+    /// when its frame is known. True when it went.
+    fn press_skip(&self, turn: u64, player: Option<osd_inspect::Frame>) -> bool {
         if self.is_interrupted(turn) || protected_frontmost_app().is_some() {
             return false;
         }
         let may_press = |bundle_id: Option<&str>, address: Option<&str>| {
             !batch::is_protected_app(bundle_id) && address.is_some_and(video::is_youtube_video)
         };
-        match osd_inspect::macos::press_skip_button(SKIP_PRESS_BUDGET, &may_press) {
+        match osd_inspect::macos::press_skip_button(SKIP_PRESS_BUDGET, player, &may_press) {
             Ok(video::SkipPress::Pressed) => {
                 session_log::record("lesson", "ad skipped");
                 true

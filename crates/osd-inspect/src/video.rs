@@ -20,7 +20,8 @@ pub struct PageItem {
     pub value_text: Option<String>,
     /// A slider's largest value.
     pub max_value: Option<String>,
-    /// Where it is on the screen, in points; read for sliders only.
+    /// Where it is on the screen, in points; read for sliders and for the items that
+    /// [`is_ad_sign`] matches only.
     pub frame: Option<Frame>,
     /// Its page element id (`AXDOMIdentifier`); read for buttons, and kept for a `Group`
     /// item only when [`is_ad_mark`] holds for it.
@@ -167,14 +168,19 @@ const VIDEO_ASPECT: f64 = 16.0 / 9.0;
 pub fn read_player(items: &[PageItem], window: Option<Frame>) -> PlayerState {
     let slider = seek_slider(items);
     let (time_s, duration_s) = slider.map(slider_times).unwrap_or_default();
-    let player = slider.and_then(|slider| slider.frame).and_then(|bar| player_frame(bar, window));
     PlayerState {
         time_s,
         duration_s,
         is_playing: play_state(items),
-        player,
+        player: player_of(items, window),
         transcript: transcript_lines(items),
     }
+}
+
+/// Where the player is on the screen, in points, from the progress bar among `items`, kept
+/// inside `window`; `None` when there is no progress bar with a frame.
+pub fn player_of(items: &[PageItem], window: Option<Frame>) -> Option<Frame> {
+    seek_slider(items).and_then(|slider| slider.frame).and_then(|bar| player_frame(bar, window))
 }
 
 /// The progress bar: a slider named for seeking, else the widest slider (the volume slider
@@ -420,11 +426,6 @@ fn is_strong_ad_label(label: &str) -> bool {
     false
 }
 
-/// True when `label` is `Sponsored`, which also marks ad cards in the page's lists.
-fn is_sponsored_label(label: &str) -> bool {
-    label == "sponsored" || label.starts_with("sponsored ·") || label.starts_with("sponsored •")
-}
-
 /// A button's or text's whole label, trimmed and in lower case, when it is short enough to be
 /// ad interface.
 fn short_label(item: &PageItem) -> Option<String> {
@@ -469,16 +470,60 @@ impl SkipPress {
     }
 }
 
-/// Reads from the collected `items` whether an ad plays in the player and whether it can be
-/// skipped. Only whole, short labels count, so a title such as `Adobe tips` or a transcript
-/// line that mentions an ad does not. `Sponsored` and `My Ad Center` each also show beside
-/// ads outside the player, so they count only together.
-pub fn read_ad(items: &[PageItem]) -> AdState {
+/// Where an item lies against the player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    /// Its centre is inside the player.
+    Inside,
+    /// Its centre is outside the player.
+    Outside,
+    /// The player's frame or the item's is not known.
+    Unknown,
+}
+
+/// Where `item` lies against `player`, by the centre of its frame.
+fn placement(item: &PageItem, player: Option<Frame>) -> Placement {
+    let (Some(player), Some(frame)) = (player, item.frame) else { return Placement::Unknown };
+    if is_inside(frame, player) { Placement::Inside } else { Placement::Outside }
+}
+
+/// True when the centre of `frame` lies inside `player`. A frame with numbers that are not
+/// finite is never inside.
+pub fn is_inside(frame: Frame, player: Frame) -> bool {
+    let centre_x = frame.x + frame.width / 2.0;
+    let centre_y = frame.y + frame.height / 2.0;
+    centre_x.is_finite()
+        && centre_y.is_finite()
+        && centre_x >= player.x
+        && centre_x <= player.x + player.width
+        && centre_y >= player.y
+        && centre_y <= player.y + player.height
+}
+
+/// True when `item` could be a sign of an ad, by its kind and words alone: a skip button, an
+/// ad element id or a short ad label. Where it lies is what [`read_ad`] then checks, so the
+/// page reader asks for the frame of these items only.
+pub fn is_ad_sign(item: &PageItem) -> bool {
+    is_skip_item(item)
+        || item.dom_id.as_deref().is_some_and(is_ad_mark)
+        || short_label(item).is_some_and(|label| is_strong_ad_label(&label))
+}
+
+/// Reads from the collected `items` whether an ad plays in the player at `player` (from
+/// [`player_of`]) and whether it can be skipped. Only whole, short labels count, so a title
+/// such as `Adobe tips` or a transcript line that mentions an ad does not.
+///
+/// Sponsored cards beside the player carry ad labels too, so a sign counts only when its
+/// centre is inside the player. When the player's frame or the sign's is not known, only a
+/// skip button or an ad element id counts, never a bare label.
+pub fn read_ad(items: &[PageItem], player: Option<Frame>) -> AdState {
     let mut has_skip_button = false;
     let mut has_strong_sign = false;
-    let mut has_sponsored = false;
-    let mut has_ad_center = false;
     for item in items {
+        let place = placement(item, player);
+        if place == Placement::Outside {
+            continue;
+        }
         if is_skip_item(item) {
             has_skip_button = true;
             continue;
@@ -486,22 +531,18 @@ pub fn read_ad(items: &[PageItem]) -> AdState {
         if item.dom_id.as_deref().is_some_and(is_ad_mark) {
             has_strong_sign = true;
         }
-        let Some(label) = short_label(item) else { continue };
-        if is_strong_ad_label(&label) {
+        let is_ad_label = short_label(item).is_some_and(|label| is_strong_ad_label(&label));
+        if is_ad_label && place == Placement::Inside {
             has_strong_sign = true;
-        } else if is_sponsored_label(&label) {
-            has_sponsored = true;
-        } else if label == "my ad center" {
-            has_ad_center = true;
         }
     }
-    let is_playing = has_skip_button || has_strong_sign || (has_sponsored && has_ad_center);
-    AdState { is_playing, has_skip_button }
+    AdState { is_playing: has_skip_button || has_strong_sign, has_skip_button }
 }
 
-/// True when an ad plays in the player instead of the video, from the collected `items`.
-pub fn is_ad_playing(items: &[PageItem]) -> bool {
-    read_ad(items).is_playing
+/// True when an ad plays in the player at `player` instead of the video, from the collected
+/// `items`; see [`read_ad`].
+pub fn is_ad_playing(items: &[PageItem], player: Option<Frame>) -> bool {
+    read_ad(items, player).is_playing
 }
 
 fn clock(seconds: f64) -> String {
@@ -901,6 +942,24 @@ mod tests {
         PageItem { role: role.to_owned(), dom_id: Some(id.to_owned()), ..PageItem::default() }
     }
 
+    /// The player in the live case: about x 24–1808, y 288–1292 in screen points.
+    const PLAYER: Frame = Frame { x: 24.0, y: 288.0, width: 1784.0, height: 1004.0 };
+
+    /// `item` placed at `place`.
+    fn at(item: PageItem, place: Frame) -> PageItem {
+        PageItem { frame: Some(place), ..item }
+    }
+
+    /// `item` placed in the player's lower left corner, where YouTube shows its ad badge.
+    fn in_player(item: PageItem) -> PageItem {
+        at(item, frame(40.0, 1220.0, 80.0, 20.0))
+    }
+
+    /// `item` placed in the related-videos list to the right of the player.
+    fn beside_player(item: PageItem) -> PageItem {
+        at(item, frame(1900.0, 400.0, 80.0, 20.0))
+    }
+
     /// A video page without an ad: its title, a description and transcript lines that
     /// mention ads, a lone `Sponsored` card and ids that only look like ad ones.
     fn page_without_ad() -> Vec<PageItem> {
@@ -921,24 +980,75 @@ mod tests {
     }
 
     #[test]
-    fn ad_interface_labels_show_an_ad() {
+    fn ad_interface_labels_in_the_player_show_an_ad() {
         for label in
             ["Ad", "Ad · 0:15", "Ad • 0:15", "Ad 1 of 2", "Ad 1 of 2 · 0:07", "Visit advertiser", " AD "]
         {
-            let items = vec![button("Pause (k)"), text(label)];
-            assert!(is_ad_playing(&items), "{label}");
-            assert!(!read_ad(&items).has_skip_button, "{label}");
+            let items = vec![button("Pause (k)"), in_player(text(label))];
+            assert!(is_ad_playing(&items, Some(PLAYER)), "{label}");
+            assert!(!read_ad(&items, Some(PLAYER)).has_skip_button, "{label}");
         }
     }
 
     #[test]
-    fn a_skip_button_shows_an_ad_that_can_be_skipped() {
+    fn an_ad_label_outside_the_player_is_not_an_ad() {
+        assert!(is_ad_playing(&[in_player(text("Ad · 0:15"))], Some(PLAYER)));
+        assert!(!is_ad_playing(&[beside_player(text("Ad · 0:15"))], Some(PLAYER)));
+        assert!(!is_ad_playing(&[beside_player(button("Visit advertiser"))], Some(PLAYER)));
+        // A label whose own frame is unknown is not placed, so it does not count either.
+        assert!(!is_ad_playing(&[text("Ad · 0:15")], Some(PLAYER)));
+    }
+
+    #[test]
+    fn a_sponsored_card_beside_the_player_is_not_an_ad() {
+        // The live case: the ad was skipped, and the related-videos list shows a sponsored
+        // card with `Sponsored` and `My Ad Center` (rects as x1, y1, x2, y2).
+        let sponsored = at(text("Sponsored"), frame(1533.0, 330.0, 59.0, 15.0));
+        let ad_center = at(button("My Ad Center"), frame(1664.0, 228.0, 40.0, 41.0));
+        let items = vec![button("Pause (k)"), sponsored, ad_center];
+        assert_eq!(read_ad(&items, Some(PLAYER)), AdState::default());
+        assert_eq!(read_ad(&items, None), AdState::default());
+        // Neither words count, wherever they are or whatever follows them.
+        let in_view = vec![in_player(text("Sponsored · 1 of 2")), in_player(button("My Ad Center"))];
+        assert!(!is_ad_playing(&in_view, Some(PLAYER)));
+    }
+
+    #[test]
+    fn a_skip_button_in_the_player_shows_an_ad_that_can_be_skipped() {
         for label in ["Skip", "Skip ad", "Skip Ad", "Skip ads", "SKIP ADS"] {
-            let ad = read_ad(&[button("Pause (k)"), button(label)]);
+            let ad = read_ad(&[button("Pause (k)"), in_player(button(label))], Some(PLAYER));
             assert_eq!(ad, AdState { is_playing: true, has_skip_button: true }, "{label}");
         }
         // The button's words may be a text inside it.
-        assert!(read_ad(&[text("Skip")]).has_skip_button);
+        assert!(read_ad(&[in_player(text("Skip"))], Some(PLAYER)).has_skip_button);
+        // One beside the player is not the ad's.
+        assert_eq!(read_ad(&[beside_player(button("Skip ad"))], Some(PLAYER)), AdState::default());
+    }
+
+    #[test]
+    fn without_the_player_frame_only_a_skip_button_or_an_ad_id_counts() {
+        for label in ["Ad", "Ad · 0:15", "Ad 1 of 2", "Visit advertiser", "Video will play after ad"] {
+            assert!(!is_ad_playing(&[text(label)], None), "{label}");
+            assert!(!is_ad_playing(&[beside_player(text(label))], None), "{label}");
+        }
+        assert_eq!(read_ad(&[button("Skip ad")], None), AdState { is_playing: true, has_skip_button: true });
+        assert_eq!(
+            read_ad(&[marked("Group", "ytp-ad-player-overlay")], None),
+            AdState { is_playing: true, has_skip_button: false }
+        );
+        // With the frame known but the id's own frame not read, the id still counts.
+        assert!(is_ad_playing(&[marked("Group", "ad-showing")], Some(PLAYER)));
+    }
+
+    #[test]
+    fn the_player_is_found_for_ads_from_its_progress_bar() {
+        let bar = frame(36.0, 1240.0, 1760.0, 8.0);
+        let items = [slider("Seek slider", "5", None, "15", bar)];
+        let player = player_of(&items, None).expect("a player");
+        assert!(is_inside(frame(40.0, 1220.0, 80.0, 20.0), player));
+        assert!(!is_inside(frame(1900.0, 400.0, 80.0, 20.0), player));
+        assert!(!is_inside(frame(f64::NAN, 0.0, 1.0, 1.0), player));
+        assert_eq!(player_of(&[text("Ad")], None), None);
     }
 
     #[test]
@@ -951,6 +1061,7 @@ mod tests {
             marked("Button", "Skip-Button:7"),
         ] {
             assert!(is_skip_item(&item), "{item:?}");
+            assert!(is_ad_sign(&item), "{item:?}");
         }
         for item in [
             button("Skip navigation"),
@@ -966,14 +1077,29 @@ mod tests {
     }
 
     #[test]
+    fn ad_signs_are_skip_buttons_ad_ids_and_ad_labels_only() {
+        for item in [text("Ad · 0:15"), marked("Group", "ytp-ad-module"), button("Visit advertiser")] {
+            assert!(is_ad_sign(&item), "{item:?}");
+        }
+        for item in [text("Sponsored"), button("My Ad Center"), text("Advertising 101"), button("Pause (k)")]
+        {
+            assert!(!is_ad_sign(&item), "{item:?}");
+        }
+    }
+
+    #[test]
     fn ad_element_ids_show_an_ad() {
         assert_eq!(
-            read_ad(&[marked("Group", "ytp-ad-module")]),
+            read_ad(&[in_player(marked("Group", "ytp-ad-module"))], Some(PLAYER)),
             AdState { is_playing: true, has_skip_button: false }
         );
         assert_eq!(
-            read_ad(&[marked("Button", "skip-button:6")]),
+            read_ad(&[marked("Button", "skip-button:6")], None),
             AdState { is_playing: true, has_skip_button: true }
+        );
+        assert_eq!(
+            read_ad(&[beside_player(marked("Group", "ad-badge:3"))], Some(PLAYER)),
+            AdState::default()
         );
         for id in ["ad-text:5", "simple-ad-badge:3", "movie_player ad-showing", "preskip-component:4"] {
             assert!(is_ad_mark(id), "{id}");
@@ -985,9 +1111,10 @@ mod tests {
 
     #[test]
     fn titles_and_transcript_lines_that_mention_ads_are_not_an_ad() {
-        let items = page_without_ad();
-        assert_eq!(read_ad(&items), AdState::default());
-        assert!(!is_ad_playing(&[]));
+        let items: Vec<PageItem> = page_without_ad().into_iter().map(in_player).collect();
+        assert_eq!(read_ad(&items, Some(PLAYER)), AdState::default());
+        assert!(!is_ad_playing(&[], Some(PLAYER)));
+        assert!(!is_ad_playing(&[], None));
         // Long words that only start like ad interface.
         for label in [
             "Ad astra per aspera, a long talk",
@@ -995,14 +1122,7 @@ mod tests {
             "Visit advertiser pages to learn more",
             "Ad 1 of 2 parts on taxes",
         ] {
-            assert!(!is_ad_playing(&[text(label)]), "{label}");
+            assert!(!is_ad_playing(&[in_player(text(label))], Some(PLAYER)), "{label}");
         }
-    }
-
-    #[test]
-    fn sponsored_or_the_ad_center_alone_is_not_an_ad_but_both_are() {
-        assert!(!is_ad_playing(&[text("Sponsored")]));
-        assert!(!is_ad_playing(&[button("My Ad Center")]));
-        assert!(is_ad_playing(&[text("Sponsored · 1 of 2"), button("My Ad Center")]));
     }
 }
