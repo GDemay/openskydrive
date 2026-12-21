@@ -1,0 +1,182 @@
+/* The chalkboard. Colours are chalk on a dark green slate; the texture is layered
+   gradients, so no image is needed. */
+
+@font-face {
+  font-family: "Kalam";
+  font-style: normal;
+  font-weight: 400;
+  font-display: block;
+  src: url("third_party/kalam/kalam-latin-400-normal.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Kalam";
+  font-style: normal;
+  font-weight: 700;
+  font-display: block;
+  src: url("third_party/kalam/kalam-latin-700-normal.woff2") format("woff2");
+}
+
+:root {
+  --chalk: #f3f0e6;
+  --chalk-yellow: #f5e07a;
+  --chalk-blue: #8fcdf1;
+  --chalk-pink: #f2a7c5;
+  --chalk-green: #a9e5a0;
+  --slate: #1d3529;
+  --hand: "Kalam", "Chalkboard SE", "Comic Sans MS", sans-serif;
+  --fade: 180ms;
+}
+
+html, body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  font-family: var(--hand);
+  color: var(--chalk);
+  -webkit-font-smoothing: antialiased;
+  cursor: default;
+  user-select: none;
+}
+
+#backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(4, 8, 6, 0.55);
+  opacity: 0;
+  transition: opacity var(--fade) ease-out;
+}
+
+#board {
+  position: absolute;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  padding: 22px 30px 18px;
+  border: 12px solid #5a3c24;
+  border-radius: 10px;
+  background-color: var(--slate);
+  background-image:
+    radial-gradient(ellipse at 18% 12%, rgba(255, 255, 255, 0.07), transparent 55%),
+    radial-gradient(ellipse at 82% 88%, rgba(255, 255, 255, 0.05), transparent 50%),
+    radial-gradient(ellipse at 60% 40%, rgba(0, 0, 0, 0.18), transparent 70%),
+    repeating-linear-gradient(112deg, rgba(255, 255, 255, 0.018) 0 2px, transparent 2px 9px),
+    repeating-linear-gradient(23deg, rgba(0, 0, 0, 0.05) 0 1px, transparent 1px 6px);
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.55), inset 0 0 40px rgba(0, 0, 0, 0.45);
+  opacity: 0;
+  transform: scale(0.985);
+  transition: opacity var(--fade) ease-out, transform var(--fade) ease-out;
+}
+
+body.shown #backdrop { opacity: 1; }
+body.shown #board { opacity: 1; transform: none; }
+
+#heading { position: relative; flex: none; margin-bottom: 14px; }
+
+#title {
+  margin: 0;
+  font-size: 34px;
+  font-weight: 700;
+  line-height: 1.2;
+  color: var(--chalk-yellow);
+  text-shadow: 0 0 1px rgba(255, 255, 255, 0.35);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#underline { position: absolute; left: 0; bottom: -10px; width: 100%; height: 14px; overflow: visible; }
+
+/* Steps run top to bottom, then on to the next column; a board fuller than its width
+   scrolls sideways to the newest step. */
+#steps {
+  flex: 1;
+  min-height: 0;
+  column-width: 430px;
+  column-gap: 40px;
+  column-fill: auto;
+  column-rule: 1px dashed rgba(243, 240, 230, 0.12);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+#steps::-webkit-scrollbar { display: none; }
+
+.step {
+  position: relative;
+  break-inside: avoid;
+  margin: 0 0 18px;
+  padding: 6px 4px 6px 40px;
+  transition: opacity 200ms ease-out;
+}
+
+.step-number {
+  position: absolute;
+  left: 0;
+  top: 4px;
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--chalk-blue);
+}
+
+.step-mark { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+
+#steps.has-focus .step:not(.focused) { opacity: 0.4; }
+
+.block { margin: 4px 0 10px; }
+
+.text { font-size: 22px; line-height: 1.35; white-space: pre-wrap; }
+
+.note {
+  position: relative;
+  padding: 10px 14px;
+  font-size: 22px;
+  line-height: 1.3;
+  color: var(--chalk-yellow);
+  white-space: pre-wrap;
+}
+
+.note > span { display: block; }
+.note svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+
+.bullets { margin: 0; padding-left: 26px; font-size: 22px; line-height: 1.35; }
+.bullets li { margin: 2px 0; }
+.bullets li::marker { color: var(--chalk-pink); }
+
+.math { font-size: 20px; color: var(--chalk); overflow: hidden; }
+.math .katex-display { margin: 6px 0; }
+.math.raw, .raw-source { font-family: ui-monospace, Menlo, monospace; font-size: 16px; color: var(--chalk-pink); white-space: pre-wrap; }
+
+.code {
+  margin: 0;
+  padding: 10px 12px;
+  border-left: 3px solid rgba(143, 205, 241, 0.6);
+  background: rgba(0, 0, 0, 0.22);
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 15px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.code .hljs-keyword, .code .hljs-built_in, .code .hljs-selector-tag { color: var(--chalk-blue); }
+.code .hljs-string, .code .hljs-regexp, .code .hljs-attr { color: var(--chalk-green); }
+.code .hljs-number, .code .hljs-literal, .code .hljs-symbol { color: var(--chalk-pink); }
+.code .hljs-comment, .code .hljs-quote { color: rgba(243, 240, 230, 0.5); font-style: italic; }
+.code .hljs-title, .code .hljs-function, .code .hljs-type, .code .hljs-class { color: var(--chalk-yellow); }
+
+.diagram svg { display: block; max-width: 100%; height: auto; max-height: calc(var(--steps-height, 60vh) - 40px); margin: 0 auto; }
+
+/* Reveal: text wipes in left to right, lists one point after another, drawings stroke on. */
+@keyframes wipe { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0 0 0 0); } }
+@keyframes rise { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+@keyframes draw { to { stroke-dashoffset: 0; } }
+@keyframes appear { from { opacity: 0; } to { opacity: 1; } }
+
+.reveal .text, .reveal .note > span, .reveal .code, .reveal .math { animation: wipe var(--wipe, 600ms) steps(24, end) both; }
+.reveal .bullets li { animation: rise 260ms ease-out both; }
+.reveal .step-number { animation: appear 200ms ease-out both; }
+.draw-on { animation: draw var(--draw, 500ms) ease-out both; }
+.fade-on { animation: appear 300ms ease-out both; }

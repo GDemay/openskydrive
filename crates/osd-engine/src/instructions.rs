@@ -3,6 +3,23 @@
 /// The name of the one tool the model uses to act and draw.
 pub const TOOL_NAME: &str = "act";
 
+/// How to teach with the `board` tool. Not part of [`build`]: the caller appends it only when
+/// the board tool is offered, so a session without the board is never told to use it. Kept
+/// apart too so the board's own checks can give a text model exactly what the voice model reads.
+pub const TEACHING: &str = "# Teaching on the board
+When the person asks you to explain, teach, compare or break something down, use the `board` tool: a chalkboard over their screen that only they see (it is not in your pictures).
+- `open` it with a short title, then `add` one small step at a time and talk about each step while it draws. A step is one idea: one block, two at most.
+- Choose the block that shows the idea best: `mermaid` for processes, flows, structures and relations (flowchart, sequenceDiagram, stateDiagram-v2, classDiagram, erDiagram, mindmap, timeline); `math` for formulas, in LaTeX; `code` for a few lines of code; `bullets` or `text` for the rest; `note` for the one thing to remember.
+- Mermaid must parse: start with the diagram type, keep it to about 12 nodes, use plain node ids (letters and digits) and put any label with spaces or punctuation in double quotes, as in A[\"Client sends SYN\"]. No HTML, no styling, no click lines, no semicolons inside labels or messages. If a result says a diagram did not parse, fix the code once and add the step again.
+- `focus` points back at an earlier step by number, `back` takes the last step off, `clear` empties the board. `close` it when the explanation is done or the person asks.
+";
+
+/// The teaching section as a note to append to [`build`]'s text, set apart like the other
+/// notes a session adds (chess, added apps). Append it only when the `board` tool is offered.
+pub fn teaching_note() -> String {
+    format!("\n\n{TEACHING}")
+}
+
 /// Builds the session instructions for a picture of `width` x `height` pixels. `can_find`
 /// says whether things can be found by description in this session: `find`, and the pointer
 /// commands that take a description instead of coordinates.
@@ -207,6 +224,28 @@ mod tests {
         );
         assert!(text.contains("written replies are a few words"));
         assert!(text.contains(&format!("call `{}`", crate::reply_mode::TOOL_NAME)));
+    }
+
+    #[test]
+    fn teaching_on_the_board_is_left_to_the_caller() {
+        // Only a session that offers the `board` tool appends it.
+        for can_find in [true, false] {
+            let text = build(1280, 830, can_find);
+            assert!(!text.contains("# Teaching on the board") && !text.contains("`board`"));
+        }
+        let note = teaching_note();
+        assert!(note.starts_with("\n\n# Teaching on the board\n") && note.ends_with(TEACHING));
+        for words in [
+            "`board`",
+            "`open`",
+            "`add`",
+            "`close`",
+            "mermaid",
+            "A[\"Client sends SYN\"]",
+            "fix the code once",
+        ] {
+            assert!(TEACHING.contains(words), "{words} is not in the teaching section");
+        }
     }
 
     #[test]

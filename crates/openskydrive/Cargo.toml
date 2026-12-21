@@ -14,6 +14,7 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 ctrlc = { version = "3.5.4", features = ["termination"] }
 osd-audio = { version = "0.1.0", path = "../osd-audio" }
+osd-board = { path = "../osd-board" }
 osd-capture = { version = "0.1.0", path = "../osd-capture" }
 osd-chess = { path = "../osd-chess" }
 osd-command = { path = "../osd-command" }

@@ -40,6 +40,9 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$root/packaging/Info.plist" "$app/Contents/Info.plist"
 cp "$root/packaging/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 cp "$binary" "$app/Contents/MacOS/openskydrive"
+# The teaching board's page and the libraries it uses, all loaded from the bundle, never the
+# network.
+cp -R "$root/crates/osd-board/web" "$app/Contents/Resources/board"
 
 # The app's version is the workspace's.
 version="$(awk -F'"' '/^\[workspace.package\]/ {found = 1} found && /^version/ {print $2; exit}' "$root/Cargo.toml")"
