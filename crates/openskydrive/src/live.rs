@@ -2383,17 +2383,13 @@ impl Worker {
                 return format!("Not done: {reason}.");
             }
         };
-        // The model's own step while the plan still has steps: the planned one goes up. When
-        // none can, its own step does, with a note that the lesson ended.
-        let mut lesson_note = None;
-        if matches!(request, osd_board::Request::Draw(osd_board::BoardCall::Add { .. }))
-            && self.lesson_has_steps_left()
-        {
-            match self.add_during_lesson(board, turn) {
-                Ok(result) => return result,
-                Err(note) => lesson_note = Some(note),
-            }
-        }
+        // The model's own step during a lesson (an answer to a question, say) is drawn as an
+        // extra step; the lesson keeps its place, and the result reminds it to use `next`.
+        let lesson_note = if matches!(request, osd_board::Request::Draw(osd_board::BoardCall::Add { .. })) {
+            self.own_step_note()
+        } else {
+            None
+        };
         let (call, resume_video) = match request {
             osd_board::Request::Next => return self.next_lesson_step(board, turn),
             osd_board::Request::Up => return self.go_up(board, turn),
@@ -2437,7 +2433,7 @@ impl Worker {
             return format!("{} {note}", outcome.text);
         }
         match lesson_note {
-            Some(note) => format!("{} {note}", outcome.text),
+            Some(note) => osd_board::lesson::add_directions(&outcome.text, note),
             None => outcome.text,
         }
     }

@@ -1397,24 +1397,19 @@ pub fn quiz_over_result(run: &LessonRun, turn: Option<QuizTurn>) -> String {
     lead.to_owned()
 }
 
-/// The result for a `board` `add` the model wrote itself while a lesson still had steps
-/// left, which drew the next planned step instead: `next_text` is that step's result.
-///
-/// The step is drawn rather than the call refused: either way the model's own blocks are not
-/// what should go up, and a refusal costs the person a silent round trip before the step
-/// appears. Once the planned steps are all drawn, `add` draws the model's blocks again (to
-/// answer a question, say).
-pub fn redirected_add_result(next_text: &str) -> String {
-    format!(
-        "Your `add` blocks were not drawn: a lesson is on the board, so its next planned step went up instead. \
-         Use `next` for the lesson's steps; to change the topic, `open` a new board or `close` this one. \
-         {next_text}"
-    )
-}
+/// Added to the result of a `board` `add` the model made while a lesson still has steps left.
+const OWN_STEP_NOTE: &str = "A lesson is going on: this step was your own. For the next planned step call `board` with action `next`.";
 
-/// Added to the result of a `board` `add` made while a lesson seemed to have steps left, when
-/// no planned step could be drawn: the model's own step went up.
-pub const LESSON_ENDED_NOTE: &str = "The planned lesson has ended, so your own step was drawn.";
+/// The reminder for a `board` `add` the model made itself during `run`, or `None` once the
+/// lesson has no steps left.
+///
+/// The model's blocks are drawn as they are: an `add` mid-lesson is usually an answer to the
+/// person's question, and the lesson keeps its place because only `next` moves it (the
+/// board steps of the model's own are kept apart from the lesson's). The note keeps the
+/// model from carrying on the lesson with its own steps.
+pub fn own_step_note(run: &LessonRun) -> Option<&'static str> {
+    run.has_steps_left().then_some(OWN_STEP_NOTE)
+}
 
 /// The result for `board` `next` when no lesson is planned.
 pub const NO_LESSON: &str =
@@ -2649,16 +2644,26 @@ mod tests {
     }
 
     #[test]
-    fn a_redirected_add_says_so_before_the_step_result() {
-        let step = next_result(&run(3, false), 2, &run(3, false).lesson().steps[1], StepDrawing::Drawn, "");
-        let text = redirected_add_result(&step);
-        assert!(text.starts_with("Your `add` blocks were not drawn"), "{text}");
-        assert!(text.contains("Use `next`") && text.ends_with(&step), "{text}");
-        assert!(text.contains("`open` a new board or `close` this one"), "how to leave: {text}");
-        assert!(LESSON_ENDED_NOTE.contains("ended") && LESSON_ENDED_NOTE.contains("your own step"));
-        // The planner's line stays after the notice, as content.
-        let notice = text.find(CONTENT_NOTICE).expect("the notice");
-        assert!(text.find("Line 2").is_some_and(|at| at > notice), "{text}");
+    fn an_add_during_a_lesson_keeps_its_place_and_gets_a_reminder() {
+        let mut lesson = run(3, false);
+        // Step 1 is on board step 1; the model then adds a step of its own (board step 2)
+        // to answer a question: the lesson does not move.
+        let note = own_step_note(&lesson).expect("steps are left");
+        assert!(note.contains("your own") && note.contains("action `next`"), "{note}");
+        assert_eq!(lesson.peek_next().map(|(number, _)| number), Some(2));
+        assert_eq!(lesson.current_board_step(), Some(1));
+        // `next` then draws lesson step 2, which lands on board step 3.
+        lesson.advance_to(3);
+        assert_eq!(lesson.current().map(|(number, _)| number), Some(2));
+        assert_eq!(lesson.current_board_step(), Some(3));
+        // The note goes after the add's own result and ahead of any content.
+        let result = with_content_text("Step 2 drawn.".to_owned(), &[("title", "x")]);
+        let added = add_directions(&result, note);
+        let (directions, _) = added.split_once(CONTENT_NOTICE).expect("the notice");
+        assert!(directions.contains(note), "{added}");
+        // Once every step is drawn, `add` is the model's own again, with no reminder.
+        lesson.advance();
+        assert!(own_step_note(&lesson).is_none());
     }
 
     #[test]

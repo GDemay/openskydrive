@@ -347,6 +347,38 @@ fn pause_step(
     }
 }
 
+/// Why the player could not be read again for a [`PauseStep::Recheck`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RereadMiss {
+    /// The read failed or ran over its budget: the page is likely the same.
+    Failed,
+    /// Another page or app is in front now: the video's state is unknown there.
+    Moved,
+}
+
+/// Decides [`PauseStep`] after a [`PauseStep::Recheck`], from the first read's `is_playing`
+/// (made just after the model's `k`) and the read made a moment later.
+///
+/// Paused on the second read means the model's `k` left it paused: that pause is taken, so
+/// `close` with `resume_video` can play it again. When the second read failed, the first
+/// read decides; a first read of paused may only be the label lagging the key, so only a
+/// playing video is pressed. After the page changed, nothing is pressed.
+fn recheck_step(
+    first_is_playing: Option<bool>,
+    again: Result<Option<bool>, RereadMiss>,
+    focus_role: Option<&str>,
+) -> PauseStep {
+    let press_if_playing = |is_playing: Option<bool>| {
+        if should_press_k(true, is_playing, false, focus_role) { PauseStep::Press } else { PauseStep::Leave }
+    };
+    match again {
+        Ok(Some(false)) => PauseStep::TakeOwnPause,
+        Ok(is_playing) => press_if_playing(is_playing),
+        Err(RereadMiss::Failed) => press_if_playing(first_is_playing),
+        Err(RereadMiss::Moved) => PauseStep::Leave,
+    }
+}
+
 /// A video `explain` paused, to play again on request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PausedVideo {
@@ -600,16 +632,6 @@ fn wait_for_plan(
             }
         }
     }
-}
-
-/// What came of drawing a lesson's next step; each carries the result for the model.
-enum NextStep {
-    /// The step was sent to the board.
-    Drawn(String),
-    /// No step went up: no lesson, all drawn, the rest never came, or the board was closed.
-    NotDrawn(String),
-    /// The turn ended first.
-    Interrupted(String),
 }
 
 /// What came of waiting for the rest of a lesson.
@@ -1136,52 +1158,26 @@ impl Worker {
         self.closer_looks.borrow_mut().clear();
     }
 
+    /// The reminder for a `board` `add` of the model's own while a lesson has steps left
+    /// (see [`lesson::own_step_note`]); `None` with no lesson or none left.
+    pub(super) fn own_step_note(&self) -> Option<&'static str> {
+        self.lesson.borrow().as_ref().and_then(lesson::own_step_note)
+    }
+
     /// Draws the planned lesson's next step for `board` `next`, first waiting for the rest of
     /// the lesson when it is still being written.
     pub(super) fn next_lesson_step(&self, board: &BoardHandle, turn: u64) -> String {
-        match self.draw_next_step(board, turn) {
-            NextStep::Drawn(text) | NextStep::NotDrawn(text) | NextStep::Interrupted(text) => text,
-        }
-    }
-
-    /// True while a planned lesson has steps left to draw (or still being written).
-    pub(super) fn lesson_has_steps_left(&self) -> bool {
-        self.lesson.borrow().as_ref().is_some_and(LessonRun::has_steps_left)
-    }
-
-    /// A `board` `add` the model wrote while a lesson has steps left: the next planned step is
-    /// drawn instead (see [`lesson::redirected_add_result`] for why), and `Ok` has the result.
-    /// When no planned step could be drawn, `Err` has a note for the model's own `add`, which
-    /// then goes up after all.
-    pub(super) fn add_during_lesson(&self, board: &BoardHandle, turn: u64) -> Result<String, &'static str> {
-        match self.draw_next_step(board, turn) {
-            NextStep::Drawn(text) => {
-                session_log::record("lesson", "an `add` during the lesson drew the next planned step");
-                Ok(lesson::redirected_add_result(&text))
-            }
-            NextStep::Interrupted(text) => Ok(text),
-            // A closer look given up put its lesson back with steps left: that lesson goes on
-            // with `next`, so the model's own blocks are not drawn over it either.
-            NextStep::NotDrawn(text) if self.lesson_has_steps_left() => {
-                Ok(lesson::add_directions(&text, "Your `add` blocks were not drawn."))
-            }
-            NextStep::NotDrawn(_) => Err(lesson::LESSON_ENDED_NOTE),
-        }
-    }
-
-    /// Draws the planned lesson's next step, and says how that went.
-    fn draw_next_step(&self, board: &BoardHandle, turn: u64) -> NextStep {
         let since = board.generation();
         if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
-            return NextStep::Interrupted(batch::INTERRUPTED.to_owned());
+            return batch::INTERRUPTED.to_owned();
         }
         let mut slot = self.lesson.borrow_mut();
-        let Some(run) = slot.as_mut() else { return NextStep::NotDrawn(lesson::NO_LESSON.to_owned()) };
+        let Some(run) = slot.as_mut() else { return lesson::NO_LESSON.to_owned() };
         let mut missing = None;
         if !run.is_complete() {
             match self.rest_of_lesson(turn) {
                 Ok(full) => run.complete(full),
-                Err(reason) if reason == batch::INTERRUPTED => return NextStep::Interrupted(reason),
+                Err(reason) if reason == batch::INTERRUPTED => return reason,
                 Err(reason) => {
                     session_log::record("lesson", &format!("the rest did not come: {reason}"));
                     run.give_up();
@@ -1190,10 +1186,10 @@ impl Worker {
             }
         }
         let Some((number, step)) = run.peek_next().map(|(number, step)| (number, step.clone())) else {
-            return NextStep::NotDrawn(match missing {
+            return match missing {
                 Some(reason) => lesson::rest_missing_result(&reason),
                 None => lesson::finished_result(run),
-            });
+            };
         };
         let outcome = draw_planned(board, BoardCall::Add { blocks: step.blocks.clone() }, None, since);
         let drawing = step_drawing(&outcome);
@@ -1201,7 +1197,7 @@ impl Worker {
             session_log::record("lesson", &format!("step {number} not drawn: {}", outcome.text));
             let is_closer_look = run.is_closer_look();
             drop(slot);
-            return NextStep::NotDrawn(self.give_up_failed_step(board, is_closer_look, &outcome.text, since));
+            return self.give_up_failed_step(board, is_closer_look, &outcome.text, since);
         }
         // A step still being drawn was sent and counts on the board, so the lesson goes on.
         // Where it landed is recorded: the model may have added steps of its own before it.
@@ -1215,7 +1211,7 @@ impl Worker {
             None => run.advance(),
         }
         session_log::record("lesson", &format!("step {number} ({drawing:?}): {}", outcome.text));
-        NextStep::Drawn(lesson::next_result(run, number, &step, drawing, &outcome.text))
+        lesson::next_result(run, number, &step, drawing, &outcome.text)
     }
 
     /// Ends the lesson when the board closes, and plays the paused video again when asked.
@@ -1297,9 +1293,23 @@ impl Worker {
             let since_press = last_press.map_or(RECHECK_AFTER, |press| press.at.elapsed());
             std::thread::sleep(recheck_wait(since_press));
             let again = self.player_on(page.process_id, &address);
-            time_s = again.as_ref().and_then(|player| player.time_s).or(time_s);
-            let is_playing = again.as_ref().and_then(|player| player.is_playing);
-            step = pause_step(again.is_some(), is_playing, focus.as_deref(), OwnPress::Absent);
+            match &again {
+                Ok(player) => time_s = player.time_s.or(time_s),
+                Err(RereadMiss::Failed) => {
+                    session_log::record(
+                        "lesson",
+                        "the player could not be read again: the first read decides",
+                    );
+                }
+                Err(RereadMiss::Moved) => {
+                    session_log::record(
+                        "lesson",
+                        "the page changed before the recheck: the video's state is unknown",
+                    );
+                }
+            }
+            let is_playing = again.as_ref().map(|player| player.is_playing).map_err(|miss| *miss);
+            step = recheck_step(player.is_playing, is_playing, focus.as_deref());
         }
         let is_paused_by_us = match step {
             PauseStep::Press => self.press_k(turn, capturer),
@@ -1341,10 +1351,19 @@ impl Worker {
 
     /// The YouTube player on the front page, read again: only when the page is still the one
     /// in `process_id` at exactly `address`.
-    fn player_on(&self, process_id: i32, address: &str) -> Option<PlayerState> {
-        let page = osd_inspect::macos::read_front_page(RESUME_READ_BUDGET).ok()?;
+    fn player_on(&self, process_id: i32, address: &str) -> Result<PlayerState, RereadMiss> {
+        let page = match osd_inspect::macos::read_front_page(RESUME_READ_BUDGET) {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::warn!(%error, "the player could not be read again");
+                return Err(RereadMiss::Failed);
+            }
+        };
         let is_same = page.process_id == process_id && page.address.as_deref() == Some(address);
-        is_same.then(|| video::read_player(&page.items, page.window_frame))
+        if !is_same {
+            return Err(RereadMiss::Moved);
+        }
+        Ok(video::read_player(&page.items, page.window_frame))
     }
 
     /// Whether the front page's YouTube player is playing, read just before the model's own
@@ -1904,14 +1923,45 @@ mod tests {
         for own in [OwnPress::PausedIt, OwnPress::Unsure] {
             assert_eq!(pause_step(true, Some(true), Some("AXSearchField"), own), PauseStep::Leave);
         }
-        // Without a press of its own (also after a recheck), the player state decides.
+        // Without a press of its own, the player state decides.
         assert_eq!(pause_step(true, Some(true), None, OwnPress::Absent), PauseStep::Press);
         assert_eq!(pause_step(true, Some(false), None, OwnPress::Absent), PauseStep::Leave);
         assert_eq!(pause_step(true, None, None, OwnPress::Absent), PauseStep::Leave);
         assert_eq!(pause_step(true, Some(true), Some("AXTextField"), OwnPress::Absent), PauseStep::Leave);
-        // Not a video (or, after a recheck, no longer the same page): nothing.
+        // Not a video: nothing.
         for own in [OwnPress::PausedIt, OwnPress::Unsure, OwnPress::Absent] {
             assert_eq!(pause_step(false, Some(true), None, own), PauseStep::Leave);
+        }
+    }
+
+    #[test]
+    fn a_recheck_that_reads_paused_takes_the_models_pause() {
+        // Paused just after the model's `k`: the pause is taken (recorded, so `close` with
+        // `resume_video` plays it), whatever the first read said.
+        for first in [Some(true), Some(false), None] {
+            assert_eq!(recheck_step(first, Ok(Some(false)), None), PauseStep::TakeOwnPause);
+        }
+        // Playing on the second read: the model's `k` started it, so it is paused now.
+        assert_eq!(recheck_step(Some(false), Ok(Some(true)), None), PauseStep::Press);
+        assert_eq!(recheck_step(Some(false), Ok(Some(true)), Some("AXTextField")), PauseStep::Leave);
+        // A player that cannot be read is left alone.
+        assert_eq!(recheck_step(Some(true), Ok(None), None), PauseStep::Leave);
+    }
+
+    #[test]
+    fn a_failed_recheck_falls_back_to_the_first_read() {
+        // The second read failed on the same page: a first read of playing is pressed.
+        assert_eq!(recheck_step(Some(true), Err(RereadMiss::Failed), None), PauseStep::Press);
+        assert_eq!(
+            recheck_step(Some(true), Err(RereadMiss::Failed), Some("AXSearchField")),
+            PauseStep::Leave
+        );
+        // A first read of paused may be the label lagging the key: nothing is pressed.
+        assert_eq!(recheck_step(Some(false), Err(RereadMiss::Failed), None), PauseStep::Leave);
+        assert_eq!(recheck_step(None, Err(RereadMiss::Failed), None), PauseStep::Leave);
+        // Another page is in front: its video's state is unknown, so nothing is pressed.
+        for first in [Some(true), Some(false), None] {
+            assert_eq!(recheck_step(first, Err(RereadMiss::Moved), None), PauseStep::Leave);
         }
     }
 
