@@ -42,9 +42,7 @@ pub fn start() -> std::io::Result<PathBuf> {
     let directory = directory().ok_or_else(|| std::io::Error::other("the home folder is unknown"))?;
     std::fs::create_dir_all(&directory)?;
     let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
-    let name = format!("{PREFIX}{}{SUFFIX}", utc_stamp(seconds));
-    let path = directory.join(&name);
-    let file = open_private(&path)?;
+    let (name, path, file) = create_log_in(&directory, seconds)?;
     prune(&directory, &name, FILES_KEPT);
     // Set once per process; a second call keeps writing to the first file.
     let _ = CURRENT.set(SessionLog { file: Mutex::new(file), started: Instant::now() });
@@ -77,10 +75,30 @@ pub fn session_files(directory: &Path) -> Vec<String> {
     names
 }
 
-/// Creates the file readable by its owner only: it holds what was said in the session.
+/// Creates a new file readable by its owner only: it holds what was said in the session.
 fn open_private(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
-    OpenOptions::new().create(true).append(true).mode(0o600).open(path)
+    OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+}
+
+/// Creates a unique session file for `seconds` in `directory`, adding a suffix when a file
+/// for that second already exists.
+fn create_log_in(directory: &Path, seconds: u64) -> std::io::Result<(String, PathBuf, File)> {
+    let stamp = utc_stamp(seconds);
+    for attempt in 0..1000_u32 {
+        let name = if attempt == 0 {
+            format!("{PREFIX}{stamp}{SUFFIX}")
+        } else {
+            format!("{PREFIX}{stamp}_{attempt:03}{SUFFIX}")
+        };
+        let path = directory.join(&name);
+        match open_private(&path) {
+            Ok(file) => return Ok((name, path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "too many session logs in one second"))
 }
 
 /// Of `names` sorted newest first, the ones beyond the newest `keep`.
@@ -303,6 +321,68 @@ mod tests {
         assert_eq!(
             directory_in(Some(OsStr::new("/Users/example"))),
             Some(PathBuf::from("/Users/example/Library/Logs/OpenSkyDrive"))
+        );
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("osd-session-log-{label}-{}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn create_log_in_skips_symlinks_sets_0600_and_orders_collisions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("unique");
+        let seconds = 1_797_379_199;
+        let stamp = utc_stamp(seconds);
+
+        let target = dir.0.join("target.txt");
+        std::fs::write(&target, b"keep").expect("write target");
+        let symlink_path = dir.0.join(format!("{PREFIX}{stamp}{SUFFIX}"));
+        std::os::unix::fs::symlink(&target, &symlink_path).expect("create symlink");
+
+        let (first_name, first_path, mut first_file) =
+            create_log_in(&dir.0, seconds).expect("create first log");
+        assert_eq!(first_name, format!("{PREFIX}{stamp}_001{SUFFIX}"));
+        assert_eq!(first_path, dir.0.join(&first_name));
+        first_file.write_all(b"secret").expect("write first log");
+        assert_eq!(std::fs::read(&target).expect("read target"), b"keep");
+        let mode = first_file.metadata().expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let (second_name, second_path, _) = create_log_in(&dir.0, seconds).expect("create second log");
+        assert_eq!(second_name, format!("{PREFIX}{stamp}_002{SUFFIX}"));
+        assert_eq!(second_path, dir.0.join(&second_name));
+
+        assert_eq!(
+            session_files(&dir.0),
+            vec![
+                format!("{PREFIX}{stamp}_002{SUFFIX}"),
+                format!("{PREFIX}{stamp}_001{SUFFIX}"),
+                format!("{PREFIX}{stamp}{SUFFIX}"),
+            ]
+        );
+
+        prune(&dir.0, &second_name, 2);
+        assert_eq!(
+            session_files(&dir.0),
+            vec![format!("{PREFIX}{stamp}_002{SUFFIX}"), format!("{PREFIX}{stamp}_001{SUFFIX}")]
         );
     }
 }
