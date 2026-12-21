@@ -21,6 +21,7 @@ use crate::reply_setting;
 use crate::runner::{self, IS_SHUTTING_DOWN, SharedExecutor, lock};
 use crate::session_log;
 use crate::task_words;
+use crate::tutor_setting;
 use crate::waiting;
 use anyhow::Context;
 use core_graphics::display::CGDisplay;
@@ -34,6 +35,7 @@ use osd_engine::protocol::SessionSettings;
 use osd_engine::realtime::{ApiKey, RealtimeConfig, SessionEnd};
 use osd_engine::reply_mode::{self, ReplyMode, SharedReplyMode};
 use osd_engine::task_desk::{Nudge, TaskDesk};
+use osd_engine::tutor_mode::{self, SharedTutorMode, TutorMode};
 use osd_engine::{EngineEvent, EngineInput, SAMPLE_RATE, instructions};
 use osd_input::macos::{CgSink, main_display_geometry, monitor_keys};
 use osd_input::{Executor, ExecutorConfig, PersonKey, PictureGeometry};
@@ -232,6 +234,8 @@ struct Shared {
     /// Whether replies are spoken or written, as the menu or the model last set it. Each
     /// reply request reads it.
     reply_mode: SharedReplyMode,
+    /// How readily the model teaches on the board, as the menu or the model last set it.
+    tutor_mode: SharedTutorMode,
 }
 
 impl Shared {
@@ -458,8 +462,10 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         } else {
             reply_setting::load()
         }),
+        tutor_mode: SharedTutorMode::new(tutor_setting::load()),
     });
     session_log::record("reply mode", shared.reply_mode.get().word());
+    session_log::record("tutor mode", shared.tutor_mode.get().word());
     let (signals, signal_queue) = mpsc::channel();
 
     let is_ready = Arc::new(AtomicBool::new(false));
@@ -553,7 +559,12 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
             parameters,
         });
         model_instructions.push_str(&instructions::lesson_note());
+        tools.push(tutor_mode::tool_spec());
+        model_instructions.push_str(&instructions::tutor_note(shared.tutor_mode.get()));
     }
+    // The mode the instructions were written for; a renewed session reuses them, so a later
+    // change is told to it as a note.
+    let instructed_tutor_mode = planner.is_some().then(|| shared.tutor_mode.get());
     let config = RealtimeConfig {
         api_key,
         model: options.model.clone(),
@@ -596,6 +607,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         planner,
         lesson: std::cell::RefCell::default(),
         paused_video: std::cell::RefCell::default(),
+        paused_frame: std::cell::RefCell::default(),
         lesson_rest: std::cell::RefCell::default(),
         drill: std::cell::RefCell::default(),
         closer_looks: std::cell::RefCell::default(),
@@ -641,12 +653,14 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         captions: Some(captions),
         meter: Arc::clone(&meter),
         board,
+        instructed_tutor_mode,
     };
     let is_cursor_shown = !conductor.options.no_cursor;
     let should_check_for_update = !conductor.options.no_update_check;
     let menu_cancel = Arc::clone(&conductor.shared.cancel);
     let menu_shared = Arc::clone(&conductor.shared);
     let can_speak = !conductor.options.no_audio;
+    let can_tutor = conductor.instructed_tutor_mode.is_some();
     std::thread::spawn(move || conductor.run(signal_queue).end_process());
 
     let newer_version = Arc::new(std::sync::OnceLock::new());
@@ -683,6 +697,19 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
                 }
             }),
             can_speak,
+            tutor_mode: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move || shared.tutor_mode.get()
+            }),
+            on_tutor_mode: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move |mode| {
+                    if can_tutor && switch_tutor_mode(&shared, mode, "the menu") {
+                        shared.send(EngineInput::Context(tutor_mode::changed_note(mode)));
+                    }
+                }
+            }),
+            can_tutor,
             on_stop: Box::new({
                 let signals = signals.clone();
                 let shared = Arc::clone(&menu_shared);
@@ -992,13 +1019,40 @@ fn switch_reply_mode(shared: &Shared, mode: ReplyMode, by: &str) -> bool {
         return false;
     }
     session_log::record("reply mode", &format!("{} by {by}", mode.word()));
-    if let Err(error) = reply_setting::save(mode) {
+    if let Err(error) = reply_setting::save(|| shared.reply_mode.get()) {
         tracing::warn!(%error, "the reply mode could not be saved");
     }
     true
 }
 
+/// Sets the tutor mode, at the request of `by`, and keeps the choice for the next launch.
+/// Returns true when it changed.
+fn switch_tutor_mode(shared: &Shared, mode: TutorMode, by: &str) -> bool {
+    if !shared.tutor_mode.set(mode) {
+        return false;
+    }
+    session_log::record("tutor mode", &format!("{} by {by}", mode.word()));
+    if let Err(error) = tutor_setting::save(|| shared.tutor_mode.get()) {
+        tracing::warn!(%error, "the tutor mode could not be saved");
+    }
+    true
+}
+
 impl Conductor {
+    /// Carries out a `tutor_mode` call and says what came of it, for the model.
+    fn answer_tutor_mode(&self, arguments: &str) -> String {
+        if self.instructed_tutor_mode.is_none() {
+            return "Not done: lessons are not available in this session.".to_owned();
+        }
+        match tutor_mode::requested_mode(arguments) {
+            None => "Not done: `mode` must be \"off\", \"offer\" or \"always\".".to_owned(),
+            Some(mode) => {
+                switch_tutor_mode(&self.shared, mode, "the model");
+                format!("Done. {}", mode.note())
+            }
+        }
+    }
+
     /// Carries out a `reply_mode` call and says what came of it, for the model.
     fn answer_reply_mode(&self, arguments: &str) -> String {
         match reply_mode::requested_mode(arguments) {
@@ -1270,6 +1324,9 @@ struct Conductor {
     meter: Arc<osd_engine::cost::Meter>,
     /// The teaching board, put away by a stop.
     board: Option<osd_board::BoardHandle>,
+    /// The tutor mode the session's instructions were written for; `None` when lessons are
+    /// not offered.
+    instructed_tutor_mode: Option<TutorMode>,
 }
 
 impl Conductor {
@@ -1388,6 +1445,12 @@ impl Conductor {
                     let mode = self.shared.reply_mode.get();
                     if mode == ReplyMode::Text && !self.options.no_audio {
                         self.shared.send(EngineInput::Context(mode.note().to_owned()));
+                    }
+                    // Every connection reads the instructions written at start; a mode changed
+                    // since is told again, as the menu or the model told the one before.
+                    let tutor = self.shared.tutor_mode.get();
+                    if self.instructed_tutor_mode.is_some_and(|instructed| instructed != tutor) {
+                        self.shared.send(EngineInput::Context(tutor_mode::changed_note(tutor)));
                     }
                     if std::mem::replace(&mut self.has_started, true) {
                         // A renewed session: give it the recent conversation and the open task's
@@ -1522,6 +1585,27 @@ impl Conductor {
                     // A reply requested before the interruption is cancelled as it starts;
                     // anything it still sends belongs to the turn before.
                     self.is_reply_interrupted |= is_cancelled;
+                }
+                EngineEvent::ToolCall { call_id, name, arguments } if name == tutor_mode::TOOL_NAME => {
+                    had_call = true;
+                    let turn = self.turn_of(&call_id);
+                    self.call_turns.remove(&call_id);
+                    let should_reply = expects_reply_for_call(turn, self.shared.turn());
+                    let report = if should_reply {
+                        self.answer_tutor_mode(&arguments)
+                    } else {
+                        format!("Not done: {}.", batch::INTERRUPTED)
+                    };
+                    if should_reply {
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
+                    self.shared.send(EngineInput::CallResult {
+                        call_id,
+                        report,
+                        picture: None,
+                        zoom: None,
+                        should_reply,
+                    });
                 }
                 EngineEvent::ToolCall { call_id, name, arguments } if name == reply_mode::TOOL_NAME => {
                     had_call = true;
@@ -1949,6 +2033,9 @@ struct Worker {
     lesson: std::cell::RefCell<Option<osd_board::lesson::LessonRun>>,
     /// The video `explain` paused, until it is resumed.
     paused_video: std::cell::RefCell<Option<tutor::PausedVideo>>,
+    /// The frame `explain` captured and its text, until the board closes: `board` `frame`
+    /// shows it.
+    paused_frame: std::cell::RefCell<Option<tutor::PausedFrame>>,
     /// The rest of the lesson on the board, while the planner still writes it.
     lesson_rest: std::cell::RefCell<Option<tutor::PendingRest>>,
     /// The lessons set aside under closer looks, the top one first.
@@ -2397,6 +2484,9 @@ impl Worker {
             osd_board::Request::Quiz { answer_shown } => return self.quiz(board, answer_shown, turn),
             osd_board::Request::Point => return self.point(board, turn),
             osd_board::Request::Save => return self.save_notes(board, turn),
+            osd_board::Request::Frame { title, marks } => {
+                return self.show_frame(board, title, marks, turn, capturer);
+            }
             osd_board::Request::Close { resume_video } => (osd_board::BoardCall::Close, resume_video),
             osd_board::Request::Draw(call @ (osd_board::BoardCall::Back | osd_board::BoardCall::Clear))
                 if self.lesson.borrow().is_some() || self.drill.borrow().is_deeper() =>
@@ -3911,6 +4001,7 @@ mod tests {
             is_menu_open: AtomicBool::new(false),
             menu_seen: AtomicU64::new(0),
             reply_mode: osd_engine::reply_mode::SharedReplyMode::default(),
+            tutor_mode: SharedTutorMode::default(),
         }
     }
 

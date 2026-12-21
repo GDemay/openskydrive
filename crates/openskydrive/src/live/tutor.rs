@@ -7,6 +7,7 @@
 //! is read, and shows step 1 as soon as the lesson arrives.
 
 mod ad_skip;
+mod frame_step;
 
 use super::{BOARD_WAIT, IS_SHUTTING_DOWN, Worker, protected_frontmost_app};
 use crate::batch::{self, CallLog};
@@ -178,7 +179,7 @@ pub(super) fn warm_up_text_reader() {
 
 /// The text on a captured frame, being read on its own thread.
 struct PendingText {
-    result: mpsc::Receiver<Result<Vec<String>, String>>,
+    result: mpsc::Receiver<Result<Vec<osd_capture::TextLine>, String>>,
     level: TextLevel,
     started: Instant,
 }
@@ -205,7 +206,8 @@ impl PendingText {
         let (sender, result) = mpsc::channel();
         let spawned = std::thread::Builder::new().name("frame-text".to_owned()).spawn(move || {
             let _claim = claim;
-            let read = osd_capture::macos::recognize_text_at(&jpeg, level).map_err(|error| error.to_string());
+            let read =
+                osd_capture::macos::recognize_text_lines_at(&jpeg, level).map_err(|error| error.to_string());
             // The receiver is gone when the lesson went on without the text.
             let _ = sender.send(read);
         });
@@ -219,17 +221,22 @@ impl PendingText {
 
     /// The text, waiting for it as [`text_wait`] allows after `spent` on the screen read. A
     /// read that is late is dropped: the lesson is planned from the rest.
-    fn collect(self, spent: Duration) -> Option<String> {
-        let read = self.result.recv_timeout(text_wait(spent));
+    fn collect(self, spent: Duration) -> Option<Vec<osd_capture::TextLine>> {
+        self.collect_within(text_wait(spent))
+    }
+
+    /// The lines read, waiting up to `wait` for them.
+    fn collect_within(self, wait: Duration) -> Option<Vec<osd_capture::TextLine>> {
+        let read = self.result.recv_timeout(wait);
         let ms = self.started.elapsed().as_millis();
         match read {
             Ok(Ok(lines)) => {
-                let text = lines.join("\n");
+                let text = joined_text(&lines);
                 session_log::record(
                     "lesson",
                     &format!("screen text: {:?} in {ms} ms ({} chars)", self.level, text.chars().count()),
                 );
-                Some(text)
+                Some(lines)
             }
             Ok(Err(error)) => {
                 tracing::warn!(%error, "the frame's text could not be read");
@@ -242,6 +249,11 @@ impl PendingText {
             }
         }
     }
+}
+
+/// The lines' texts, one per line.
+fn joined_text(lines: &[osd_capture::TextLine]) -> String {
+    lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n")
 }
 
 /// How long to wait for the frame's text once `spent` went on the rest of the screen read:
@@ -401,6 +413,15 @@ impl PausedVideo {
     fn is_on(&self, process_id: i32, address: Option<&str>) -> bool {
         self.process_id == process_id && address == Some(self.address.as_str())
     }
+}
+
+/// The frame `explain` captured, and the lines of text read off it with their boxes. It lives
+/// exactly as long as the lesson that captured it.
+pub(super) struct PausedFrame {
+    jpeg: Vec<u8>,
+    /// `None` while the text has not been read (the read was skipped or came too late), so a
+    /// `frame` reads it then; `Some` of an empty list when it was read and nothing was found.
+    lines: Option<Vec<osd_capture::TextLine>>,
 }
 
 /// What the planner's thread reports.
@@ -712,6 +733,12 @@ impl Worker {
         let (Some(board), Some(planner)) = (&self.board, &self.planner) else {
             return "Lessons are not available in this session: teach with `board` instead.".to_owned();
         };
+        // The tool stays offered whatever the mode (a session's tools are set when it starts),
+        // so the mode is kept here.
+        if self.shared.tutor_mode.get() == osd_engine::tutor_mode::TutorMode::Off {
+            session_log::record("lesson", "refused: tutor mode is off");
+            return osd_engine::tutor_mode::TutorMode::OFF_RESULT.to_owned();
+        }
         let mut args = match lesson::parse_explain(arguments) {
             Ok(args) => args,
             Err(reason) => {
@@ -778,14 +805,18 @@ impl Worker {
         }
         // The frame's text was being read while the board moved; it is waited for only as
         // long as the screen read's budget allows.
-        if let Some(text) = text {
-            screen.context.screen_text = usable_text(text.collect(read_started.elapsed()));
-        }
+        let lines = text.and_then(|text| text.collect(read_started.elapsed()));
+        screen.context.screen_text = usable_text(lines.as_deref().map(joined_text));
         let read_ms = started.elapsed().as_millis();
         // A stop while the board moved or the text was read: no paid request goes out.
         if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
             self.abandon_lesson(board, is_drill, since);
             return batch::INTERRUPTED.to_owned();
+        }
+        // Kept for `board` `frame`, which shows this frame large and points at its text. A
+        // closer look reads nothing new: the lesson's frame stays.
+        if !is_drill {
+            *self.paused_frame.borrow_mut() = screen.jpeg.clone().map(|jpeg| PausedFrame { jpeg, lines });
         }
 
         let events = self.start_planner(planner, &args, &screen);
@@ -927,6 +958,8 @@ impl Worker {
     /// new lesson's board is closed.
     fn abandon_lesson(&self, board: &BoardHandle, is_drill: bool, since: osd_board::state::Generation) {
         if !is_drill {
+            // The frame belongs to the lesson given up; a closer look's lesson keeps its own.
+            *self.paused_frame.borrow_mut() = None;
             board.call_unless_stopped(BoardCall::Close, since, BOARD_WAIT);
             return;
         }
@@ -1199,8 +1232,10 @@ impl Worker {
     }
 
     /// Forgets the planned lesson, the rest of it if it is still being written, and every
-    /// level set aside under closer looks: the board is replaced or gone.
+    /// level set aside under closer looks, and the frame the lesson captured: the board is
+    /// replaced or gone.
     pub(super) fn forget_lesson(&self) {
+        *self.paused_frame.borrow_mut() = None;
         *self.lesson.borrow_mut() = None;
         *self.lesson_rest.borrow_mut() = None;
         self.drill.borrow_mut().clear();
@@ -1271,6 +1306,7 @@ impl Worker {
         turn: u64,
         capturer: &mut Option<ScreenCapturer>,
     ) -> Option<String> {
+        // Also drops the lesson's frame: the next `frame` shows the screen as it is then.
         self.forget_lesson();
         // Taken either way: once the board is closed, a later resume must not play a video
         // paused for this lesson.

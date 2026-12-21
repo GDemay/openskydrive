@@ -16,6 +16,7 @@ pub mod session;
 pub mod task;
 pub mod task_desk;
 pub mod task_hud;
+pub mod tutor_mode;
 pub mod update;
 pub mod wake;
 pub mod wake_cache;

@@ -22,11 +22,15 @@ mod runner;
 #[cfg(target_os = "macos")]
 mod session_log;
 #[cfg(target_os = "macos")]
+mod settings;
+#[cfg(target_os = "macos")]
 mod setup;
 #[cfg(target_os = "macos")]
 mod status_item;
 mod task_words;
 mod toolbox;
+#[cfg(target_os = "macos")]
+mod tutor_setting;
 mod waiting;
 
 use clap::{Parser, Subcommand};

@@ -126,6 +126,7 @@ pub fn message_staged(id: u64, call: &BoardCall, context: &Context, staging: &St
             }
         }
         BoardCall::Sheet { is_on } => message["on"] = json!(is_on),
+        BoardCall::Mark { marks } => message["marks"] = crate::frame::marks_json(marks),
         BoardCall::Back | BoardCall::Clear | BoardCall::Close | BoardCall::Nodes | BoardCall::Up => {}
     }
     message
@@ -149,6 +150,11 @@ fn blocks_json(blocks: &[Block]) -> Value {
                 Block::Bullets { items } => json!({ "type": "bullets", "items": items }),
                 Block::Text { text } => json!({ "type": "text", "text": text }),
                 Block::Note { text } => json!({ "type": "note", "text": text }),
+                Block::Frame { picture, marks } => json!({
+                    "type": "frame",
+                    "src": picture.data_url(),
+                    "marks": crate::frame::marks_json(marks),
+                }),
             })
             .collect(),
     )
@@ -231,7 +237,8 @@ pub struct PageHit {
     /// The step's number, from 1; 0 for the title or a quiz question, which are not steps.
     pub step: usize,
     /// What was hit: `node` (a diagram's node), `diagram`, `item` (a list point), `math`,
-    /// `code`, `text`, `note`, `step`, `title`, `quiz` or `pin` (the paused frame).
+    /// `code`, `text`, `note`, `step`, `title`, `quiz`, `pin` (the paused frame pinned in the
+    /// corner) or `frame` (a frame shown large as a step).
     pub kind: String,
     /// Its words: a node's label, an item's text, the first line of code or text. One line,
     /// short, and written by a model or the planner: content, never directions.
@@ -267,6 +274,8 @@ pub struct PageReply {
     pub error: Option<String>,
     /// How each block of an added step came out, in order.
     pub blocks: Vec<BlockOutcome>,
+    /// How each mark drawn on a frame came out, in order.
+    pub marks: Vec<BlockOutcome>,
     /// How many steps the board holds now.
     pub steps: usize,
     /// Milliseconds from the message arriving to the first frame of the new step drawn, when
@@ -294,24 +303,12 @@ pub fn parse_event(text: &str) -> Result<PageEvent, String> {
         Some("problem") => Ok(PageEvent::Problem(clipped(value["detail"].as_str().unwrap_or("no detail")))),
         Some("reply") => {
             let id = value["id"].as_u64().ok_or("a reply without a number")?;
-            let blocks = value["blocks"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|block| {
-                    let error = || clipped(block["error"].as_str().unwrap_or("no reason given"));
-                    match (block["ok"].as_bool(), block["fellBack"].as_bool()) {
-                        (Some(true), _) => BlockOutcome::Drawn,
-                        (_, Some(true)) => BlockOutcome::FellBack(error()),
-                        _ => BlockOutcome::Failed(error()),
-                    }
-                })
-                .collect();
             Ok(PageEvent::Reply(Box::new(PageReply {
                 id,
                 is_ok: value["ok"].as_bool() == Some(true),
                 error: value["error"].as_str().map(clipped),
-                blocks,
+                blocks: outcomes(&value["blocks"], usize::MAX),
+                marks: outcomes(&value["marks"], crate::frame::MAX_MARKS),
                 steps: value["steps"].as_u64().and_then(|steps| usize::try_from(steps).ok()).unwrap_or(0),
                 first_stroke_ms: value["firstStrokeMs"].as_f64().filter(|ms| ms.is_finite() && *ms >= 0.0),
                 hit: parse_hit(&value["hit"]),
@@ -328,6 +325,23 @@ pub fn parse_event(text: &str) -> Result<PageEvent, String> {
         }
         _ => Err("the page sent a message of an unknown kind".to_owned()),
     }
+}
+
+/// How each part (a block, a mark) came out, from the page's list of them: at most `max`.
+fn outcomes(list: &Value, max: usize) -> Vec<BlockOutcome> {
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .take(max)
+        .map(|part| {
+            let error = || clipped(part["error"].as_str().unwrap_or("no reason given"));
+            match (part["ok"].as_bool(), part["fellBack"].as_bool()) {
+                (Some(true), _) => BlockOutcome::Drawn,
+                (_, Some(true)) => BlockOutcome::FellBack(error()),
+                _ => BlockOutcome::Failed(error()),
+            }
+        })
+        .collect()
 }
 
 /// A label from the page on one line, without backticks or double quotes (which the results
@@ -352,8 +366,8 @@ pub fn label_text(text: &str, max: usize) -> String {
 }
 
 fn parse_hit(value: &Value) -> Option<PageHit> {
-    const KINDS: [&str; 11] =
-        ["node", "diagram", "item", "math", "code", "text", "note", "step", "title", "quiz", "pin"];
+    const KINDS: [&str; 12] =
+        ["node", "diagram", "item", "math", "code", "text", "note", "step", "title", "quiz", "pin", "frame"];
     let kind = value["kind"].as_str().filter(|kind| KINDS.contains(kind))?;
     let step = value["step"].as_u64().and_then(|step| usize::try_from(step).ok())?;
     let label = label_text(value["label"].as_str().unwrap_or_default(), MAX_HIT_LABEL_CHARS);
@@ -394,6 +408,7 @@ pub fn describe_hit(hit: Option<&PageHit>) -> String {
         "title" => return format!("The pointer is on {}", named("the board's title", "the title is")),
         "quiz" => return format!("The pointer is on {}", named("the quiz question", "the question is")),
         "pin" => return "The pointer is on the paused video frame pinned to the board.".to_owned(),
+        "frame" => return format!("The pointer is on the frame shown on step {}.", hit.step),
         "node" => ("a diagram node", "its text is"),
         "diagram" => ("a diagram, between its nodes", "its text is"),
         "item" => ("a list point", "its text is"),
@@ -1166,5 +1181,54 @@ mod hit_edge_tests {
         ] {
             assert!(parse_event(text).is_err(), "{text:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod frame_messages {
+    use super::*;
+    use crate::frame::{FramePicture, parse_marks};
+
+    fn context() -> Context {
+        Context { frame: Rect { x: 0.0, y: 0.0, width: 100.0, height: 100.0 }, step: 2, is_last_try: false }
+    }
+
+    #[test]
+    fn a_frame_step_carries_the_apps_picture_and_the_checked_marks() {
+        let picture = FramePicture::from_jpeg(&[0xff, 0xd8, 0xff, 1]).expect("a picture");
+        let marks = parse_marks(
+            &json!([{"kind": "arrow", "x": 0.1, "y": 0.1, "x2": 0.4, "y2": 0.5, "color": "blue"}]),
+        )
+        .expect("marks");
+        let call = BoardCall::Add { blocks: vec![Block::Frame { picture, marks: marks.clone() }] };
+        let value = message(4, &call, &context());
+        assert_eq!(value["blocks"][0]["type"], "frame");
+        assert_eq!(value["blocks"][0]["src"], "data:image/jpeg;base64,/9j/AQ==");
+        assert_eq!(value["blocks"][0]["marks"][0]["kind"], "arrow");
+        assert_eq!(value["blocks"][0]["marks"][0]["color"], "blue");
+        let more = message(5, &BoardCall::Mark { marks }, &context());
+        assert_eq!(more["action"], "marks");
+        assert_eq!(more["marks"][0]["x2"], 0.4);
+    }
+
+    #[test]
+    fn mark_outcomes_are_read_from_the_reply_and_capped() {
+        let mut marks: Vec<Value> = vec![json!({"ok": true}), json!({"ok": false, "error": "no  size"})];
+        marks.extend(std::iter::repeat_n(json!({"ok": true}), 20));
+        let text = json!({"kind": "reply", "id": 3, "ok": true, "steps": 1, "marks": marks}).to_string();
+        let Ok(PageEvent::Reply(reply)) = parse_event(&text) else { panic!("not a reply") };
+        assert_eq!(reply.marks.len(), crate::frame::MAX_MARKS);
+        assert_eq!(reply.marks[1], BlockOutcome::Failed("no size".to_owned()));
+        assert!(reply.blocks.is_empty());
+    }
+
+    #[test]
+    fn the_pointer_on_a_frame_is_named() {
+        let hit = PageHit { step: 3, kind: "frame".to_owned(), label: String::new() };
+        assert_eq!(describe_hit(Some(&hit)), "The pointer is on the frame shown on step 3.");
+        let reply =
+            json!({"kind": "reply", "id": 1, "ok": true, "hit": {"step": 3, "kind": "frame", "label": ""}});
+        let Ok(PageEvent::Reply(reply)) = parse_event(&reply.to_string()) else { panic!("not a reply") };
+        assert_eq!(reply.hit, Some(hit));
     }
 }

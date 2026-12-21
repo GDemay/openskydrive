@@ -31,6 +31,17 @@
   const MAX_STASHED = 8;
   // The most characters of a label sent back.
   const MAX_LABEL = 160;
+  // A frame's marks are drawn in a box 1000 units wide, whatever size the frame is shown at.
+  const FRAME_UNITS = 1000;
+  // Each mark starts this long after the one before; its strokes follow one another quickly.
+  const MARK_STEP_MS = 320;
+  const MARK_STROKE_GAP_MS = 110;
+  const MARK_STROKE_MS = 360;
+  // The most marks one call draws (the app allows no more) and the longest label.
+  const MAX_MARKS = 12;
+  const MAX_MARK_TEXT = 60;
+  const CHALKS = { white: CHALK, yellow: YELLOW, blue: BLUE, pink: PINK, green: GREEN };
+  const SVG_NS = 'http://www.w3.org/2000/svg';
   // Elements in a Mermaid drawing that stand for one node: a flowchart, state, class or ER
   // box (`rough-node` in the hand-drawn look), a mind map or timeline node, a sequence
   // diagram's participant box or message.
@@ -213,8 +224,170 @@
     return holder;
   }
 
+  // The paused frame, shown large. The picture is the app's own capture as a JPEG data URL;
+  // anything else is refused. Its marks are drawn once the step is on the board.
+  async function renderFrame(block) {
+    if (typeof block.src !== 'string' || !block.src.startsWith('data:image/jpeg;base64,')) {
+      throw new Error('the frame is not a picture from the app');
+    }
+    const holder = make('div', 'block frame');
+    const image = make('img');
+    image.alt = '';
+    image.src = block.src;
+    holder.appendChild(image);
+    await image.decode();
+    if (!(image.naturalWidth > 0 && image.naturalHeight > 0)) throw new Error('the frame has no size');
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('class', 'frame-marks');
+    svg.setAttribute('viewBox', `0 0 ${FRAME_UNITS} ${frameHeightUnits(image)}`);
+    svg.setAttribute('preserveAspectRatio', 'none');
+    holder.appendChild(svg);
+    return holder;
+  }
+
+  const frameHeightUnits = (image) => (FRAME_UNITS * image.naturalHeight) / image.naturalWidth;
+
+  // Sizes a frame on the board as large as its column and the board's height allow.
+  function fitFrame(holder) {
+    const image = holder.querySelector('img');
+    if (!image || !(image.naturalWidth > 0)) return;
+    const width = Math.max(1, holder.parentElement ? holder.parentElement.clientWidth - 48 : image.naturalWidth);
+    const height = Math.max(1, page.steps.clientHeight - 70);
+    const scale = Math.min(width / image.naturalWidth, height / image.naturalHeight, 1.6);
+    const shown = Math.max(1, Math.floor(image.naturalWidth * scale));
+    holder.style.width = `${shown}px`;
+    image.style.width = `${shown}px`;
+  }
+
+  // One mark's chalk, as SVG nodes in the frame's units. Its words are a text node: what the
+  // model wrote is only ever text content.
+  function markNodes(pen, mark, height) {
+    const colour = CHALKS[mark.color] || YELLOW;
+    const options = { stroke: colour, strokeWidth: 5, roughness: 1.3, bowing: 1.1 };
+    const at = (x, y) => [x * FRAME_UNITS, y * height];
+    const [x, y] = at(Number(mark.x), Number(mark.y));
+    const nodes = [];
+    let words = null;
+    switch (mark.kind) {
+      case 'arrow': {
+        const [x2, y2] = at(Number(mark.x2), Number(mark.y2));
+        nodes.push(pen.line(x, y, x2, y2, options));
+        const angle = Math.atan2(y2 - y, x2 - x);
+        const head = Math.min(42, Math.hypot(x2 - x, y2 - y) * 0.35);
+        for (const side of [-1, 1]) {
+          const turn = angle + Math.PI - side * 0.5;
+          nodes.push(pen.line(x2, y2, x2 + head * Math.cos(turn), y2 + head * Math.sin(turn), options));
+        }
+        words = { x, y: y + (y2 >= y ? -14 : 34), anchor: x > FRAME_UNITS * 0.7 ? 'end' : 'start' };
+        break;
+      }
+      case 'circle': {
+        const radius = Number(mark.r) * FRAME_UNITS;
+        nodes.push(pen.ellipse(x, y, radius * 2, radius * 2, options));
+        words = { x: x + radius * 0.75, y: y - radius * 0.8, anchor: x > FRAME_UNITS * 0.7 ? 'end' : 'start' };
+        break;
+      }
+      case 'box': {
+        const [x2, y2] = at(Number(mark.x2), Number(mark.y2));
+        const left = Math.min(x, x2);
+        const top = Math.min(y, y2);
+        nodes.push(pen.rectangle(left, top, Math.abs(x2 - x), Math.abs(y2 - y), options));
+        words = { x: left, y: top > 40 ? top - 12 : Math.max(y, y2) + 34, anchor: 'start' };
+        break;
+      }
+      case 'underline': {
+        const [x2] = at(Number(mark.x2), 0);
+        nodes.push(pen.line(x, y, x2, y + 3, options));
+        words = { x: Math.min(x, x2), y: y + 36, anchor: 'start' };
+        break;
+      }
+      case 'label':
+        words = { x, y, anchor: x > FRAME_UNITS * 0.7 ? 'end' : 'start' };
+        break;
+      default:
+        throw new Error(`unknown mark ${String(mark.kind).slice(0, 20)}`);
+    }
+    if (typeof mark.text === 'string' && mark.text.trim()) {
+      const text = document.createElementNS(SVG_NS, 'text');
+      text.setAttribute('class', 'frame-label');
+      text.setAttribute('x', String(Math.min(FRAME_UNITS - 4, Math.max(4, words.x))));
+      text.setAttribute('y', String(Math.min(height - 6, Math.max(30, words.y))));
+      text.setAttribute('text-anchor', words.anchor);
+      text.setAttribute('fill', colour);
+      text.textContent = mark.text.slice(0, MAX_MARK_TEXT);
+      nodes.push(text);
+    } else if (mark.kind === 'label') {
+      throw new Error('a label needs text');
+    }
+    return nodes;
+  }
+
+  // Draws `marks` onto the frame in `holder`, revealed mark by mark and stroke by stroke from
+  // `delay` ms on. Says for each mark whether it drew: every stroke has a length and every
+  // label a width.
+  function drawMarks(holder, marks, delay) {
+    const svg = holder.querySelector('svg.frame-marks');
+    const image = holder.querySelector('img');
+    const list = Array.isArray(marks) ? marks.slice(0, MAX_MARKS) : [];
+    if (!svg || !image) return list.map(() => ({ ok: false, error: 'there is no frame to draw on' }));
+    const height = frameHeightUnits(image);
+    const pen = rough.svg(svg);
+    return list.map((mark, index) => {
+      const group = document.createElementNS(SVG_NS, 'g');
+      group.setAttribute('class', 'frame-mark');
+      try {
+        const nodes = markNodes(pen, mark, height);
+        nodes.forEach((node) => group.appendChild(node));
+        svg.appendChild(group);
+        const start = delay + index * MARK_STEP_MS;
+        let isDrawn = nodes.length > 0;
+        let stroke = 0;
+        nodes.forEach((node) => {
+          if (node.tagName === 'text') {
+            isDrawn = isDrawn && node.getComputedTextLength() > 0;
+            node.classList.add('fade-on');
+            node.style.animationDelay = `${start + stroke * MARK_STROKE_GAP_MS}ms`;
+            return;
+          }
+          node.querySelectorAll('path').forEach((path) => {
+            const length = path.getTotalLength();
+            if (!(length > 0) || !Number.isFinite(length)) {
+              isDrawn = false;
+              return;
+            }
+            path.style.strokeDasharray = `${length} ${length}`;
+            path.style.strokeDashoffset = `${length}`;
+            path.style.setProperty('--draw', `${MARK_STROKE_MS}ms`);
+            path.style.animationDelay = `${start + stroke * MARK_STROKE_GAP_MS}ms`;
+            path.classList.add('draw-on');
+            path.addEventListener('animationend', () => {
+              path.style.strokeDasharray = '';
+              path.style.strokeDashoffset = '';
+              path.classList.remove('draw-on');
+            }, { once: true });
+            stroke += 1;
+          });
+        });
+        return isDrawn ? { ok: true } : { ok: false, error: 'it has no size on the frame' };
+      } catch (error) {
+        group.remove();
+        return { ok: false, error: describeError(error) };
+      }
+    });
+  }
+
+  // A frame shown large needs wide columns; the board goes back to its usual columns once
+  // no frame is on it.
+  function syncFrameLayout() {
+    const hasFrame = Boolean(page.steps.querySelector(':scope > .step .block.frame'));
+    if (hasFrame === page.steps.classList.contains('has-frame')) return;
+    page.steps.classList.toggle('has-frame', hasFrame);
+    page.steps.querySelectorAll('.block.frame').forEach(fitFrame);
+  }
+
   async function renderBlock(block) {
     switch (block.type) {
+      case 'frame': return renderFrame(block);
       case 'mermaid': return renderMermaid(block);
       case 'math': return renderMath(block);
       case 'code': return renderCode(block);
@@ -361,6 +534,7 @@
     const block = Array.from(step.querySelectorAll(':scope > .block'))
       .find((holder) => isInside(holder.getBoundingClientRect(), x, y));
     if (!block) return { step: number, kind: 'step', label: '', element: step };
+    if (block.classList.contains('frame')) return { step: number, kind: 'frame', label: '', element: block };
     if (block.classList.contains('diagram')) {
       const svg = block.querySelector('svg');
       // The smallest node around the point: a box inside a group box is the one meant.
@@ -617,7 +791,8 @@
         outcomes.push({ ok: true });
       } catch (error) {
         const text = describeError(error);
-        if (block.type === 'mermaid' && !message.lastTry) {
+        // A frame that cannot be shown has nothing to fall back to.
+        if ((block.type === 'mermaid' && !message.lastTry) || block.type === 'frame') {
           isRefused = true;
           outcomes.push({ ok: false, fellBack: false, error: text });
         } else {
@@ -634,6 +809,15 @@
     removeQuiz();
     step.classList.add('reveal');
     page.steps.appendChild(step);
+    // A frame is sized and marked once it is in its column, so lengths and sizes are real.
+    let markOutcomes;
+    message.blocks.forEach((block, index) => {
+      const holder = step.children[index + 1];
+      if (block.type !== 'frame' || !holder || !holder.classList.contains('frame')) return;
+      syncFrameLayout();
+      fitFrame(holder);
+      markOutcomes = drawMarks(holder, block.marks, BLOCK_DELAY_MS + 200);
+    });
     Array.from(step.children).forEach((holder, index) => {
       const delay = index * BLOCK_DELAY_MS;
       holder.style.animationDelay = `${delay}ms`;
@@ -647,10 +831,30 @@
     });
     page.steps.scrollLeft = page.steps.scrollWidth;
     const firstStrokeMs = await firstFrame(start);
-    return reply(message, { blocks: outcomes, firstStrokeMs });
+    return reply(message, markOutcomes ? { blocks: outcomes, marks: markOutcomes, firstStrokeMs } : { blocks: outcomes, firstStrokeMs });
+  }
+
+  // More marks on the frame that is the board's last step.
+  async function addMarks(message, start) {
+    const steps = page.steps.querySelectorAll(':scope > .step');
+    const last = steps[steps.length - 1];
+    const holder = last ? last.querySelector('.block.frame') : null;
+    if (!holder) return reply(message, { ok: false, error: 'the last step is not a frame' });
+    unfocus();
+    removeQuiz();
+    const marks = drawMarks(holder, message.marks, 0);
+    last.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    const firstStrokeMs = await firstFrame(start);
+    return reply(message, { marks, firstStrokeMs });
   }
 
   async function handle(message, start) {
+    const answer = await handleAction(message, start);
+    syncFrameLayout();
+    return answer;
+  }
+
+  async function handleAction(message, start) {
     switch (message.action) {
       case 'open': {
         setFrame(message.frame);
@@ -667,6 +871,8 @@
       }
       case 'add':
         return addStep(message, start);
+      case 'marks':
+        return addMarks(message, start);
       case 'focus': {
         const steps = page.steps.querySelectorAll(':scope > .step');
         const step = steps[message.step - 1];

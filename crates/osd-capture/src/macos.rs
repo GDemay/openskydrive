@@ -372,6 +372,15 @@ pub fn warm_up_accurate_text() -> Result<std::time::Duration, CaptureError> {
 /// # Errors
 /// Returns an error when Vision cannot read the picture.
 pub fn recognize_text_at(image: &[u8], level: TextLevel) -> Result<Vec<String>, CaptureError> {
+    Ok(recognize_text_lines_at(image, level)?.into_iter().map(|line| line.text).collect())
+}
+
+/// The lines Vision reads in `image`, with where each one is, in reading order. Runs on the
+/// calling thread and blocks until Vision is done.
+///
+/// # Errors
+/// Returns an error when Vision cannot read the picture.
+pub fn recognize_text_lines_at(image: &[u8], level: TextLevel) -> Result<Vec<crate::TextLine>, CaptureError> {
     use objc2_vision::{
         VNImageRequestHandler, VNRecognizeTextRequest, VNRequest, VNRequestTextRecognitionLevel,
     };
@@ -407,11 +416,13 @@ pub fn recognize_text_at(image: &[u8], level: TextLevel) -> Result<Vec<String>, 
             Some(crate::TextLine {
                 top: bounds.origin.y + bounds.size.height,
                 left: bounds.origin.x,
+                width: bounds.size.width,
+                height: bounds.size.height,
                 text: best.string().to_string(),
             })
         })
         .collect();
-    Ok(crate::reading_order(lines))
+    Ok(crate::reading_order_lines(lines))
 }
 
 /// Total byte length of a bitmap buffer, or `None` when it exceeds `isize::MAX`.
