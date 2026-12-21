@@ -223,6 +223,9 @@ impl Stops {
 
 /// The result for a call refused because a stop came after it was made.
 pub const STOPPED: &str = "Not drawn: the person stopped.";
+/// The result when the page did not answer a call in time. The call was sent, so the board
+/// may still be drawing it.
+pub const NO_ANSWER: &str = "The board did not answer in time; it may still be drawing.";
 
 fn full() -> String {
     format!("The board is full ({MAX_STEPS} steps): `clear` it or `close` it first.")

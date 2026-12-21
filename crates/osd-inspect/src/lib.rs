@@ -6,6 +6,7 @@
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod read;
+pub mod video;
 
 use std::fmt::Write;
 

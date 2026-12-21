@@ -10,6 +10,7 @@
 
 #[cfg(test)]
 mod scenario;
+mod tutor;
 mod wake_listener;
 
 use crate::StartOptions;
@@ -526,8 +527,16 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     });
     // After the added tools' note: this is the app's own tool.
     tools.push(reply_mode::tool_spec());
+    // Lessons need the board to show them and a planner to write them.
+    let planner = (board.is_some() && !options.lesson_model.trim().is_empty()).then(|| tutor::Planner {
+        api_key: api_key.clone(),
+        model: options.lesson_model.trim().to_owned(),
+        effort: Some(options.lesson_effort.clone()).filter(|effort| effort != "default"),
+        meter: Arc::clone(&meter),
+        client: LocateClient::new(),
+    });
     if board.is_some() {
-        let (description, parameters) = osd_board::spec();
+        let (description, parameters) = osd_board::spec(planner.is_some());
         tools.push(osd_engine::protocol::ToolSpec {
             name: osd_board::TOOL_NAME.to_owned(),
             description,
@@ -535,6 +544,15 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         });
         // Only with the tool: a model told to teach on a board it cannot call would try anyway.
         model_instructions.push_str(&instructions::teaching_note());
+    }
+    if planner.is_some() {
+        let (description, parameters) = osd_board::lesson::explain_spec();
+        tools.push(osd_engine::protocol::ToolSpec {
+            name: osd_board::lesson::EXPLAIN_TOOL.to_owned(),
+            description,
+            parameters,
+        });
+        model_instructions.push_str(&instructions::lesson_note());
     }
     let config = RealtimeConfig {
         api_key,
@@ -575,6 +593,10 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         chess,
         chess_watch: std::cell::RefCell::default(),
         board,
+        planner,
+        lesson: std::cell::RefCell::default(),
+        paused_video: std::cell::RefCell::default(),
+        lesson_rest: std::cell::RefCell::default(),
     };
     std::thread::spawn(move || worker.run(work_queue));
     if let Some(phrase) = wake_phrase {
@@ -1515,7 +1537,9 @@ impl Conductor {
                         should_reply,
                     });
                 }
-                EngineEvent::ToolCall { call_id, name, arguments } if name == osd_board::TOOL_NAME => {
+                EngineEvent::ToolCall { call_id, name, arguments }
+                    if name == osd_board::TOOL_NAME || name == osd_board::lesson::EXPLAIN_TOOL =>
+                {
                     had_call = true;
                     // Drawing is not acting on the computer: it does not count toward a task's limits.
                     let turn = self.turn_of(&call_id);
@@ -1912,6 +1936,14 @@ struct Worker {
     chess_watch: std::cell::RefCell<Option<ChessWatch>>,
     /// The teaching board, unless there was no screen or page for it.
     board: Option<osd_board::BoardHandle>,
+    /// The lesson planner behind `explain`, unless lessons are off.
+    planner: Option<tutor::Planner>,
+    /// The lesson on the board, whose steps `board` `next` draws.
+    lesson: std::cell::RefCell<Option<osd_board::lesson::LessonRun>>,
+    /// The video `explain` paused, until it is resumed.
+    paused_video: std::cell::RefCell<Option<tutor::PausedVideo>>,
+    /// The rest of the lesson on the board, while the planner still writes it.
+    lesson_rest: std::cell::RefCell<Option<tutor::PendingRest>>,
 }
 
 /// How watching the board for the opponent's reply ended.
@@ -1979,8 +2011,14 @@ impl Worker {
                 {
                     self.chess_move(call_id, &arguments, turn, &mut capturer, &mut detector);
                 }
-                Work::Tool { call_id, name, arguments, turn } if name == osd_board::TOOL_NAME => {
-                    let report = self.use_board(&arguments, turn);
+                Work::Tool { call_id, name, arguments, turn }
+                    if name == osd_board::TOOL_NAME || name == osd_board::lesson::EXPLAIN_TOOL =>
+                {
+                    let report = if name == osd_board::TOOL_NAME {
+                        self.use_board(&arguments, turn, &mut capturer)
+                    } else {
+                        self.explain(&arguments, turn, &mut capturer)
+                    };
                     let should_reply = !self.is_stale(turn);
                     self.shared.send(EngineInput::CallResult {
                         call_id,
@@ -2318,15 +2356,26 @@ impl Worker {
 
     /// Carries out a `board` call and returns the result for the model. A call from before
     /// the person spoke is not drawn.
-    fn use_board(&self, arguments: &str, turn: u64) -> String {
+    fn use_board(&self, arguments: &str, turn: u64, capturer: &mut Option<ScreenCapturer>) -> String {
         let Some(board) = &self.board else {
             return "The board is not available in this session.".to_owned();
         };
-        let call = match osd_board::parse_call(arguments) {
-            Ok(call) => call,
+        let request = match osd_board::parse_request(arguments) {
+            Ok(request) => request,
             Err(reason) => {
                 session_log::record("board", &format!("refused: {reason}"));
                 return format!("Not done: {reason}.");
+            }
+        };
+        let (call, resume_video) = match request {
+            osd_board::Request::Next => return self.next_lesson_step(board, turn),
+            osd_board::Request::Close { resume_video } => (osd_board::BoardCall::Close, resume_video),
+            osd_board::Request::Draw(call) => {
+                // A board the model opens itself is not the planned lesson.
+                if matches!(call, osd_board::BoardCall::Open { .. }) {
+                    self.forget_lesson();
+                }
+                (call, false)
             }
         };
         // Read before the turn check: a stop bumps the turn and then hides the board, raising
@@ -2345,6 +2394,11 @@ impl Worker {
             .map(|ms| format!(" (first stroke {ms:.0} ms)"))
             .unwrap_or_default();
         session_log::record("board", &format!("{action}: {}{timing}", outcome.text));
+        if action == "close"
+            && let Some(note) = self.end_lesson(resume_video, turn, capturer)
+        {
+            return format!("{} {note}", outcome.text);
+        }
         outcome.text
     }
 

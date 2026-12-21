@@ -4,9 +4,9 @@
 //! The window never takes the keyboard: a borderless window cannot become key, it ignores
 //! the mouse, and it is only ever ordered in without activating the app.
 
-use crate::handle::{Outcome, Placement};
-use crate::layout::{Rect, board_rect};
-use crate::page::{self, Context, PageEvent};
+use crate::handle::{LessonStage, Outcome, Placement};
+use crate::layout::{Rect, board_rect, lesson_layout};
+use crate::page::{self, Context, PageEvent, Pin, Staging};
 use crate::state::{self, Ledger};
 use crate::tool::BoardCall;
 use block2::{DynBlock, RcBlock};
@@ -123,8 +123,10 @@ pub struct BoardWindow {
     page_url: Retained<NSURL>,
     folder_url: Retained<NSURL>,
     placement: Placement,
-    /// Where the board sits in the page.
+    /// Where the board sits in the page, unless a lesson places it.
     frame: Rect,
+    /// The screen's size in points, for placing a lesson's board.
+    screen_size: (f64, f64),
     is_ready: bool,
     /// Scripts sent before the page was ready, run in order once it is.
     queued: Vec<String>,
@@ -209,6 +211,7 @@ impl BoardWindow {
             folder_url,
             placement,
             frame: board_rect(screen.size.width, screen.size.height),
+            screen_size: (screen.size.width, screen.size.height),
             is_ready: false,
             queued: Vec::new(),
             ledger: Ledger::default(),
@@ -244,7 +247,8 @@ impl BoardWindow {
     }
 
     /// Checks `call`, sends it to the page, and answers through `answer` once the page has.
-    pub fn call(&mut self, call: BoardCall, answer: mpsc::Sender<Outcome>) {
+    /// A `stage` places an `open` for a lesson and may pin a frame or show it thinking.
+    pub fn call(&mut self, call: BoardCall, stage: Option<LessonStage>, answer: mpsc::Sender<Outcome>) {
         let sending = match self.ledger.send(&call) {
             Ok(sending) => sending,
             Err(text) => {
@@ -252,9 +256,22 @@ impl BoardWindow {
                 return;
             }
         };
-        let context = Context { frame: self.frame, step: sending.step, is_last_try: sending.is_last_try };
+        let staging = match stage {
+            None => Staging::default(),
+            Some(stage) => {
+                let (width, height) = self.screen_size;
+                let layout = lesson_layout(width, height, stage.video);
+                Staging {
+                    frame: Some(layout.board),
+                    pin: stage.pin_jpeg.as_deref().and_then(|jpeg| Pin::from_jpeg(jpeg, layout.pin_height)),
+                    is_thinking: stage.is_thinking,
+                }
+            }
+        };
+        let frame = staging.frame.unwrap_or(self.frame);
+        let context = Context { frame, step: sending.step, is_last_try: sending.is_last_try };
         let id = sending.id;
-        let script = page::script(&page::message(id, &call, &context));
+        let script = page::script(&page::message_staged(id, &call, &context, &staging));
         if matches!(call, BoardCall::Open { .. }) {
             self.show();
         }

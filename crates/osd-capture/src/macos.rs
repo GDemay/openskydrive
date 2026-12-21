@@ -125,6 +125,40 @@ impl ScreenCapturer {
         self.capture_with(&configuration)
     }
 
+    /// Takes a picture of the screen area at `x`, `y` (`width` x `height` points from the
+    /// top-left of the primary display), `out_width` pixels wide and as tall as the area's
+    /// shape gives, without the pointer: a paused video frame to read and pin.
+    ///
+    /// # Errors
+    /// As [`ScreenCapturer::capture`]; an empty or non-finite area is refused as a system error.
+    pub fn capture_area(
+        &self,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        out_width: u32,
+    ) -> Result<Frame, CaptureError> {
+        let is_usable =
+            [x, y, width, height].iter().all(|value| value.is_finite()) && width >= 1.0 && height >= 1.0;
+        if !is_usable || out_width == 0 {
+            return Err(CaptureError::System("the area to capture is empty".to_owned()));
+        }
+        let out_height = ((f64::from(out_width) * height / width).round() as u32).max(1);
+        let source = CGRect { origin: CGPoint { x, y }, size: CGSize { width, height } };
+        // SAFETY: plain property setters on a configuration object this function owns.
+        let configuration = unsafe {
+            let configuration = SCStreamConfiguration::new();
+            configuration.setSourceRect(source);
+            configuration.setWidth(out_width as usize);
+            configuration.setHeight(out_height as usize);
+            configuration.setShowsCursor(false);
+            configuration
+        };
+        let (jpeg, thumbnail) = self.capture_image(&configuration, encode_jpeg)?;
+        Ok(Frame { jpeg, width: out_width, height: out_height, thumbnail })
+    }
+
     /// Takes a full picture as raw pixels, for code that looks at it itself (such as
     /// finding a chess board), with the same apps left out as in [`Self::capture`].
     ///
@@ -297,6 +331,49 @@ fn raw_pixels(image: &CGImage) -> Result<Pixels, CaptureError> {
     // owned by the bitmap, which outlives this borrow, and `len` fits in `isize`.
     let samples = unsafe { std::slice::from_raw_parts(data, len) };
     Ok(Pixels { layout, data: samples.to_vec() })
+}
+
+/// The text Vision reads in an encoded picture (`image`, a JPEG or PNG), one entry per line,
+/// top to bottom, with each line's best candidate. Runs on the calling thread and blocks
+/// until Vision is done; nothing leaves the Mac.
+///
+/// # Errors
+/// Returns an error when Vision cannot read the picture.
+pub fn recognize_text(image: &[u8]) -> Result<Vec<String>, CaptureError> {
+    use objc2_vision::{
+        VNImageRequestHandler, VNRecognizeTextRequest, VNRequest, VNRequestTextRecognitionLevel,
+    };
+    let data = objc2_foundation::NSData::with_bytes(image);
+    let handler = VNImageRequestHandler::initWithData_options(
+        VNImageRequestHandler::alloc(),
+        &data,
+        &NSDictionary::new(),
+    );
+    let request = VNRecognizeTextRequest::new();
+    request.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
+    // Code, formulas and names on a slide are not words a dictionary would fix.
+    request.setUsesLanguageCorrection(false);
+    let as_request: &VNRequest = &request;
+    let requests = NSArray::from_slice(&[as_request]);
+    handler
+        .performRequests_error(&requests)
+        .map_err(|error| CaptureError::System(error.localizedDescription().to_string()))?;
+    let Some(observations) = request.results() else { return Ok(Vec::new()) };
+    let lines: Vec<crate::TextLine> = observations
+        .iter()
+        .filter_map(|observation| {
+            let best = observation.topCandidates(1).firstObject()?;
+            // SAFETY: reading the box of an observation Vision returned, on this thread.
+            let bounds = unsafe { observation.boundingBox() };
+            // Vision's boxes start at the bottom left, so a line's top is its highest y.
+            Some(crate::TextLine {
+                top: bounds.origin.y + bounds.size.height,
+                left: bounds.origin.x,
+                text: best.string().to_string(),
+            })
+        })
+        .collect();
+    Ok(crate::reading_order(lines))
 }
 
 /// Total byte length of a bitmap buffer, or `None` when it exceeds `isize::MAX`.

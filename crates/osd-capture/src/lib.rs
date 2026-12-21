@@ -195,6 +195,36 @@ pub fn zoom_region(x: f64, y: f64, width: f64, height: f64) -> Region {
     Region { left, top, right: left + region_width, bottom: top + region_height }
 }
 
+/// A line of text read off a picture, with where it is in the recogniser's coordinates:
+/// fractions of the picture from its bottom left, so a higher `top` is nearer the top.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextLine {
+    /// The line's top edge, from 0 (bottom) to 1 (top).
+    pub top: f64,
+    /// The line's left edge, from 0 to 1.
+    pub left: f64,
+    /// What it says.
+    pub text: String,
+}
+
+/// How many rows a picture's height is split into for reading order: lines whose tops fall
+/// in the same row are one row of text, read left to right.
+const TEXT_ROWS: f64 = 100.0;
+
+/// The row a line's top falls in, counted from the bottom. Anything that is not a finite
+/// number counts as row 0, so the order stays total whatever the recogniser returns.
+fn text_row(top: f64) -> i64 {
+    if top.is_finite() { (top * TEXT_ROWS).round() as i64 } else { 0 }
+}
+
+/// The lines' texts in reading order: top row first, each row left to right, blank lines
+/// left out. Rows are fixed bands rather than "close to the previous line", because closeness
+/// is not transitive and a sort needs a consistent order (Rust's sort may panic without one).
+pub fn reading_order(mut lines: Vec<TextLine>) -> Vec<String> {
+    lines.sort_by(|a, b| text_row(b.top).cmp(&text_row(a.top)).then(a.left.total_cmp(&b.left)));
+    lines.into_iter().map(|line| line.text).filter(|text| !text.trim().is_empty()).collect()
+}
+
 /// How long to wait for the screen to stop changing after the assistant has acted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettleRule {
@@ -281,6 +311,41 @@ impl ChangeDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn line(top: f64, left: f64, text: &str) -> TextLine {
+        TextLine { top, left, text: text.to_owned() }
+    }
+
+    #[test]
+    fn text_reads_top_row_first_then_left_to_right() {
+        let lines = vec![
+            line(0.2, 0.1, "bottom"),
+            line(0.801, 0.6, "right"),
+            line(0.799, 0.1, "left"),
+            line(0.9, 0.5, "title"),
+            line(0.5, 0.0, "   "),
+        ];
+        assert_eq!(reading_order(lines), ["title", "left", "right", "bottom"]);
+    }
+
+    #[test]
+    fn reading_order_is_total_for_chained_near_rows_and_odd_numbers() {
+        // Tops 0.004 apart chain across many "close" pairs: a closeness comparator is not a
+        // total order here. Bands keep it consistent, with no panic and a stable result.
+        let mut lines: Vec<TextLine> = (0..400)
+            .map(|n| {
+                let n = f64::from(n);
+                line(0.2 + (n * 0.004) % 0.6, n / 400.0, &format!("t{n}"))
+            })
+            .collect();
+        lines.push(line(f64::NAN, 0.5, "nan"));
+        lines.push(line(f64::INFINITY, f64::NAN, "inf"));
+        lines.push(line(0.5, f64::NEG_INFINITY, "far left"));
+        let once = reading_order(lines.clone());
+        lines.reverse();
+        assert_eq!(reading_order(lines), once, "the order does not depend on the input order");
+        assert_eq!(once.len(), 403);
+    }
 
     fn frame(thumbnail: Vec<u8>) -> Frame {
         Frame { jpeg: Vec::new(), width: 2, height: 2, thumbnail }

@@ -32,11 +32,62 @@ pub struct Context {
     pub is_last_try: bool,
 }
 
+/// The largest JPEG pinned to the board, in bytes: a frame a few hundred points tall needs far
+/// less, and the whole message must stay quick to hand to the page.
+pub const MAX_PIN_BYTES: usize = 400_000;
+
+/// A picture pinned in the board's top corner: the paused video frame `explain` captured.
+/// It only ever comes from this app's own screen capture, never from a model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pin {
+    /// The picture as a `data:` URL, which the page's policy allows for images.
+    data_url: String,
+    /// Its height on the board, in points.
+    height: f64,
+}
+
+impl Pin {
+    /// A pin showing `jpeg` at `height` points, or `None` when the bytes are not a JPEG,
+    /// are larger than [`MAX_PIN_BYTES`], or the height is not a positive number.
+    pub fn from_jpeg(jpeg: &[u8], height: f64) -> Option<Self> {
+        use base64::Engine as _;
+        let is_jpeg = jpeg.starts_with(&[0xff, 0xd8, 0xff]);
+        if !is_jpeg || jpeg.len() > MAX_PIN_BYTES || !(height.is_finite() && height > 0.0) {
+            return None;
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        Some(Self { data_url: format!("data:image/jpeg;base64,{encoded}"), height })
+    }
+}
+
+/// How an `open` is staged beyond the call itself: where the board goes, a pinned frame, and
+/// whether it shows that a lesson is being prepared.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Staging {
+    /// The board's rectangle, when not the usual one.
+    pub frame: Option<Rect>,
+    /// The paused frame to pin, if any.
+    pub pin: Option<Pin>,
+    /// True while the lesson is still being written: the board shows chalk dots thinking.
+    pub is_thinking: bool,
+}
+
 /// The message for `call`, numbered `id` so its answer can be matched to it.
 pub fn message(id: u64, call: &BoardCall, context: &Context) -> Value {
+    message_staged(id, call, context, &Staging::default())
+}
+
+/// As [`message`], with `staging` applied to an `open` (and ignored for anything else).
+pub fn message_staged(id: u64, call: &BoardCall, context: &Context, staging: &Staging) -> Value {
     let mut message = json!({ "id": id, "action": call.action() });
     match call {
         BoardCall::Open { title, blocks } => {
+            if staging.is_thinking {
+                message["thinking"] = json!(true);
+            }
+            if let Some(pin) = &staging.pin {
+                message["pin"] = json!({ "src": pin.data_url, "height": pin.height });
+            }
             message["title"] = json!(title);
             message["frame"] = json!({
                 "x": context.frame.x,
@@ -268,6 +319,85 @@ mod tests {
         assert_eq!(message(2, &BoardCall::Back, &context()), json!({"id": 2, "action": "back"}));
         assert_eq!(message(3, &BoardCall::Close, &context()), json!({"id": 3, "action": "close"}));
         assert_eq!(reset_message(4), json!({"id": 4, "action": "reset"}));
+    }
+
+    #[test]
+    fn staging_adds_the_pin_and_the_thinking_flag_to_an_open_only() {
+        let jpeg = [0xff, 0xd8, 0xff, 0xe0, 1, 2, 3];
+        let staging = Staging { frame: None, pin: Pin::from_jpeg(&jpeg, 120.0), is_thinking: true };
+        let open = BoardCall::Open { title: "T".to_owned(), blocks: vec![] };
+        let value = message_staged(1, &open, &context(), &staging);
+        assert_eq!(value["thinking"], true);
+        assert_eq!(value["pin"]["height"], 120.0);
+        assert_eq!(value["pin"]["src"], "data:image/jpeg;base64,/9j/4AECAw==");
+        let add = BoardCall::Add { blocks: vec![Block::Text { text: "x".to_owned() }] };
+        let value = message_staged(2, &add, &context(), &staging);
+        assert!(value.get("pin").is_none() && value.get("thinking").is_none());
+        let plain = message(3, &open, &context());
+        assert!(plain.get("pin").is_none() && plain.get("thinking").is_none());
+    }
+
+    #[test]
+    fn only_a_small_real_jpeg_is_pinned() {
+        assert!(Pin::from_jpeg(&[0x89, b'P', b'N', b'G'], 100.0).is_none());
+        assert!(Pin::from_jpeg(&[], 100.0).is_none());
+        let mut big = vec![0xff, 0xd8, 0xff];
+        big.resize(MAX_PIN_BYTES + 1, 0);
+        assert!(Pin::from_jpeg(&big, 100.0).is_none());
+        big.truncate(MAX_PIN_BYTES);
+        assert!(Pin::from_jpeg(&big, 100.0).is_some());
+        for height in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(Pin::from_jpeg(&[0xff, 0xd8, 0xff], height).is_none(), "{height}");
+        }
+    }
+
+    #[test]
+    fn the_pin_header_and_height_limits_are_exact() {
+        // Two magic bytes are not enough; three are.
+        assert!(Pin::from_jpeg(&[0xff, 0xd8], 100.0).is_none());
+        assert!(Pin::from_jpeg(&[0xff], 100.0).is_none());
+        assert!(Pin::from_jpeg(&[0xff, 0xd8, 0xff], 100.0).is_some());
+        // The signature must be at the start, not just somewhere in the bytes.
+        assert!(Pin::from_jpeg(&[0, 0xff, 0xd8, 0xff], 100.0).is_none());
+        assert!(Pin::from_jpeg(b"GIF89a", 100.0).is_none());
+        assert!(Pin::from_jpeg(b"<svg onload=alert(1)>", 100.0).is_none());
+        // Any positive finite height is taken, as small as it comes; others are not.
+        assert!(Pin::from_jpeg(&[0xff, 0xd8, 0xff], f64::MIN_POSITIVE).is_some());
+        assert!(Pin::from_jpeg(&[0xff, 0xd8, 0xff], 1e9).is_some());
+        for height in [-0.0, f64::NEG_INFINITY, f64::MIN] {
+            assert!(Pin::from_jpeg(&[0xff, 0xd8, 0xff], height).is_none(), "{height}");
+        }
+        // One byte over the limit with a good header is refused, the limit itself is not.
+        let mut at_limit = vec![0xff, 0xd8, 0xff];
+        at_limit.resize(MAX_PIN_BYTES, 7);
+        assert!(Pin::from_jpeg(&at_limit, 100.0).is_some());
+        at_limit.push(7);
+        assert!(Pin::from_jpeg(&at_limit, 100.0).is_none());
+    }
+
+    #[test]
+    fn a_pin_is_a_data_url_that_cannot_break_out_of_the_message() {
+        let jpeg = [0xff, 0xd8, 0xff, 0xfb, 0xff, 0xfe, b'"', b'<', b'\n'];
+        let staging = Staging { pin: Pin::from_jpeg(&jpeg, 90.0), ..Staging::default() };
+        let open = BoardCall::Open { title: "T".to_owned(), blocks: vec![] };
+        let value = message_staged(1, &open, &context(), &staging);
+        let src = value["pin"]["src"].as_str().expect("a source");
+        assert!(src.starts_with("data:image/jpeg;base64,"));
+        let body = &src["data:image/jpeg;base64,".len()..];
+        assert!(body.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')), "{body}");
+        let script = script(&value);
+        assert!(!script.contains("</script"));
+    }
+
+    #[test]
+    fn staging_without_a_pin_or_thinking_flag_changes_nothing_for_an_open() {
+        let open = BoardCall::Open { title: "T".to_owned(), blocks: vec![] };
+        assert_eq!(message_staged(1, &open, &context(), &Staging::default()), message(1, &open, &context()));
+        // A thinking open without a pin has the flag and no pin.
+        let thinking = Staging { is_thinking: true, ..Staging::default() };
+        let value = message_staged(1, &open, &context(), &thinking);
+        assert_eq!(value["thinking"], true);
+        assert!(value.get("pin").is_none());
     }
 
     #[test]

@@ -82,7 +82,7 @@ enum CliCommand {
         max_width: u32,
     },
     /// Start a live voice session with the model.
-    Start(StartOptions),
+    Start(Box<StartOptions>),
     /// Ask for the API key again and check the permissions, then start a session.
     Setup,
     /// Shows why a session opened from Finder ended; started by that session as it ends.
@@ -187,6 +187,15 @@ struct StartOptions {
     /// `find` off.
     #[arg(long, default_value = "gpt-6-luna")]
     locator_model: String,
+    /// The text model `explain` asks to plan a lesson. A fast one keeps the wait short: the
+    /// board shows step 1 within a few seconds. An empty name turns `explain` off.
+    #[arg(long, default_value = osd_board::lesson::DEFAULT_PLANNER_MODEL)]
+    lesson_model: String,
+    /// The reasoning effort asked of the lesson model; `default` sends none and leaves it to
+    /// the model.
+    #[arg(long, default_value = osd_board::lesson::DEFAULT_PLANNER_EFFORT,
+          value_parser = ["default", "none", "low", "medium", "high", "xhigh"])]
+    lesson_effort: String,
     /// Do not show the assistant's cursor, the wing that moves where it acts and shows whether
     /// it is listening, thinking or speaking. It can be turned back on from the menu bar.
     #[arg(long)]
@@ -272,7 +281,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         CliCommand::Capture { path, max_width } => capture_once(&resolve(base, &path), max_width),
-        CliCommand::Start(options) => live::run(options),
+        CliCommand::Start(options) => live::run(*options),
         CliCommand::Logs { path, list } => show_logs(path, list),
         CliCommand::AudioCheck => audio_check::run(),
         CliCommand::CursorDemo { snapshots, tour, frames, idle } => {

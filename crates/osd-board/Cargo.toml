@@ -10,6 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+base64 = "0.23.1"
 serde_json = "1.0.157"
 tracing = "0.1.45"
 
@@ -43,6 +44,12 @@ objc2-web-kit = { version = "0.3.2", default-features = false, features = [
 name = "board_eval"
 path = "examples/board_eval.rs"
 
+# Spends tokens: plans and grades ten lessons, drawn in a window kept off every screen.
+[[example]]
+name = "lesson_eval"
+path = "examples/lesson_eval.rs"
+
 [dev-dependencies]
+osd-capture = { path = "../osd-capture" }
 osd-engine = { path = "../osd-engine" }
 ureq = { version = "3.6.0", features = ["json"] }
