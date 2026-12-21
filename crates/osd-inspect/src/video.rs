@@ -425,6 +425,50 @@ fn is_sponsored_label(label: &str) -> bool {
     label == "sponsored" || label.starts_with("sponsored ·") || label.starts_with("sponsored •")
 }
 
+/// A button's or text's whole label, trimmed and in lower case, when it is short enough to be
+/// ad interface.
+fn short_label(item: &PageItem) -> Option<String> {
+    if !matches!(item.role.as_str(), "Button" | "StaticText") {
+        return None;
+    }
+    let label = item.title.as_deref().or(item.value.as_deref())?.trim();
+    (label.chars().count() <= MAX_AD_LABEL_CHARS).then(|| label.to_lowercase())
+}
+
+/// True when `item` is the button that skips an ad, or the words inside it: a button whose
+/// element id starts with `skip-button`, or a button or text labelled `Skip`, `Skip ad` or
+/// `Skip ads`. Used both to read an ad and to find the button to press.
+pub fn is_skip_item(item: &PageItem) -> bool {
+    let has_skip_id = item.role == "Button"
+        && item.dom_id.as_deref().is_some_and(|id| id.trim().to_ascii_lowercase().starts_with("skip-button"));
+    has_skip_id || short_label(item).is_some_and(|label| is_skip_label(&label))
+}
+
+/// What came of trying to press an ad's skip button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipPress {
+    /// The button was pressed.
+    Pressed,
+    /// No skip button was found on the page in time.
+    NotFound,
+    /// The front window is not a page where a press is allowed.
+    NotAllowed,
+    /// The button was found but did not take the press.
+    Refused,
+}
+
+impl SkipPress {
+    /// The outcome in a few words, for the session log.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Pressed => "pressed",
+            Self::NotFound => "no skip button",
+            Self::NotAllowed => "not a YouTube video",
+            Self::Refused => "the button refused the press",
+        }
+    }
+}
+
 /// Reads from the collected `items` whether an ad plays in the player and whether it can be
 /// skipped. Only whole, short labels count, so a title such as `Adobe tips` or a transcript
 /// line that mentions an ad does not. `Sponsored` and `My Ad Center` each also show beside
@@ -435,24 +479,15 @@ pub fn read_ad(items: &[PageItem]) -> AdState {
     let mut has_sponsored = false;
     let mut has_ad_center = false;
     for item in items {
-        if let Some(id) = item.dom_id.as_deref().filter(|id| is_ad_mark(id)) {
-            has_strong_sign = true;
-            if item.role == "Button" && id.trim().to_ascii_lowercase().starts_with("skip-button") {
-                has_skip_button = true;
-            }
-        }
-        if !matches!(item.role.as_str(), "Button" | "StaticText") {
-            continue;
-        }
-        let Some(label) = item.title.as_deref().or(item.value.as_deref()) else { continue };
-        let label = label.trim();
-        if label.chars().count() > MAX_AD_LABEL_CHARS {
-            continue;
-        }
-        let label = label.to_lowercase();
-        if is_skip_label(&label) {
+        if is_skip_item(item) {
             has_skip_button = true;
-        } else if is_strong_ad_label(&label) {
+            continue;
+        }
+        if item.dom_id.as_deref().is_some_and(is_ad_mark) {
+            has_strong_sign = true;
+        }
+        let Some(label) = short_label(item) else { continue };
+        if is_strong_ad_label(&label) {
             has_strong_sign = true;
         } else if is_sponsored_label(&label) {
             has_sponsored = true;
@@ -904,6 +939,30 @@ mod tests {
         }
         // The button's words may be a text inside it.
         assert!(read_ad(&[text("Skip")]).has_skip_button);
+    }
+
+    #[test]
+    fn the_skip_button_is_found_by_its_id_or_its_whole_label() {
+        for item in [
+            button("Skip"),
+            button(" Skip Ads "),
+            text("Skip ad"),
+            marked("Button", "skip-button:6"),
+            marked("Button", "Skip-Button:7"),
+        ] {
+            assert!(is_skip_item(&item), "{item:?}");
+        }
+        for item in [
+            button("Skip navigation"),
+            button("Skip intro and go to the main part"),
+            text("Skip to the good part of this video"),
+            marked("Group", "skip-button:6"),
+            marked("Button", "preskip-component:4"),
+            button(""),
+            PageItem { role: "Slider".to_owned(), title: Some("Skip".to_owned()), ..PageItem::default() },
+        ] {
+            assert!(!is_skip_item(&item), "{item:?}");
+        }
     }
 
     #[test]

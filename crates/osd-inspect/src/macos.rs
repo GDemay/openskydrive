@@ -491,6 +491,78 @@ pub fn read_front_page(budget: Duration) -> Result<crate::video::FrontPage, Insp
     Ok(page)
 }
 
+/// Presses the skip button of an ad on the front window's page through Accessibility
+/// (`AXPress`), so nothing moves the pointer or types. The button is the first one, in the
+/// page's order, that [`crate::video::is_skip_item`] matches, or the button around a text it
+/// matches. Nothing is pressed unless `may_press` accepts the front app's bundle id and the
+/// page's address, both read in this same call. Searching stops at `budget`.
+///
+/// # Errors
+/// Returns an error when Accessibility permission is missing or no app is frontmost.
+pub fn press_skip_button(
+    budget: Duration,
+    may_press: &dyn Fn(Option<&str>, Option<&str>) -> bool,
+) -> Result<crate::video::SkipPress, InspectError> {
+    use crate::video::{PageItem, SkipPress, is_skip_item, is_skipped_section};
+    let (app, application) = frontmost_application()?;
+    let deadline = Instant::now() + budget;
+    let window =
+        attribute(&application, "AXFocusedWindow").and_then(|value| value.downcast::<AXUIElement>().ok());
+    let Some(window) = window else { return Ok(SkipPress::NotAllowed) };
+    let address = text_attribute(&window, "AXDocument").or_else(|| web_area_address(&application, &window));
+    if !may_press(app.bundle_id.as_deref(), address.as_deref()) {
+        return Ok(SkipPress::NotAllowed);
+    }
+    // Each element comes with the nearest button around it, which a matching text presses.
+    let mut stack: Vec<(CFRetained<AXUIElement>, Option<CFRetained<AXUIElement>>)> = vec![(window, None)];
+    let mut looked_at = 0;
+    while let Some((element, around)) = stack.pop() {
+        looked_at += 1;
+        if looked_at > MAX_PAGE_ELEMENTS || Instant::now() >= deadline {
+            break;
+        }
+        let role = text_attribute(&element, "AXRole").unwrap_or_default();
+        let target = match role.as_str() {
+            "AXButton" => {
+                let item = PageItem {
+                    role: "Button".to_owned(),
+                    title: named(&element),
+                    dom_id: text_attribute(&element, "AXDOMIdentifier").filter(|id| !id.is_empty()),
+                    ..PageItem::default()
+                };
+                is_skip_item(&item).then(|| element.clone())
+            }
+            "AXStaticText" => {
+                let item = PageItem {
+                    role: "StaticText".to_owned(),
+                    value: text_attribute(&element, "AXValue"),
+                    ..PageItem::default()
+                };
+                if is_skip_item(&item) { around.clone() } else { None }
+            }
+            // Never a text field's value: it may hold what the person is typing.
+            "AXTextField" | "AXTextArea" | "AXSecureTextField" | "AXComboBox" => continue,
+            "AXGroup" => {
+                let id = text_attribute(&element, "AXDOMIdentifier").unwrap_or_default();
+                if is_skipped_section(&id) {
+                    continue;
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(button) = target {
+            // SAFETY: a valid element and the name of a standard action.
+            let status = unsafe { button.perform_action(&CFString::from_str("AXPress")) };
+            return Ok(if status == AXError::Success { SkipPress::Pressed } else { SkipPress::Refused });
+        }
+        let around = if role == "AXButton" { Some(element.clone()) } else { around };
+        // Reversed onto the stack, so the first child is read next.
+        stack.extend(child_elements(&element).into_iter().rev().map(|child| (child, around.clone())));
+    }
+    Ok(SkipPress::NotFound)
+}
+
 /// An element's title, else its description.
 fn named(element: &AXUIElement) -> Option<String> {
     text_attribute(element, "AXTitle")

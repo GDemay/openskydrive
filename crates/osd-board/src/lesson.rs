@@ -104,7 +104,8 @@ pub struct ExplainArgs {
 pub fn explain_spec() -> (String, Value) {
     let description = "Plans a lesson on a topic and opens it on the board, using what is on the screen \
         (a paused video's title, time and transcript, the text on the frame). A YouTube video that is \
-        playing is paused first: do not pause it yourself before calling, or press any key. The result \
+        playing is paused first, and an ad in its way is skipped when it can be: do not pause it yourself \
+        or skip the ad before calling, or press any key. The result \
         gives the outline and the first line to say; then call `board` with action `next` for each \
         step, not `add`."
         .to_owned();
@@ -1511,6 +1512,7 @@ mod tests {
         assert!(description.contains("`next`"));
         // The model pressed `k` itself before calling, and its steps came from `add`.
         assert!(description.contains("do not pause it yourself") && description.contains("not `add`"));
+        assert!(description.contains("an ad in its way is skipped when it can be"));
         assert_eq!(parameters["required"], json!(["topic"]));
         assert_eq!(parameters["properties"]["depth"]["enum"], json!(["quick", "normal", "deep"]));
         assert_eq!(parameters["additionalProperties"], false);

@@ -6,6 +6,8 @@
 //! chalk dots thinking, moves around the video with the paused frame pinned once the screen
 //! is read, and shows step 1 as soon as the lesson arrives.
 
+mod ad_skip;
+
 use super::{BOARD_WAIT, IS_SHUTTING_DOWN, Worker, protected_frontmost_app};
 use crate::batch::{self, CallLog};
 use crate::session_log;
@@ -48,6 +50,12 @@ const MAX_TEXT_WAIT: Duration = Duration::from_millis(1500);
 const OWN_PAUSE_WINDOW: Duration = Duration::from_secs(10);
 /// How long the player may take to read before the model's own `k`; it delays the key.
 const BEFORE_K_READ_BUDGET: Duration = Duration::from_millis(400);
+/// How long one reading of the page may take while an ad is waited out.
+const AD_READ_BUDGET: Duration = Duration::from_millis(700);
+/// How long finding and pressing an ad's skip button may take.
+const SKIP_PRESS_BUDGET: Duration = Duration::from_millis(1000);
+/// How often a wait checks whether the person stopped.
+const STOP_CHECK: Duration = Duration::from_millis(50);
 /// A shorter read, to check the player before resuming it.
 const RESUME_READ_BUDGET: Duration = Duration::from_millis(700);
 /// The widest the captured frame is, in pixels: enough for Vision to read slide text, small
@@ -476,18 +484,36 @@ struct Screen {
     jpeg: Option<Vec<u8>>,
     /// Where the video was paused, when this call paused it.
     paused_at: Option<f64>,
-    /// Set when an ad plays in the YouTube player: nothing else was read or pressed.
-    ad: Option<video::AdState>,
+    /// True when an ad still plays in the YouTube player after it was waited on: nothing
+    /// else was read, and the video was not paused.
+    is_ad_playing: bool,
 }
 
-/// The result for the model when an ad plays instead of the video: no lesson is planned.
-fn ad_playing_result(ad: video::AdState) -> String {
-    let skip =
-        if ad.has_skip_button { ", or to skip it with the Skip button shown on the video" } else { "" };
-    format!(
-        "No lesson: an ad is playing in the video, not the video itself, so it was left as it was. \
-         Tell the person, and offer to wait until the ad ends{skip}. Then call `explain` again."
-    )
+/// What came of an ad in the way of the video.
+enum AdOutcome {
+    /// The ad is gone: the page read afterwards.
+    Gone(FrontPage),
+    /// It still plays after the wait.
+    StillPlaying,
+    /// The person stopped, or the session is ending.
+    Stopped,
+}
+
+/// The front page, or an empty one when it cannot be read.
+fn read_page_for_lesson(budget: Duration) -> FrontPage {
+    osd_inspect::macos::read_front_page(budget).unwrap_or_else(|error| {
+        tracing::warn!(%error, "the front page could not be read for a lesson");
+        FrontPage::default()
+    })
+}
+
+/// What `page` shows of an ad: nothing unless it is a YouTube video page.
+fn ad_on(page: &FrontPage) -> video::AdState {
+    if page.address.as_deref().is_some_and(video::is_youtube_video) {
+        video::read_ad(&page.items)
+    } else {
+        video::AdState::default()
+    }
 }
 
 /// True when the keyboard focus is somewhere a `k` would be typed rather than reach the
@@ -730,10 +756,10 @@ impl Worker {
             return batch::INTERRUPTED.to_owned();
         }
         // A lesson about an ad helps nobody: the thinking board goes and the video stays as it was.
-        if let Some(ad) = screen.ad {
+        if screen.is_ad_playing {
             session_log::record("lesson", "ad playing, no lesson");
             self.abandon_lesson(board, is_drill, since);
-            return ad_playing_result(ad);
+            return ad_skip::still_playing_result();
         }
         if !is_drill && (screen.video.is_some() || screen.jpeg.is_some()) {
             // The board moves around the video and pins the frame while the lesson is written.
@@ -1285,14 +1311,31 @@ impl Worker {
             return (Screen::default(), None);
         }
         let started = Instant::now();
-        let page = match osd_inspect::macos::read_front_page(PAGE_READ_BUDGET) {
-            Ok(page) => page,
-            Err(error) => {
-                tracing::warn!(%error, "the front page could not be read for a lesson");
-                FrontPage::default()
+        let mut page = read_page_for_lesson(PAGE_READ_BUDGET);
+        let mut page_ms = started.elapsed().as_millis();
+        // Decided before any press: an ad is neither paused nor captured. It is skipped or
+        // waited out first, so the lesson is about the video.
+        let ad = ad_on(&page);
+        if ad.is_playing {
+            session_log::record(
+                "lesson",
+                &format!(
+                    "screen: page {page_ms} ms ({} items), youtube true, ad playing, skip button {}",
+                    page.items.len(),
+                    ad.has_skip_button
+                ),
+            );
+            match self.wait_out_ad(turn, ad) {
+                AdOutcome::Gone(fresh) => {
+                    page = fresh;
+                    page_ms = started.elapsed().as_millis();
+                }
+                AdOutcome::StillPlaying => {
+                    return (Screen { is_ad_playing: true, ..Screen::default() }, None);
+                }
+                AdOutcome::Stopped => return (Screen::default(), None),
             }
-        };
-        let page_ms = started.elapsed().as_millis();
+        }
         let address = page.address.clone().unwrap_or_default();
         let is_youtube = video::is_youtube_video(&address);
         let player = if is_youtube {
@@ -1303,19 +1346,6 @@ impl Worker {
         let mut paused_at = None;
         // Taken either way: a press the model made is used for this lesson at most.
         let last_press = self.last_k_press.take();
-        // Decided before any press: an ad is neither paused nor captured.
-        let ad = if is_youtube { video::read_ad(&page.items) } else { video::AdState::default() };
-        if ad.is_playing {
-            session_log::record(
-                "lesson",
-                &format!(
-                    "screen: page {page_ms} ms ({} items), youtube true, ad playing, skip button {}",
-                    page.items.len(),
-                    ad.has_skip_button
-                ),
-            );
-            return (Screen { ad: Some(ad), ..Screen::default() }, None);
-        }
         let focus = if is_youtube { osd_inspect::macos::focused_role().ok().flatten() } else { None };
         let own = own_press(last_press, turn, Instant::now());
         let mut step = pause_step(is_youtube, player.is_playing, focus.as_deref(), own);
@@ -1367,7 +1397,99 @@ impl Worker {
             ),
         );
         let context = screen_context(&page, &player, is_youtube, None);
-        (Screen { context, video: player.player.map(rect_of), jpeg, paused_at, ad: None }, text)
+        (Screen { context, video: player.player.map(rect_of), jpeg, paused_at, is_ad_playing: false }, text)
+    }
+
+    /// Skips the YouTube ad read as `ad` when it shows a skip button, else waits for the
+    /// button or the ad's end, reading the page again between steps; see [`ad_skip`]. Nothing
+    /// is pressed once the person stops, in a protected app, or off a YouTube video page.
+    fn wait_out_ad(&self, turn: u64, mut ad: video::AdState) -> AdOutcome {
+        let started = Instant::now();
+        let mut skipper = ad_skip::AdSkipper::default();
+        loop {
+            if self.is_interrupted(turn) {
+                return AdOutcome::Stopped;
+            }
+            match skipper.next(ad, started.elapsed()) {
+                ad_skip::AdAction::Proceed => break,
+                ad_skip::AdAction::GiveUp => {
+                    session_log::record(
+                        "lesson",
+                        &format!(
+                            "ad still playing after {} ms and {} skip presses",
+                            started.elapsed().as_millis(),
+                            skipper.skips()
+                        ),
+                    );
+                    return AdOutcome::StillPlaying;
+                }
+                ad_skip::AdAction::Skip => {
+                    if !self.press_skip(turn) {
+                        skipper.press_failed();
+                    }
+                }
+                ad_skip::AdAction::Wait(pause) => {
+                    if !self.sleep_unless_stopped(turn, pause) {
+                        return AdOutcome::Stopped;
+                    }
+                }
+            }
+            if self.is_interrupted(turn) {
+                return AdOutcome::Stopped;
+            }
+            let page = read_page_for_lesson(AD_READ_BUDGET);
+            ad = ad_on(&page);
+        }
+        // The page is read again in full: the short reads above may have stopped early.
+        let page = read_page_for_lesson(PAGE_READ_BUDGET);
+        session_log::record(
+            "lesson",
+            &format!(
+                "ad gone after {} ms and {} skip presses",
+                started.elapsed().as_millis(),
+                skipper.skips()
+            ),
+        );
+        AdOutcome::Gone(page)
+    }
+
+    /// Presses the skip button of the ad on the front YouTube video page. True when it went.
+    fn press_skip(&self, turn: u64) -> bool {
+        if self.is_interrupted(turn) || protected_frontmost_app().is_some() {
+            return false;
+        }
+        let may_press = |bundle_id: Option<&str>, address: Option<&str>| {
+            !batch::is_protected_app(bundle_id) && address.is_some_and(video::is_youtube_video)
+        };
+        match osd_inspect::macos::press_skip_button(SKIP_PRESS_BUDGET, &may_press) {
+            Ok(video::SkipPress::Pressed) => {
+                session_log::record("lesson", "ad skipped");
+                true
+            }
+            Ok(other) => {
+                session_log::record("lesson", &format!("ad skip failed: {}", other.word()));
+                false
+            }
+            Err(error) => {
+                session_log::record("lesson", &format!("ad skip failed: {error}"));
+                false
+            }
+        }
+    }
+
+    /// Waits `pause` unless the person stops first. True when the whole wait passed.
+    fn sleep_unless_stopped(&self, turn: u64, pause: Duration) -> bool {
+        let until = Instant::now() + pause;
+        loop {
+            if self.is_interrupted(turn) {
+                return false;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            std::thread::sleep(left.min(STOP_CHECK));
+        }
     }
 
     /// Sends `k`, YouTube's play/pause key, the way a `press` line does. True when it went.
@@ -1613,18 +1735,6 @@ mod tests {
         assert!(!video.is_on(4242, None), "an address that cannot be read is not a match");
         assert!(!video.is_on(0, None));
         assert!(!video.is_on(-1, Some("https://www.youtube.com/watch?v=abc")));
-    }
-
-    #[test]
-    fn an_ad_result_offers_to_wait_and_the_skip_button_only_when_shown() {
-        let waiting = ad_playing_result(video::AdState { is_playing: true, has_skip_button: false });
-        assert!(waiting.contains("an ad is playing in the video, not the video itself"));
-        assert!(waiting.contains("wait until the ad ends."));
-        assert!(!waiting.contains("Skip"));
-        assert!(waiting.ends_with("Then call `explain` again."));
-        let skippable = ad_playing_result(video::AdState { is_playing: true, has_skip_button: true });
-        assert!(skippable.contains("wait until the ad ends, or to skip it with the Skip button"));
-        assert!(skippable.ends_with("Then call `explain` again."));
     }
 
     #[test]
