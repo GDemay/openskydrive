@@ -599,7 +599,12 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         lesson_rest: std::cell::RefCell::default(),
         drill: std::cell::RefCell::default(),
         closer_looks: std::cell::RefCell::default(),
+        last_k_press: std::cell::Cell::new(None),
+        is_pressing_own_k: std::cell::Cell::new(false),
     };
+    if worker.planner.is_some() {
+        tutor::warm_up_text_reader();
+    }
     std::thread::spawn(move || worker.run(work_queue));
     if let Some(phrase) = wake_phrase {
         let listener = wake_listener::WakeListener::start(
@@ -1950,6 +1955,11 @@ struct Worker {
     drill: std::cell::RefCell<osd_board::drill::DrillStack<tutor::Parked>>,
     /// The notes of the closer looks already left from the current board, for `save`.
     closer_looks: std::cell::RefCell<Vec<osd_board::notes::NotesBoard>>,
+    /// When the model last pressed a plain `k` (YouTube's play/pause key) itself, and in which
+    /// turn, so `explain` does not press it a second time.
+    last_k_press: std::cell::Cell<Option<tutor::KeyPress>>,
+    /// True while `explain` or a resume sends its own `k`, which is not the model's.
+    is_pressing_own_k: std::cell::Cell<bool>,
 }
 
 /// How watching the board for the opponent's reply ended.
@@ -2373,6 +2383,17 @@ impl Worker {
                 return format!("Not done: {reason}.");
             }
         };
+        // The model's own step while the plan still has steps: the planned one goes up. When
+        // none can, its own step does, with a note that the lesson ended.
+        let mut lesson_note = None;
+        if matches!(request, osd_board::Request::Draw(osd_board::BoardCall::Add { .. }))
+            && self.lesson_has_steps_left()
+        {
+            match self.add_during_lesson(board, turn) {
+                Ok(result) => return result,
+                Err(note) => lesson_note = Some(note),
+            }
+        }
         let (call, resume_video) = match request {
             osd_board::Request::Next => return self.next_lesson_step(board, turn),
             osd_board::Request::Up => return self.go_up(board, turn),
@@ -2415,7 +2436,10 @@ impl Worker {
         {
             return format!("{} {note}", outcome.text);
         }
-        outcome.text
+        match lesson_note {
+            Some(note) => format!("{} {note}", outcome.text),
+            None => outcome.text,
+        }
     }
 
     /// Runs a call to an added app's tool, after the person's click when it reads as risky
@@ -3428,6 +3452,9 @@ impl Worker {
                 return log.fail(&format!("`{line}`: {error}"));
             }
         };
+        // The player is read before the model's own play/pause key, to know what it did.
+        let is_model_toggle = tutor::presses_play_pause(&command) && !self.is_pressing_own_k.get();
+        let was_playing = if is_model_toggle { self.player_before_model_k() } else { None };
         if let Err(reason) = self.execute(&command, turn, log, capturer) {
             release(&self.executor);
             // A reason can quote a description, which names what is on the screen.
@@ -3435,6 +3462,10 @@ impl Worker {
             log.fail(&format!("`{line}`: {reason}"));
         } else {
             log.record_success();
+            if is_model_toggle {
+                let press = tutor::KeyPress { turn, at: Instant::now(), was_playing };
+                self.last_k_press.set(tutor::after_k_press(self.last_k_press.get(), press));
+            }
         }
     }
 

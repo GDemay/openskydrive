@@ -231,11 +231,13 @@ pub fn spec(with_lessons: bool) -> (String, Value) {
     let mut actions = vec!["open", "add", "focus", "back", "clear", "close", "point", "save"];
     if with_lessons {
         description.push_str(
-            " After `explain`, `next` draws the planned lesson's next step and gives the line to say, \
-             `again` gives the current step's line once more and `back` steps the lesson back too; \
-             `quiz` shows the check questions one at a time (`answer_shown: true` reveals the \
-             current one's answer); `up` leaves a closer look for the board it came from; \
-             `close` with `resume_video: true` also plays the video `explain` paused.",
+            " After `explain`, `next` draws the planned lesson's next step and gives the line to say: \
+             use it for every step of the lesson, not `add` (an `add` while planned steps are left draws \
+             the next planned step instead of your blocks). `again` gives the current step's line once \
+             more and `back` steps the lesson back too; `quiz` shows the check questions one at a time \
+             (`answer_shown: true` reveals the current one's answer); `up` leaves a closer look for the \
+             board it came from. To leave a lesson, `open` a new board or `close` this one. `close` with \
+             `resume_video: true` also plays the video `explain` paused.",
         );
         actions.extend(["next", "again", "quiz", "up"]);
     }
@@ -651,6 +653,8 @@ mod tests {
     fn the_lesson_spec_adds_next_and_resume_video() {
         let (description, parameters) = spec(true);
         assert!(description.contains("`next`") && description.contains("resume_video"));
+        assert!(description.contains("not `add`"), "{description}");
+        assert!(description.contains("To leave a lesson, `open` a new board or `close`"), "{description}");
         assert_eq!(
             parameters["properties"]["action"]["enum"],
             json!([

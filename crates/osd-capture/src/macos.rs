@@ -1,6 +1,6 @@
 //! Capture of the primary display through ScreenCaptureKit.
 
-use crate::{CaptureError, Frame, PixelLayout, Pixels, Region, picture_size, thumbnail};
+use crate::{CaptureError, Frame, PixelLayout, Pixels, Region, TextLevel, picture_size, thumbnail};
 use block2::RcBlock;
 use objc2::AnyThread;
 use objc2::rc::Retained;
@@ -12,6 +12,7 @@ use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCRunningApplication, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -340,6 +341,37 @@ fn raw_pixels(image: &CGImage) -> Result<Pixels, CaptureError> {
 /// # Errors
 /// Returns an error when Vision cannot read the picture.
 pub fn recognize_text(image: &[u8]) -> Result<Vec<String>, CaptureError> {
+    recognize_text_at(image, TextLevel::Accurate)
+}
+
+/// True once the accurate text reader has finished a read in this process, so its model is
+/// loaded and a read costs about a tenth of a second.
+static IS_ACCURATE_TEXT_READY: AtomicBool = AtomicBool::new(false);
+
+/// True once [`TextLevel::Accurate`] reads are quick in this process; see
+/// [`crate::quick_text_level`].
+pub fn is_accurate_text_ready() -> bool {
+    IS_ACCURATE_TEXT_READY.load(Ordering::SeqCst)
+}
+
+/// Loads the accurate text reader's model by reading a small made-up picture. The first
+/// time in an app this compiles the model, which takes tens of seconds, so call it on a
+/// thread of its own early in a session. Returns how long it took.
+///
+/// # Errors
+/// Returns an error when Vision cannot read the picture.
+pub fn warm_up_accurate_text() -> Result<std::time::Duration, CaptureError> {
+    let started = std::time::Instant::now();
+    recognize_text_at(&crate::warm_up_bmp(320, 96), TextLevel::Accurate)?;
+    Ok(started.elapsed())
+}
+
+/// [`recognize_text`] at the given level. Runs on the calling thread and blocks until
+/// Vision is done.
+///
+/// # Errors
+/// Returns an error when Vision cannot read the picture.
+pub fn recognize_text_at(image: &[u8], level: TextLevel) -> Result<Vec<String>, CaptureError> {
     use objc2_vision::{
         VNImageRequestHandler, VNRecognizeTextRequest, VNRequest, VNRequestTextRecognitionLevel,
     };
@@ -350,7 +382,10 @@ pub fn recognize_text(image: &[u8]) -> Result<Vec<String>, CaptureError> {
         &NSDictionary::new(),
     );
     let request = VNRecognizeTextRequest::new();
-    request.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
+    request.setRecognitionLevel(match level {
+        TextLevel::Accurate => VNRequestTextRecognitionLevel::Accurate,
+        TextLevel::Fast => VNRequestTextRecognitionLevel::Fast,
+    });
     // Code, formulas and names on a slide are not words a dictionary would fix.
     request.setUsesLanguageCorrection(false);
     let as_request: &VNRequest = &request;
@@ -358,6 +393,9 @@ pub fn recognize_text(image: &[u8]) -> Result<Vec<String>, CaptureError> {
     handler
         .performRequests_error(&requests)
         .map_err(|error| CaptureError::System(error.localizedDescription().to_string()))?;
+    if level == TextLevel::Accurate {
+        IS_ACCURATE_TEXT_READY.store(true, Ordering::SeqCst);
+    }
     let Some(observations) = request.results() else { return Ok(Vec::new()) };
     let lines: Vec<crate::TextLine> = observations
         .iter()

@@ -14,12 +14,14 @@ use osd_board::lesson::{self, ExplainArgs, LessonRun, QuizTurn, ScreenContext, S
 use osd_board::page::{BlockOutcome, PageReply};
 use osd_board::{BoardCall, BoardHandle, LessonStage, Outcome};
 use osd_board::{drill, notes};
+use osd_capture::TextLevel;
 use osd_capture::macos::ScreenCapturer;
+use osd_command::{Command, Key, KeyChord, Modifiers};
 use osd_engine::locate::LocateClient;
 use osd_engine::realtime::ApiKey;
 use osd_inspect::video::{self, FrontPage, PlayerState};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -34,6 +36,18 @@ const REST_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_PLAN_BYTES: usize = 64 * 1024;
 /// How long reading the page may take; what was read by then is used.
 const PAGE_READ_BUDGET: Duration = Duration::from_millis(1500);
+/// How long the whole screen read (page, capture, text on the frame) should hold the lesson
+/// before the planner starts. The text on the frame is the part that can run late.
+const SCREEN_READ_BUDGET: Duration = Duration::from_millis(2000);
+/// The least and the most the text on the frame is waited for. A warm reader takes about
+/// 70 to 130 ms on a frame; one that is late is left behind and its result dropped.
+const MIN_TEXT_WAIT: Duration = Duration::from_millis(300);
+const MAX_TEXT_WAIT: Duration = Duration::from_millis(1500);
+/// How recently in the same turn the model may have pressed `k` itself for `explain` to take
+/// that press as the pause for the lesson.
+const OWN_PAUSE_WINDOW: Duration = Duration::from_secs(10);
+/// How long the player may take to read before the model's own `k`; it delays the key.
+const BEFORE_K_READ_BUDGET: Duration = Duration::from_millis(400);
 /// A shorter read, to check the player before resuming it.
 const RESUME_READ_BUDGET: Duration = Duration::from_millis(700);
 /// The widest the captured frame is, in pixels: enough for Vision to read slide text, small
@@ -64,6 +78,273 @@ pub(super) struct Parked {
     children: Vec<notes::NotesBoard>,
     /// When it was set aside: the rest of its lesson gets this much longer once it is back.
     parked_at: Instant,
+}
+
+/// What holds the text reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReaderJob {
+    /// Loading the accurate model at session start. The first time in this app that is a
+    /// compile of about half a minute, during which Vision holds every other read too, fast
+    /// ones included (measured: a fast read started 0.5 s into the compile took 14.8 s, one
+    /// started at 3 s took 9.4 s; both ended with the compile).
+    WarmingUp,
+    /// Reading a lesson's frame.
+    Reading,
+}
+
+impl ReaderJob {
+    /// How long the job may hold the reader before it is taken as hung and ignored.
+    fn limit(self) -> Duration {
+        match self {
+            Self::WarmingUp => Duration::from_secs(120),
+            Self::Reading => Duration::from_secs(20),
+        }
+    }
+}
+
+/// Who holds the reader, since when, and the claim's number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReaderUse {
+    job: ReaderJob,
+    since: Instant,
+    token: u64,
+}
+
+/// The reader's holder. One job at a time: a lesson that finds it held does not queue
+/// behind it (Vision would make it wait), it goes on without the frame's text.
+static READER: std::sync::Mutex<Option<ReaderUse>> = std::sync::Mutex::new(None);
+static NEXT_READER_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// The job that keeps a new one from starting, or `None` when the reader is free. A job past
+/// its [`ReaderJob::limit`] is taken as hung: it no longer blocks.
+fn blocking_job(current: Option<ReaderUse>, now: Instant) -> Option<ReaderJob> {
+    current
+        .filter(|holder| now.saturating_duration_since(holder.since) <= holder.job.limit())
+        .map(|holder| holder.job)
+}
+
+/// A claim on the reader; dropping it frees the reader, unless a later claim took over.
+struct ReaderClaim(u64);
+
+impl ReaderClaim {
+    /// Claims the reader for `job`, or says which job holds it.
+    fn take(job: ReaderJob) -> Result<Self, ReaderJob> {
+        let mut holder = READER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(busy) = blocking_job(*holder, Instant::now()) {
+            return Err(busy);
+        }
+        let token = NEXT_READER_TOKEN.fetch_add(1, Ordering::SeqCst);
+        *holder = Some(ReaderUse { job, since: Instant::now(), token });
+        Ok(Self(token))
+    }
+}
+
+impl Drop for ReaderClaim {
+    fn drop(&mut self) {
+        let mut holder = READER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if holder.is_some_and(|current| current.token == self.0) {
+            *holder = None;
+        }
+    }
+}
+
+/// Loads the accurate text reader on a thread of its own, so the first lesson does not wait
+/// for it. The first time in this app it compiles a model (about half a minute); after that
+/// macOS keeps the result and it takes a fraction of a second.
+pub(super) fn warm_up_text_reader() {
+    let Ok(claim) = ReaderClaim::take(ReaderJob::WarmingUp) else { return };
+    let spawned = std::thread::Builder::new().name("text-warm-up".to_owned()).spawn(move || {
+        let _claim = claim;
+        match osd_capture::macos::warm_up_accurate_text() {
+            Ok(took) => {
+                session_log::record("lesson", &format!("text reader ready in {} ms", took.as_millis()))
+            }
+            Err(error) => tracing::warn!(%error, "the text reader could not be loaded"),
+        }
+    });
+    // A thread that did not start dropped its claim with it.
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "the text reader's warm-up could not start");
+    }
+}
+
+/// The text on a captured frame, being read on its own thread.
+struct PendingText {
+    result: mpsc::Receiver<Result<Vec<String>, String>>,
+    level: TextLevel,
+    started: Instant,
+}
+
+impl PendingText {
+    /// Starts reading `jpeg`, unless the reader is held: by the warm-up (a first launch's
+    /// compile, which would hold this read for its whole length) or by an earlier frame.
+    fn start(jpeg: Vec<u8>) -> Option<Self> {
+        let claim = match ReaderClaim::take(ReaderJob::Reading) {
+            Ok(claim) => claim,
+            Err(ReaderJob::WarmingUp) => {
+                session_log::record(
+                    "lesson",
+                    "screen text left out while the text reader prepares (first launch only)",
+                );
+                return None;
+            }
+            Err(ReaderJob::Reading) => {
+                session_log::record("lesson", "screen text left out: still reading an earlier frame");
+                return None;
+            }
+        };
+        let level = osd_capture::quick_text_level(osd_capture::macos::is_accurate_text_ready());
+        let (sender, result) = mpsc::channel();
+        let spawned = std::thread::Builder::new().name("frame-text".to_owned()).spawn(move || {
+            let _claim = claim;
+            let read = osd_capture::macos::recognize_text_at(&jpeg, level).map_err(|error| error.to_string());
+            // The receiver is gone when the lesson went on without the text.
+            let _ = sender.send(read);
+        });
+        if let Err(error) = spawned {
+            // The claim went with the thread that did not start.
+            tracing::warn!(%error, "the frame's text could not be read");
+            return None;
+        }
+        Some(Self { result, level, started: Instant::now() })
+    }
+
+    /// The text, waiting for it as [`text_wait`] allows after `spent` on the screen read. A
+    /// read that is late is dropped: the lesson is planned from the rest.
+    fn collect(self, spent: Duration) -> Option<String> {
+        let read = self.result.recv_timeout(text_wait(spent));
+        let ms = self.started.elapsed().as_millis();
+        match read {
+            Ok(Ok(lines)) => {
+                let text = lines.join("\n");
+                session_log::record(
+                    "lesson",
+                    &format!("screen text: {:?} in {ms} ms ({} chars)", self.level, text.chars().count()),
+                );
+                Some(text)
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "the frame's text could not be read");
+                session_log::record("lesson", &format!("screen text failed after {ms} ms"));
+                None
+            }
+            Err(_) => {
+                session_log::record("lesson", &format!("screen text not ready after {ms} ms: left out"));
+                None
+            }
+        }
+    }
+}
+
+/// How long to wait for the frame's text once `spent` went on the rest of the screen read:
+/// what is left of [`SCREEN_READ_BUDGET`], but never less than [`MIN_TEXT_WAIT`] (a warm read
+/// fits) nor more than [`MAX_TEXT_WAIT`].
+fn text_wait(spent: Duration) -> Duration {
+    SCREEN_READ_BUDGET.saturating_sub(spent).clamp(MIN_TEXT_WAIT, MAX_TEXT_WAIT)
+}
+
+/// A plain `k` the model pressed itself: when, and in which turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct KeyPress {
+    /// The turn the press was in.
+    pub(super) turn: u64,
+    /// When it was pressed.
+    pub(super) at: Instant,
+    /// Whether the YouTube player was playing just before, when that could be read.
+    pub(super) was_playing: Option<bool>,
+}
+
+/// The model's last `k` once it pressed another: a second toggle in the same turn undoes the
+/// first, so neither is a pause any more.
+pub(super) fn after_k_press(last: Option<KeyPress>, press: KeyPress) -> Option<KeyPress> {
+    if last.is_some_and(|last| last.turn == press.turn) { None } else { Some(press) }
+}
+
+/// True when `command` toggles a YouTube player: a plain `k` pressed an odd number of times
+/// (a row that presses it twice leaves the player as it was).
+pub(super) fn presses_play_pause(command: &Command) -> bool {
+    let is_plain_k =
+        |chord: &KeyChord| chord.key == Some(Key::Char('k')) && chord.modifiers == Modifiers::default();
+    let presses = match command {
+        Command::Press(chord) => u64::from(is_plain_k(chord)),
+        Command::Keys { chords, times } => {
+            (chords.iter().filter(|chord| is_plain_k(chord)).count() as u64).saturating_mul(u64::from(*times))
+        }
+        _ => 0,
+    };
+    presses % 2 == 1
+}
+
+/// What the model's own `k` press means for the lesson.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnPress {
+    /// None in this turn just now.
+    Absent,
+    /// It pressed `k` on a playing video: it paused it.
+    PausedIt,
+    /// It pressed `k`, but the player was paused or unreadable before, so the press may have
+    /// started the video.
+    Unsure,
+}
+
+/// Reads the model's last `k` for a lesson in `turn`: it counts only in the same turn and
+/// within [`OWN_PAUSE_WINDOW`].
+fn own_press(last: Option<KeyPress>, turn: u64, now: Instant) -> OwnPress {
+    match last {
+        Some(press) if press.turn == turn && now.saturating_duration_since(press.at) <= OWN_PAUSE_WINDOW => {
+            if press.was_playing == Some(true) {
+                OwnPress::PausedIt
+            } else {
+                OwnPress::Unsure
+            }
+        }
+        _ => OwnPress::Absent,
+    }
+}
+
+/// How long after the model's `k` the player is read again when that press is in doubt: its
+/// label can lag the key for a moment.
+const RECHECK_AFTER: Duration = Duration::from_millis(400);
+
+/// How long to wait before reading the player again, `since_press` after the model's `k`.
+fn recheck_wait(since_press: Duration) -> Duration {
+    RECHECK_AFTER.saturating_sub(since_press)
+}
+
+/// What `explain` does about the video before the lesson.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PauseStep {
+    /// Press `k` to pause it.
+    Press,
+    /// The model just pressed `k` itself: the video counts as paused for the lesson, and is
+    /// not pressed again. The player can still read as playing for a moment after a press,
+    /// and a second `k` would start it again.
+    TakeOwnPause,
+    /// The model pressed `k` but may have started the video: read the player again a moment
+    /// later and pause it if it plays.
+    Recheck,
+    /// Nothing: not a video, already paused, unknown, or the focus is in a field.
+    Leave,
+}
+
+/// Decides [`PauseStep`] from the page, the player and whether the model just pressed `k`.
+fn pause_step(
+    is_youtube: bool,
+    is_playing: Option<bool>,
+    focus_role: Option<&str>,
+    own: OwnPress,
+) -> PauseStep {
+    if !is_youtube {
+        return PauseStep::Leave;
+    }
+    match own {
+        // A `k` typed into a field paused nothing, and another would be typed too.
+        OwnPress::PausedIt | OwnPress::Unsure if is_typing_role(focus_role) => PauseStep::Leave,
+        OwnPress::PausedIt => PauseStep::TakeOwnPause,
+        OwnPress::Unsure => PauseStep::Recheck,
+        OwnPress::Absent if should_press_k(true, is_playing, false, focus_role) => PauseStep::Press,
+        OwnPress::Absent => PauseStep::Leave,
+    }
 }
 
 /// A video `explain` paused, to play again on request.
@@ -217,8 +498,13 @@ fn screen_context(
         window_title: page.window_title.clone(),
         video,
         transcript,
-        screen_text: screen_text.filter(|text| !text.trim().is_empty()),
+        screen_text: usable_text(screen_text),
     }
+}
+
+/// The frame's text for the planner, or `None` when it is blank.
+fn usable_text(text: Option<String>) -> Option<String> {
+    text.filter(|text| !text.trim().is_empty())
 }
 
 /// True when the page refused a block (a diagram that did not parse on its first try).
@@ -316,6 +602,16 @@ fn wait_for_plan(
     }
 }
 
+/// What came of drawing a lesson's next step; each carries the result for the model.
+enum NextStep {
+    /// The step was sent to the board.
+    Drawn(String),
+    /// No step went up: no lesson, all drawn, the rest never came, or the board was closed.
+    NotDrawn(String),
+    /// The turn ended first.
+    Interrupted(String),
+}
+
 /// What came of waiting for the rest of a lesson.
 enum RestWait {
     /// The planner's whole answer.
@@ -387,10 +683,13 @@ impl Worker {
         }
         let board_up_ms = started.elapsed().as_millis();
 
+        let read_started = Instant::now();
         // A closer look keeps the board where it is: the screen under it is the same.
-        let screen =
-            if args.use_screen && !is_drill { self.read_screen(turn, capturer) } else { Screen::default() };
-        let read_ms = started.elapsed().as_millis();
+        let (mut screen, text) = if args.use_screen && !is_drill {
+            self.read_screen(turn, capturer)
+        } else {
+            (Screen::default(), None)
+        };
         let stage = LessonStage { video: screen.video, pin_jpeg: screen.jpeg.clone(), is_thinking: false };
         if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
             self.abandon_lesson(board, is_drill, since);
@@ -405,6 +704,17 @@ impl Worker {
                 since,
                 BOARD_WAIT,
             );
+        }
+        // The frame's text was being read while the board moved; it is waited for only as
+        // long as the screen read's budget allows.
+        if let Some(text) = text {
+            screen.context.screen_text = usable_text(text.collect(read_started.elapsed()));
+        }
+        let read_ms = started.elapsed().as_millis();
+        // A stop while the board moved or the text was read: no paid request goes out.
+        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            self.abandon_lesson(board, is_drill, since);
+            return batch::INTERRUPTED.to_owned();
         }
 
         let events = self.start_planner(planner, &args, &screen);
@@ -829,17 +1139,49 @@ impl Worker {
     /// Draws the planned lesson's next step for `board` `next`, first waiting for the rest of
     /// the lesson when it is still being written.
     pub(super) fn next_lesson_step(&self, board: &BoardHandle, turn: u64) -> String {
+        match self.draw_next_step(board, turn) {
+            NextStep::Drawn(text) | NextStep::NotDrawn(text) | NextStep::Interrupted(text) => text,
+        }
+    }
+
+    /// True while a planned lesson has steps left to draw (or still being written).
+    pub(super) fn lesson_has_steps_left(&self) -> bool {
+        self.lesson.borrow().as_ref().is_some_and(LessonRun::has_steps_left)
+    }
+
+    /// A `board` `add` the model wrote while a lesson has steps left: the next planned step is
+    /// drawn instead (see [`lesson::redirected_add_result`] for why), and `Ok` has the result.
+    /// When no planned step could be drawn, `Err` has a note for the model's own `add`, which
+    /// then goes up after all.
+    pub(super) fn add_during_lesson(&self, board: &BoardHandle, turn: u64) -> Result<String, &'static str> {
+        match self.draw_next_step(board, turn) {
+            NextStep::Drawn(text) => {
+                session_log::record("lesson", "an `add` during the lesson drew the next planned step");
+                Ok(lesson::redirected_add_result(&text))
+            }
+            NextStep::Interrupted(text) => Ok(text),
+            // A closer look given up put its lesson back with steps left: that lesson goes on
+            // with `next`, so the model's own blocks are not drawn over it either.
+            NextStep::NotDrawn(text) if self.lesson_has_steps_left() => {
+                Ok(lesson::add_directions(&text, "Your `add` blocks were not drawn."))
+            }
+            NextStep::NotDrawn(_) => Err(lesson::LESSON_ENDED_NOTE),
+        }
+    }
+
+    /// Draws the planned lesson's next step, and says how that went.
+    fn draw_next_step(&self, board: &BoardHandle, turn: u64) -> NextStep {
         let since = board.generation();
         if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
-            return batch::INTERRUPTED.to_owned();
+            return NextStep::Interrupted(batch::INTERRUPTED.to_owned());
         }
         let mut slot = self.lesson.borrow_mut();
-        let Some(run) = slot.as_mut() else { return lesson::NO_LESSON.to_owned() };
+        let Some(run) = slot.as_mut() else { return NextStep::NotDrawn(lesson::NO_LESSON.to_owned()) };
         let mut missing = None;
         if !run.is_complete() {
             match self.rest_of_lesson(turn) {
                 Ok(full) => run.complete(full),
-                Err(reason) if reason == batch::INTERRUPTED => return reason,
+                Err(reason) if reason == batch::INTERRUPTED => return NextStep::Interrupted(reason),
                 Err(reason) => {
                     session_log::record("lesson", &format!("the rest did not come: {reason}"));
                     run.give_up();
@@ -848,10 +1190,10 @@ impl Worker {
             }
         }
         let Some((number, step)) = run.peek_next().map(|(number, step)| (number, step.clone())) else {
-            return match missing {
+            return NextStep::NotDrawn(match missing {
                 Some(reason) => lesson::rest_missing_result(&reason),
                 None => lesson::finished_result(run),
-            };
+            });
         };
         let outcome = draw_planned(board, BoardCall::Add { blocks: step.blocks.clone() }, None, since);
         let drawing = step_drawing(&outcome);
@@ -859,7 +1201,7 @@ impl Worker {
             session_log::record("lesson", &format!("step {number} not drawn: {}", outcome.text));
             let is_closer_look = run.is_closer_look();
             drop(slot);
-            return self.give_up_failed_step(board, is_closer_look, &outcome.text, since);
+            return NextStep::NotDrawn(self.give_up_failed_step(board, is_closer_look, &outcome.text, since));
         }
         // A step still being drawn was sent and counts on the board, so the lesson goes on.
         // Where it landed is recorded: the model may have added steps of its own before it.
@@ -873,7 +1215,7 @@ impl Worker {
             None => run.advance(),
         }
         session_log::record("lesson", &format!("step {number} ({drawing:?}): {}", outcome.text));
-        lesson::next_result(run, number, &step, drawing, &outcome.text)
+        NextStep::Drawn(lesson::next_result(run, number, &step, drawing, &outcome.text))
     }
 
     /// Ends the lesson when the board closes, and plays the paused video again when asked.
@@ -921,11 +1263,12 @@ impl Worker {
         }
     }
 
-    /// Reads the front window, pauses a playing YouTube video, captures the frame and reads
-    /// its text. What cannot be read is left out; a protected app is not read at all.
-    fn read_screen(&self, turn: u64, capturer: &mut Option<ScreenCapturer>) -> Screen {
+    /// Reads the front window, pauses a playing YouTube video, captures the frame and starts
+    /// reading its text, which comes back to collect. What cannot be read is left out; a
+    /// protected app is not read at all.
+    fn read_screen(&self, turn: u64, capturer: &mut Option<ScreenCapturer>) -> (Screen, Option<PendingText>) {
         if self.shared.is_asleep.load(Ordering::SeqCst) || protected_frontmost_app().is_some() {
-            return Screen::default();
+            return (Screen::default(), None);
         }
         let started = Instant::now();
         let page = match osd_inspect::macos::read_front_page(PAGE_READ_BUDGET) {
@@ -944,48 +1287,81 @@ impl Worker {
             PlayerState::default()
         };
         let mut paused_at = None;
-        if is_youtube {
-            let focus = osd_inspect::macos::focused_role().ok().flatten();
-            if should_press_k(true, player.is_playing, false, focus.as_deref())
-                && self.press_k(turn, capturer)
-            {
-                *self.paused_video.borrow_mut() = Some(PausedVideo { process_id: page.process_id, address });
-                paused_at = Some(player.time_s.unwrap_or_default());
-            }
+        // Taken either way: a press the model made is used for this lesson at most.
+        let last_press = self.last_k_press.take();
+        let focus = if is_youtube { osd_inspect::macos::focused_role().ok().flatten() } else { None };
+        let own = own_press(last_press, turn, Instant::now());
+        let mut step = pause_step(is_youtube, player.is_playing, focus.as_deref(), own);
+        let mut time_s = player.time_s;
+        if step == PauseStep::Recheck {
+            let since_press = last_press.map_or(RECHECK_AFTER, |press| press.at.elapsed());
+            std::thread::sleep(recheck_wait(since_press));
+            let again = self.player_on(page.process_id, &address);
+            time_s = again.as_ref().and_then(|player| player.time_s).or(time_s);
+            let is_playing = again.as_ref().and_then(|player| player.is_playing);
+            step = pause_step(again.is_some(), is_playing, focus.as_deref(), OwnPress::Absent);
+        }
+        let is_paused_by_us = match step {
+            PauseStep::Press => self.press_k(turn, capturer),
+            PauseStep::TakeOwnPause => true,
+            PauseStep::Recheck | PauseStep::Leave => false,
+        };
+        if is_paused_by_us {
+            *self.paused_video.borrow_mut() = Some(PausedVideo { process_id: page.process_id, address });
+            paused_at = Some(time_s.unwrap_or_default());
         }
         let area = player.player.or(page.window_frame);
         let jpeg = area.and_then(|area| self.capture_area(area, capturer));
         let capture_ms = started.elapsed().as_millis();
-        let screen_text = jpeg.as_deref().and_then(|jpeg| match osd_capture::macos::recognize_text(jpeg) {
-            Ok(lines) => Some(lines.join("\n")),
-            Err(error) => {
-                tracing::warn!(%error, "the frame's text could not be read");
-                None
-            }
-        });
+        let text = jpeg.clone().and_then(PendingText::start);
         session_log::record(
             "lesson",
             &format!(
-                "screen: page {page_ms} ms ({} items{}), youtube {is_youtube}, playing {:?}, paused {}, transcript {} lines, capture {} ms, text {} ms ({} chars)",
+                "screen: page {page_ms} ms ({} items{}), youtube {is_youtube}, playing {:?}, model's k {own:?}, pause {step:?}, transcript {} lines, capture {} ms",
                 page.items.len(),
                 if page.is_partial { ", partial" } else { "" },
                 player.is_playing,
-                paused_at.is_some(),
                 player.transcript.len(),
                 capture_ms - page_ms,
-                started.elapsed().as_millis() - capture_ms,
-                screen_text.as_ref().map_or(0, |text| text.chars().count()),
             ),
         );
-        let context = screen_context(&page, &player, is_youtube, screen_text);
-        Screen { context, video: player.player.map(rect_of), jpeg, paused_at }
+        let context = screen_context(&page, &player, is_youtube, None);
+        (Screen { context, video: player.player.map(rect_of), jpeg, paused_at }, text)
     }
 
     /// Sends `k`, YouTube's play/pause key, the way a `press` line does. True when it went.
     fn press_k(&self, turn: u64, capturer: &mut Option<ScreenCapturer>) -> bool {
         let mut log = CallLog::default();
+        // This app's own press is not one the model made, so it is not recorded as one.
+        self.is_pressing_own_k.set(true);
         self.run_line("press k", turn, &mut log, capturer);
+        self.is_pressing_own_k.set(false);
         !log.has_failed()
+    }
+
+    /// The YouTube player on the front page, read again: only when the page is still the one
+    /// in `process_id` at exactly `address`.
+    fn player_on(&self, process_id: i32, address: &str) -> Option<PlayerState> {
+        let page = osd_inspect::macos::read_front_page(RESUME_READ_BUDGET).ok()?;
+        let is_same = page.process_id == process_id && page.address.as_deref() == Some(address);
+        is_same.then(|| video::read_player(&page.items, page.window_frame))
+    }
+
+    /// Whether the front page's YouTube player is playing, read just before the model's own
+    /// `k`; `None` when it is not a YouTube video, cannot be read, or this app presses the key.
+    pub(super) fn player_before_model_k(&self) -> Option<bool> {
+        if self.is_pressing_own_k.get()
+            || self.shared.is_asleep.load(Ordering::SeqCst)
+            || protected_frontmost_app().is_some()
+        {
+            return None;
+        }
+        let page = osd_inspect::macos::read_front_page(BEFORE_K_READ_BUDGET).ok()?;
+        let is_youtube = page.address.as_deref().is_some_and(video::is_youtube_video);
+        if !is_youtube {
+            return None;
+        }
+        video::read_player(&page.items, page.window_frame).is_playing
     }
 
     /// A picture of `area` (screen points), at most [`FRAME_WIDTH`] pixels wide.
@@ -1438,6 +1814,154 @@ mod tests {
             step_drawing(&outcome("The board is not open: call `open` with a title first.", None)),
             StepDrawing::Failed
         );
+    }
+
+    #[test]
+    fn the_frame_text_gets_what_is_left_of_the_screen_budget_within_bounds() {
+        assert_eq!(text_wait(Duration::ZERO), MAX_TEXT_WAIT, "never more than the most");
+        assert_eq!(text_wait(Duration::from_millis(250)), MAX_TEXT_WAIT);
+        assert_eq!(text_wait(Duration::from_millis(1000)), Duration::from_millis(1000));
+        assert_eq!(text_wait(Duration::from_millis(1600)), Duration::from_millis(400));
+        assert_eq!(text_wait(Duration::from_millis(1800)), MIN_TEXT_WAIT, "a warm read still fits");
+        assert_eq!(text_wait(Duration::from_secs(30)), MIN_TEXT_WAIT, "a slow page read");
+        // The live case: a page read of about 0.1 s and a capture of 0.15 s leave 1.5 s at most,
+        // so a reader compiling its model (25 s) never holds the lesson.
+        assert!(Duration::from_millis(250) + text_wait(Duration::from_millis(250)) <= SCREEN_READ_BUDGET);
+        assert!(MIN_TEXT_WAIT < MAX_TEXT_WAIT && MAX_TEXT_WAIT <= SCREEN_READ_BUDGET);
+    }
+
+    fn command(line: &str) -> Command {
+        osd_command::parse_line(line).expect("a command")
+    }
+
+    #[test]
+    fn only_a_plain_k_an_odd_number_of_times_toggles_the_player() {
+        assert!(presses_play_pause(&command("press k")));
+        assert!(presses_play_pause(&command("press K")), "keys are stored in lower case");
+        for line in ["press cmd+k", "press shift+k", "press j", "press space", "text k", "click 10,10"] {
+            assert!(!presses_play_pause(&command(line)), "{line}");
+        }
+        assert!(presses_play_pause(&command("press k j")));
+        assert!(!presses_play_pause(&command("press k k")), "pressed twice: as it was");
+        assert!(!presses_play_pause(&command("press k x2")));
+        assert!(presses_play_pause(&command("press k x3")));
+    }
+
+    fn press_at(turn: u64, at: Instant, was_playing: Option<bool>) -> KeyPress {
+        KeyPress { turn, at, was_playing }
+    }
+
+    #[test]
+    fn the_model_s_own_k_counts_only_in_the_same_turn_and_only_just_now() {
+        let now = Instant::now();
+        let press = |turn, ago: Duration, was_playing| {
+            Some(press_at(turn, now.checked_sub(ago).unwrap_or(now), was_playing))
+        };
+        let recent = Duration::from_millis(100);
+        assert_eq!(own_press(press(7, recent, Some(true)), 7, now), OwnPress::PausedIt);
+        assert_eq!(own_press(press(7, OWN_PAUSE_WINDOW, Some(true)), 7, now), OwnPress::PausedIt);
+        // Paused or unreadable before: the press may have started the video.
+        assert_eq!(own_press(press(7, recent, Some(false)), 7, now), OwnPress::Unsure);
+        assert_eq!(own_press(press(7, recent, None), 7, now), OwnPress::Unsure);
+        let too_old = OWN_PAUSE_WINDOW + Duration::from_secs(1);
+        assert_eq!(own_press(press(7, too_old, Some(true)), 7, now), OwnPress::Absent, "too long ago");
+        assert_eq!(own_press(press(6, recent, Some(true)), 7, now), OwnPress::Absent, "an earlier turn");
+        assert_eq!(own_press(None, 7, now), OwnPress::Absent);
+        // A press stamped after `now` (another thread's clock read) still counts.
+        let later = Some(press_at(7, now + Duration::from_millis(5), Some(true)));
+        assert_eq!(own_press(later, 7, now), OwnPress::PausedIt);
+    }
+
+    #[test]
+    fn a_second_k_in_the_same_turn_undoes_the_first() {
+        let now = Instant::now();
+        let first = press_at(3, now, Some(true));
+        assert_eq!(after_k_press(None, first), Some(first));
+        let second = press_at(3, now + Duration::from_millis(300), Some(false));
+        assert_eq!(after_k_press(Some(first), second), None, "pressed twice: as it was");
+        // A third press counts again, from the state read just before it.
+        let third = press_at(3, now + Duration::from_millis(600), Some(true));
+        assert_eq!(after_k_press(None, third), Some(third));
+        // A press from an earlier turn is replaced, not undone.
+        let next_turn = press_at(4, now, Some(true));
+        assert_eq!(after_k_press(Some(first), next_turn), Some(next_turn));
+    }
+
+    #[test]
+    fn a_k_the_model_pressed_on_a_playing_video_is_the_pause_and_is_not_pressed_again() {
+        // The live case: the model pressed `k` on a playing video, then `explain` read the
+        // player as still playing (its label lags).
+        assert_eq!(pause_step(true, Some(true), None, OwnPress::PausedIt), PauseStep::TakeOwnPause);
+        assert_eq!(
+            pause_step(true, Some(false), Some("AXWebArea"), OwnPress::PausedIt),
+            PauseStep::TakeOwnPause
+        );
+        assert_eq!(pause_step(true, None, None, OwnPress::PausedIt), PauseStep::TakeOwnPause);
+        // A press that may have started the video is checked again before anything is said.
+        assert_eq!(pause_step(true, Some(true), None, OwnPress::Unsure), PauseStep::Recheck);
+        assert_eq!(pause_step(true, Some(false), None, OwnPress::Unsure), PauseStep::Recheck);
+        // A `k` typed into a field paused nothing, and none is pressed there.
+        for own in [OwnPress::PausedIt, OwnPress::Unsure] {
+            assert_eq!(pause_step(true, Some(true), Some("AXSearchField"), own), PauseStep::Leave);
+        }
+        // Without a press of its own (also after a recheck), the player state decides.
+        assert_eq!(pause_step(true, Some(true), None, OwnPress::Absent), PauseStep::Press);
+        assert_eq!(pause_step(true, Some(false), None, OwnPress::Absent), PauseStep::Leave);
+        assert_eq!(pause_step(true, None, None, OwnPress::Absent), PauseStep::Leave);
+        assert_eq!(pause_step(true, Some(true), Some("AXTextField"), OwnPress::Absent), PauseStep::Leave);
+        // Not a video (or, after a recheck, no longer the same page): nothing.
+        for own in [OwnPress::PausedIt, OwnPress::Unsure, OwnPress::Absent] {
+            assert_eq!(pause_step(false, Some(true), None, own), PauseStep::Leave);
+        }
+    }
+
+    #[test]
+    fn a_recheck_waits_out_what_is_left_of_the_label_lag() {
+        assert_eq!(recheck_wait(Duration::ZERO), RECHECK_AFTER);
+        assert_eq!(recheck_wait(Duration::from_millis(150)), Duration::from_millis(250));
+        assert_eq!(recheck_wait(RECHECK_AFTER), Duration::ZERO);
+        assert_eq!(recheck_wait(Duration::from_secs(5)), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_held_reader_blocks_until_its_job_runs_past_its_limit() {
+        let now = Instant::now();
+        let held = |job: ReaderJob, ago: Duration| {
+            Some(ReaderUse { job, since: now.checked_sub(ago).unwrap_or(now), token: 1 })
+        };
+        assert_eq!(blocking_job(None, now), None);
+        assert_eq!(
+            blocking_job(held(ReaderJob::WarmingUp, Duration::from_secs(10)), now),
+            Some(ReaderJob::WarmingUp)
+        );
+        assert_eq!(
+            blocking_job(held(ReaderJob::Reading, Duration::from_secs(1)), now),
+            Some(ReaderJob::Reading)
+        );
+        // A read hung past its limit no longer holds lessons up; a compile gets longer.
+        let past_read = ReaderJob::Reading.limit() + Duration::from_secs(1);
+        assert_eq!(blocking_job(held(ReaderJob::Reading, past_read), now), None);
+        assert_eq!(blocking_job(held(ReaderJob::WarmingUp, past_read), now), Some(ReaderJob::WarmingUp));
+        let past_warm_up = ReaderJob::WarmingUp.limit() + Duration::from_secs(1);
+        assert_eq!(blocking_job(held(ReaderJob::WarmingUp, past_warm_up), now), None);
+        assert!(ReaderJob::Reading.limit() < ReaderJob::WarmingUp.limit());
+    }
+
+    #[test]
+    fn a_reader_claim_is_freed_when_dropped_but_never_frees_a_later_claim() {
+        // The only test that touches the process-wide reader.
+        let claim = ReaderClaim::take(ReaderJob::Reading).expect("a free reader");
+        assert!(matches!(ReaderClaim::take(ReaderJob::Reading), Err(ReaderJob::Reading)));
+        assert!(matches!(ReaderClaim::take(ReaderJob::WarmingUp), Err(ReaderJob::Reading)));
+        drop(claim);
+        let warm_up = ReaderClaim::take(ReaderJob::WarmingUp).expect("freed");
+        assert!(matches!(ReaderClaim::take(ReaderJob::Reading), Err(ReaderJob::WarmingUp)));
+        // A stale claim that drops late leaves the newer holder in place.
+        let stale = ReaderClaim(0);
+        drop(stale);
+        assert!(matches!(ReaderClaim::take(ReaderJob::Reading), Err(ReaderJob::WarmingUp)));
+        drop(warm_up);
+        assert!(ReaderClaim::take(ReaderJob::Reading).is_ok());
     }
 
     #[test]
