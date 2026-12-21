@@ -42,6 +42,10 @@ terminal happens to have.
   capture or the model's instructions, say what you tried in a live session.
 - Add a line under **Unreleased** in [`CHANGELOG.md`](CHANGELOG.md) for anything a user
   would notice, with the pull request number.
+- **No AI co-authors.** You answer for what you submit, so commits must not name Claude or
+  another AI tool as author or co-author (for example a `Co-authored-by: Claude …` line).
+  A check rejects pull requests whose commits do; remove the lines with `git rebase -i`
+  and push again.
 
 ## Provenance
 
