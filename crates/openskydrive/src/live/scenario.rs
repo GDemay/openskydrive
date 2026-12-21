@@ -67,6 +67,10 @@ impl Harness {
         let shared = Arc::new(Shared {
             has_person_typed: AtomicBool::new(false),
             is_executing: AtomicBool::new(false),
+            last_chess_call: AtomicU64::new(NO_CHESS_CALL),
+            chess_nudges: AtomicU32::new(0),
+            chess_turn: AtomicU64::new(0),
+            is_chess_stopped: AtomicBool::new(false),
             is_watch_queued: AtomicBool::new(false),
             is_held: AtomicBool::new(false),
             is_reply_expected: AtomicBool::new(false),
@@ -82,6 +86,7 @@ impl Harness {
             started: std::time::Instant::now(),
             is_menu_open: AtomicBool::new(false),
             menu_seen: AtomicU64::new(0),
+            reply_mode: osd_engine::reply_mode::SharedReplyMode::default(),
         });
         let (work, work_queue) = mpsc::channel();
         let (signals, signal_queue) = mpsc::channel();
@@ -108,6 +113,7 @@ impl Harness {
             has_started: false,
             is_reply_active: false,
             is_reply_interrupted: false,
+            captions: None,
             meter: Arc::default(),
         };
         std::thread::spawn(move || {

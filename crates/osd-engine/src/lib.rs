@@ -11,6 +11,7 @@ pub mod line_stream;
 pub mod locate;
 pub mod protocol;
 pub mod realtime;
+pub mod reply_mode;
 pub mod session;
 pub mod task;
 pub mod task_desk;
