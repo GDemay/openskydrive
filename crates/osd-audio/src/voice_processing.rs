@@ -50,10 +50,12 @@ impl Drop for VoiceIo {
     }
 }
 
-/// One started engine and the flag that ends its speaker feeder. Stops when dropped.
+/// One started engine, the flag that ends its speaker feeder and the feeder thread itself.
+/// Stops when dropped.
 struct Engine {
     engine: Retained<AVAudioEngine>,
     is_alive: Arc<AtomicBool>,
+    feeder: Option<std::thread::JoinHandle<()>>,
 }
 // SAFETY: the engine is only ever used by one thread at a time: it sits behind the mutex in
 // `VoiceIo`, and `AVAudioEngine`'s start, stop and state calls may be made from any thread.
@@ -68,13 +70,21 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.is_alive.store(false, Ordering::SeqCst);
-        // SAFETY: plain calls on the engine this value owns; removing a tap and stopping are
-        // valid in any state.
+        stop_feeder(&self.is_alive, &mut self.feeder);
+        // SAFETY: plain calls on the engine this value owns; the feeder thread has already
+        // stopped scheduling buffers, and removing a tap and stopping are valid in any state.
         unsafe {
             self.engine.inputNode().removeTapOnBus(0);
             self.engine.stop();
         }
+    }
+}
+
+/// Tells the speaker feeder to stop and waits for it to finish any in-flight buffer call.
+fn stop_feeder(is_alive: &AtomicBool, feeder: &mut Option<std::thread::JoinHandle<()>>) {
+    is_alive.store(false, Ordering::SeqCst);
+    if let Some(handle) = feeder.take() {
+        let _ = handle.join();
     }
 }
 
@@ -250,8 +260,8 @@ fn start_engine(rate: u32, on_microphone: OnMicrophone, playback: &Playback) -> 
         player.play();
 
         let is_alive = Arc::new(AtomicBool::new(true));
-        spawn_feeder(Feeder { player, format }, playback.clone(), rate, Arc::clone(&is_alive));
-        Ok(Engine { engine, is_alive })
+        let feeder = spawn_feeder(Feeder { player, format }, playback.clone(), rate, Arc::clone(&is_alive));
+        Ok(Engine { engine, is_alive, feeder: Some(feeder) })
     }
 }
 
@@ -273,7 +283,12 @@ fn first_channel(buffer: &AVAudioPCMBuffer) -> Vec<f32> {
 
 /// Keeps a few short pieces of audio queued on the player, taken from `playback`. Silence is
 /// queued when there is no speech, so the speaker and the echo canceller never stop.
-fn spawn_feeder(feeder: Feeder, playback: Playback, rate: u32, is_running: Arc<AtomicBool>) {
+fn spawn_feeder(
+    feeder: Feeder,
+    playback: Playback,
+    rate: u32,
+    is_running: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
     let frames = (f64::from(rate) * CHUNK.as_secs_f64()) as usize;
     let queued = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
@@ -301,7 +316,7 @@ fn spawn_feeder(feeder: Feeder, playback: Playback, rate: u32, is_running: Arc<A
                 feeder.player.scheduleBuffer_completionHandler(&buffer, RcBlock::as_ptr(&finished));
             }
         }
-    });
+    })
 }
 
 /// A mono float buffer holding `samples`.
@@ -324,4 +339,52 @@ pub(crate) fn pcm_buffer(format: &AVAudioFormat, samples: &[f32]) -> Option<Reta
 
 fn system_error(step: &str, error: &objc2_foundation::NSError) -> AudioError {
     AudioError::Device(format!("{step} failed: {} (code {})", error.localizedDescription(), error.code()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_feeder_waits_for_in_flight_iteration_before_teardown() {
+        let is_alive = Arc::new(AtomicBool::new(true));
+        let teardown_started = Arc::new(AtomicBool::new(false));
+        let finished_before_teardown = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let mut feeder = Some(std::thread::spawn({
+            let is_alive = Arc::clone(&is_alive);
+            let teardown_started = Arc::clone(&teardown_started);
+            let finished_before_teardown = Arc::clone(&finished_before_teardown);
+            move || {
+                while is_alive.load(Ordering::SeqCst) {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    finished_before_teardown
+                        .store(!teardown_started.load(Ordering::SeqCst), Ordering::SeqCst);
+                }
+            }
+        }));
+
+        entered_rx.recv().expect("feeder entered loop");
+        let releaser = std::thread::spawn({
+            let is_alive = Arc::clone(&is_alive);
+            move || {
+                while is_alive.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(Duration::from_millis(15));
+                let _ = release_tx.send(());
+            }
+        });
+
+        stop_feeder(&is_alive, &mut feeder);
+        teardown_started.store(true, Ordering::SeqCst);
+        releaser.join().expect("releaser joined");
+
+        assert!(!is_alive.load(Ordering::SeqCst));
+        assert!(feeder.is_none());
+        assert!(finished_before_teardown.load(Ordering::SeqCst));
+    }
 }
