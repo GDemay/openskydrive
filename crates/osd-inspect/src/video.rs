@@ -22,6 +22,9 @@ pub struct PageItem {
     pub max_value: Option<String>,
     /// Where it is on the screen, in points; read for sliders only.
     pub frame: Option<Frame>,
+    /// Its page element id (`AXDOMIdentifier`); read for buttons, and kept for a `Group`
+    /// item only when [`is_ad_mark`] holds for it.
+    pub dom_id: Option<String>,
 }
 
 /// The frontmost window and what was collected from its page.
@@ -351,6 +354,121 @@ pub fn transcript_around(
     chosen.iter().map(|line| format!("[{}] {}", clock(line.time_s), line.text)).collect::<Vec<_>>().join("\n")
 }
 
+/// What the player shows of an ad.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdState {
+    /// True when an ad plays in the player instead of the video.
+    pub is_playing: bool,
+    /// True when the ad shows a button that skips it.
+    pub has_skip_button: bool,
+}
+
+/// Element id parts YouTube gives its ad interface: the ad module, its badge and text, the
+/// skip button and its countdown, the advertiser link. Matched at the start of the id (ids
+/// carry a `:N` suffix), except the `ytp-ad`/`ad-showing` class-style names, matched anywhere.
+const AD_ID_PREFIXES: [&str; 7] = [
+    "ad-text",
+    "ad-badge",
+    "simple-ad-badge",
+    "skip-button",
+    "preskip-component",
+    "visit-advertiser",
+    "ad-preview",
+];
+const AD_ID_PARTS: [&str; 2] = ["ytp-ad", "ad-showing"];
+
+/// The longest label read as ad interface: badges and buttons are a few words, while a title
+/// or a transcript line that merely mentions an ad is longer.
+const MAX_AD_LABEL_CHARS: usize = 24;
+
+/// True when the element id `id` belongs to YouTube's ad interface.
+pub fn is_ad_mark(id: &str) -> bool {
+    let id = id.trim().to_ascii_lowercase();
+    AD_ID_PREFIXES.iter().any(|prefix| id.starts_with(prefix))
+        || AD_ID_PARTS.iter().any(|part| id.contains(part))
+}
+
+/// True when `label` is a skip button's whole label: `Skip`, `Skip ad`, `Skip ads`.
+fn is_skip_label(label: &str) -> bool {
+    matches!(label, "skip" | "skip ad" | "skip ads" | "skip ad(s)")
+}
+
+/// True when `label` alone shows that an ad plays: the `Ad` badge, `Ad · 0:15`, `Ad 1 of 2`,
+/// `Visit advertiser`.
+fn is_strong_ad_label(label: &str) -> bool {
+    if label == "ad" || label == "visit advertiser" || label == "video will play after ad" {
+        return true;
+    }
+    if let Some(rest) = label.strip_prefix("ad ") {
+        let rest = rest.trim_start();
+        if rest.starts_with('·') || rest.starts_with('•') {
+            return true;
+        }
+        // `Ad 1 of 2`, with nothing after it but a separator and a clock.
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        if let [first, "of", second, after @ ..] = words.as_slice() {
+            let is_count = |word: &str| !word.is_empty() && word.chars().all(|c| c.is_ascii_digit());
+            let is_tail = |word: &&str| {
+                let word = word.trim_matches(['·', '•']);
+                word.is_empty() || parse_clock(word).is_some()
+            };
+            return is_count(first)
+                && is_count(second.trim_end_matches(['·', '•']))
+                && after.iter().all(is_tail);
+        }
+    }
+    false
+}
+
+/// True when `label` is `Sponsored`, which also marks ad cards in the page's lists.
+fn is_sponsored_label(label: &str) -> bool {
+    label == "sponsored" || label.starts_with("sponsored ·") || label.starts_with("sponsored •")
+}
+
+/// Reads from the collected `items` whether an ad plays in the player and whether it can be
+/// skipped. Only whole, short labels count, so a title such as `Adobe tips` or a transcript
+/// line that mentions an ad does not. `Sponsored` and `My Ad Center` each also show beside
+/// ads outside the player, so they count only together.
+pub fn read_ad(items: &[PageItem]) -> AdState {
+    let mut has_skip_button = false;
+    let mut has_strong_sign = false;
+    let mut has_sponsored = false;
+    let mut has_ad_center = false;
+    for item in items {
+        if let Some(id) = item.dom_id.as_deref().filter(|id| is_ad_mark(id)) {
+            has_strong_sign = true;
+            if item.role == "Button" && id.trim().to_ascii_lowercase().starts_with("skip-button") {
+                has_skip_button = true;
+            }
+        }
+        if !matches!(item.role.as_str(), "Button" | "StaticText") {
+            continue;
+        }
+        let Some(label) = item.title.as_deref().or(item.value.as_deref()) else { continue };
+        let label = label.trim();
+        if label.chars().count() > MAX_AD_LABEL_CHARS {
+            continue;
+        }
+        let label = label.to_lowercase();
+        if is_skip_label(&label) {
+            has_skip_button = true;
+        } else if is_strong_ad_label(&label) {
+            has_strong_sign = true;
+        } else if is_sponsored_label(&label) {
+            has_sponsored = true;
+        } else if label == "my ad center" {
+            has_ad_center = true;
+        }
+    }
+    let is_playing = has_skip_button || has_strong_sign || (has_sponsored && has_ad_center);
+    AdState { is_playing, has_skip_button }
+}
+
+/// True when an ad plays in the player instead of the video, from the collected `items`.
+pub fn is_ad_playing(items: &[PageItem]) -> bool {
+    read_ad(items).is_playing
+}
+
 fn clock(seconds: f64) -> String {
     let total = seconds.max(0.0) as u64;
     let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
@@ -381,6 +499,7 @@ mod tests {
             value_text: words.map(str::to_owned),
             max_value: Some(max.to_owned()),
             frame: Some(bar),
+            ..PageItem::default()
         }
     }
 
@@ -742,5 +861,89 @@ mod tests {
     fn skipped_sections_are_the_long_lists() {
         assert!(is_skipped_section("comments") && is_skipped_section("related"));
         assert!(!is_skipped_section("player") && !is_skipped_section("panels") && !is_skipped_section(""));
+    }
+    fn marked(role: &str, id: &str) -> PageItem {
+        PageItem { role: role.to_owned(), dom_id: Some(id.to_owned()), ..PageItem::default() }
+    }
+
+    /// A video page without an ad: its title, a description and transcript lines that
+    /// mention ads, a lone `Sponsored` card and ids that only look like ad ones.
+    fn page_without_ad() -> Vec<PageItem> {
+        vec![
+            button("Pause (k)"),
+            button("Skip navigation"),
+            button("Ads and promotions"),
+            button("Skip intro and go to the main part"),
+            text("Adobe Illustrator in 10 minutes"),
+            text("Why this ad worked so well for the brand"),
+            text("Adding numbers"),
+            text("Advertising 101"),
+            text("Ad 3 of 10 ideas"),
+            text("Sponsored"),
+            marked("Group", "ad-free-banner"),
+            marked("Button", "add-to-playlist"),
+        ]
+    }
+
+    #[test]
+    fn ad_interface_labels_show_an_ad() {
+        for label in
+            ["Ad", "Ad · 0:15", "Ad • 0:15", "Ad 1 of 2", "Ad 1 of 2 · 0:07", "Visit advertiser", " AD "]
+        {
+            let items = vec![button("Pause (k)"), text(label)];
+            assert!(is_ad_playing(&items), "{label}");
+            assert!(!read_ad(&items).has_skip_button, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_skip_button_shows_an_ad_that_can_be_skipped() {
+        for label in ["Skip", "Skip ad", "Skip Ad", "Skip ads", "SKIP ADS"] {
+            let ad = read_ad(&[button("Pause (k)"), button(label)]);
+            assert_eq!(ad, AdState { is_playing: true, has_skip_button: true }, "{label}");
+        }
+        // The button's words may be a text inside it.
+        assert!(read_ad(&[text("Skip")]).has_skip_button);
+    }
+
+    #[test]
+    fn ad_element_ids_show_an_ad() {
+        assert_eq!(
+            read_ad(&[marked("Group", "ytp-ad-module")]),
+            AdState { is_playing: true, has_skip_button: false }
+        );
+        assert_eq!(
+            read_ad(&[marked("Button", "skip-button:6")]),
+            AdState { is_playing: true, has_skip_button: true }
+        );
+        for id in ["ad-text:5", "simple-ad-badge:3", "movie_player ad-showing", "preskip-component:4"] {
+            assert!(is_ad_mark(id), "{id}");
+        }
+        for id in ["", "player", "add-to-playlist", "ad-free-banner", "masthead-ad-x", "badge"] {
+            assert!(!is_ad_mark(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn titles_and_transcript_lines_that_mention_ads_are_not_an_ad() {
+        let items = page_without_ad();
+        assert_eq!(read_ad(&items), AdState::default());
+        assert!(!is_ad_playing(&[]));
+        // Long words that only start like ad interface.
+        for label in [
+            "Ad astra per aspera, a long talk",
+            "Skip to the good part of this video",
+            "Visit advertiser pages to learn more",
+            "Ad 1 of 2 parts on taxes",
+        ] {
+            assert!(!is_ad_playing(&[text(label)]), "{label}");
+        }
+    }
+
+    #[test]
+    fn sponsored_or_the_ad_center_alone_is_not_an_ad_but_both_are() {
+        assert!(!is_ad_playing(&[text("Sponsored")]));
+        assert!(!is_ad_playing(&[button("My Ad Center")]));
+        assert!(is_ad_playing(&[text("Sponsored · 1 of 2"), button("My Ad Center")]));
     }
 }

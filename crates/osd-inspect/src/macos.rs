@@ -452,10 +452,13 @@ pub fn read_front_page(budget: Duration) -> Result<crate::video::FrontPage, Insp
                 value_text: text_attribute(&element, "AXValueDescription"),
                 max_value: text_attribute(&element, "AXMaxValue"),
                 frame: frame(&element),
+                dom_id: None,
             }),
+            // The id tells YouTube's skip button from any other.
             "AXButton" => page.items.push(crate::video::PageItem {
                 role: "Button".to_owned(),
                 title: named(&element),
+                dom_id: text_attribute(&element, "AXDOMIdentifier").filter(|id| !id.is_empty()),
                 ..crate::video::PageItem::default()
             }),
             "AXStaticText" => page.items.push(crate::video::PageItem {
@@ -469,6 +472,15 @@ pub fn read_front_page(budget: Duration) -> Result<crate::video::FrontPage, Insp
                 let id = text_attribute(&element, "AXDOMIdentifier").unwrap_or_default();
                 if crate::video::is_skipped_section(&id) {
                     continue;
+                }
+                // Only ad interface sections are kept: the id is already read, so this costs
+                // nothing, and other groups would only crowd the items.
+                if crate::video::is_ad_mark(&id) {
+                    page.items.push(crate::video::PageItem {
+                        role: "Group".to_owned(),
+                        dom_id: Some(id),
+                        ..crate::video::PageItem::default()
+                    });
                 }
             }
             _ => {}
