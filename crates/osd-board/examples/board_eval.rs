@@ -1,0 +1,494 @@
+//! Measures the board: how often a model's Mermaid diagrams render the first time, and how
+//! soon the first stroke is painted. The board's window is kept far off every screen, so
+//! nothing appears while it runs.
+//!
+//! Usage: `cargo run -p osd-board --example board_eval -- [--offline] [--out FILE] [--shots DIR]`.
+//! Without `--offline` it asks the text model (`OSD_EVAL_MODEL`, default the locator's) to write
+//! 30 diagrams, which spends tokens; the key comes from `OPENAI_API_KEY` or the keychain item
+//! the app uses, and is never printed. `--offline` renders hand-written diagrams instead.
+
+use objc2::MainThreadMarker;
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+use osd_board::page::BlockOutcome;
+use osd_board::{Block, BoardCall, BoardHandle, Placement};
+use serde_json::{Value, json};
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// The API key. No `Debug`, so it cannot end up in a message by accident.
+struct ApiKey(String);
+
+impl ApiKey {
+    fn new(text: &str) -> Self {
+        Self(text.trim().to_owned())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+const ENDPOINT: &str = "https://api.openai.com/v1/responses";
+const KEYCHAIN_SERVICE: &str = "com.aiagent.apikey.openai";
+const KEYCHAIN_ACCOUNT: &str = "default";
+const DEFAULT_MODEL: &str = "gpt-6-luna";
+const CALL_WAIT: Duration = Duration::from_secs(3);
+/// How many diagrams are asked for at once.
+const PARALLEL: usize = 6;
+
+/// The concepts and the diagram kind each is asked for.
+const CONCEPTS: [(&str, &str); 30] = [
+    ("how an HTTP request is handled by a web server with a cache", "flowchart"),
+    ("the steps of compiling a C program", "flowchart"),
+    ("binary search on a sorted array", "flowchart"),
+    ("how a git merge with conflicts is resolved", "flowchart"),
+    ("the CI/CD pipeline from commit to production", "flowchart"),
+    ("how DNS resolves a domain name", "flowchart"),
+    ("the TCP three-way handshake", "sequence"),
+    ("OAuth 2 authorization code flow", "sequence"),
+    ("a client calling a REST API that queries a database", "sequence"),
+    ("TLS handshake", "sequence"),
+    ("publish/subscribe messaging with a broker", "sequence"),
+    ("the lifecycle of an operating system process", "state"),
+    ("a traffic light controller", "state"),
+    ("an order in an online shop from cart to delivery", "state"),
+    ("a TCP connection's states", "state"),
+    ("the classes of a simple library management system", "class"),
+    ("the observer design pattern", "class"),
+    ("shapes with inheritance and polymorphism", "class"),
+    ("the model-view-controller pattern", "class"),
+    ("a blog with users, posts and comments", "ER"),
+    ("a school with students, courses and enrolments", "ER"),
+    ("an e-commerce database with customers, orders and products", "ER"),
+    ("a hospital with doctors, patients and appointments", "ER"),
+    ("the main areas of machine learning", "mindmap"),
+    ("what makes up a computer", "mindmap"),
+    ("the parts of a web application", "mindmap"),
+    ("the topics of cloud computing", "mindmap"),
+    ("the history of programming languages", "timeline"),
+    ("the evolution of the web", "timeline"),
+    ("the history of artificial intelligence", "timeline"),
+];
+
+/// Diagrams written by hand, for a check that needs no network.
+const OFFLINE: [(&str, &str); 8] = [
+    (
+        "TCP handshake",
+        "sequenceDiagram\n  participant C as Client\n  participant S as Server\n  C->>S: SYN\n  S-->>C: SYN-ACK\n  C->>S: ACK",
+    ),
+    (
+        "Request handling",
+        "flowchart LR\n  A[\"Request\"] --> B{\"In cache?\"}\n  B -->|yes| C[\"Serve copy\"]\n  B -->|no| D[\"Ask origin\"] --> E[\"Store\"] --> C",
+    ),
+    (
+        "Process states",
+        "stateDiagram-v2\n  [*] --> Ready\n  Ready --> Running: scheduled\n  Running --> Waiting: I/O\n  Waiting --> Ready: done\n  Running --> [*]: exit",
+    ),
+    (
+        "Shapes",
+        "classDiagram\n  class Shape {\n    +area() float\n  }\n  Shape <|-- Circle\n  Shape <|-- Square\n  class Circle {\n    +radius float\n  }",
+    ),
+    (
+        "Blog",
+        "erDiagram\n  USER ||--o{ POST : writes\n  POST ||--o{ COMMENT : has\n  USER ||--o{ COMMENT : writes",
+    ),
+    (
+        "Machine learning",
+        "mindmap\n  root((ML))\n    Supervised\n      Regression\n      Classification\n    Unsupervised\n      Clustering\n    Reinforcement",
+    ),
+    ("The web", "timeline\n  title The web\n  1991 : First website\n  2004 : Web 2.0\n  2015 : HTTP/2"),
+    ("Broken on purpose", "flowchart LR\n  A[Start --> B("),
+];
+
+struct Options {
+    is_offline: bool,
+    out: PathBuf,
+    shots: Option<PathBuf>,
+}
+
+fn main() {
+    let mut arguments = std::env::args().skip(1);
+    let mut options = Options { is_offline: false, out: PathBuf::from("board-eval.txt"), shots: None };
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--offline" => options.is_offline = true,
+            "--out" => options.out = arguments.next().map(PathBuf::from).unwrap_or(options.out),
+            "--shots" => options.shots = arguments.next().map(PathBuf::from),
+            other => {
+                eprintln!("unknown argument {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let Some(mtm) = MainThreadMarker::new() else {
+        eprintln!("must start on the main thread");
+        std::process::exit(1);
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let Some(board) = osd_board::install(mtm, Placement::Offscreen) else {
+        eprintln!("no screen, or the board page was not found");
+        std::process::exit(1);
+    };
+    std::thread::spawn(move || {
+        let code = match run(board, &options) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("board_eval: {error}");
+                1
+            }
+        };
+        std::process::exit(code);
+    });
+    app.run();
+}
+
+fn run(board: BoardHandle, options: &Options) -> Result<(), String> {
+    let loading = Instant::now();
+    while !board.is_ready() {
+        if loading.elapsed() > Duration::from_secs(20) {
+            return Err("the board page did not load in 20 s".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let load_ms = loading.elapsed().as_secs_f64() * 1000.0;
+    let report = if options.is_offline { offline(board, options)? } else { live(board, options)? };
+    let report = format!("Page load to ready: {load_ms:.0} ms\n{report}");
+    std::fs::write(&options.out, &report).map_err(|error| format!("could not write the report: {error}"))?;
+    eprintln!("{report}");
+    Ok(())
+}
+
+/// One diagram's run on the board.
+struct Trial {
+    title: String,
+    kind: String,
+    code: String,
+    first: Result<(), String>,
+    /// After a refusal: whether the model's fix drew, or how it fell back.
+    retry: Option<Result<(), String>>,
+    first_stroke_ms: Option<f64>,
+    round_trip_ms: f64,
+}
+
+fn offline(board: BoardHandle, options: &Options) -> Result<String, String> {
+    let mut trials = Vec::new();
+    for (index, (title, code)) in OFFLINE.iter().enumerate() {
+        let mut trial = draw(board, title, "hand-written", code);
+        if trial.first.is_err() {
+            // The second try of the same code shows the fallback list.
+            trial.retry = Some(add(board, code).0);
+        }
+        if let Some(folder) = &options.shots {
+            shoot(board, folder, index, title);
+        }
+        trials.push(trial);
+    }
+    shoot_mixed(board, options);
+    Ok(summary("HAND-WRITTEN diagrams (offline check, no model involved)", &trials))
+}
+
+fn live(board: BoardHandle, options: &Options) -> Result<String, String> {
+    let key = api_key()?;
+    let model = std::env::var("OSD_EVAL_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_owned());
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(90)))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let started = Instant::now();
+    let mut answers: Vec<Result<String, String>> = Vec::new();
+    for chunk in CONCEPTS.chunks(PARALLEL) {
+        let results: Vec<Result<String, String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|(concept, kind)| {
+                    let (agent, key, model) = (&agent, &key, &model);
+                    scope.spawn(move || ask(agent, key, model, &first_prompt(concept, kind)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap_or_else(|_| Err("thread failed".to_owned())))
+                .collect()
+        });
+        answers.extend(results);
+    }
+    let generation_s = started.elapsed().as_secs_f64();
+    let mut trials = Vec::new();
+    for (index, ((concept, kind), answer)) in CONCEPTS.iter().zip(answers).enumerate() {
+        let answer = answer.unwrap_or_else(|error| format!("(no answer: {error})"));
+        let code = match diagram_code(&answer) {
+            Ok(code) => code,
+            Err(error) => {
+                // In a session the model gets this reason as the call's result and tries again.
+                let prompt = format!(
+                    "{}\n\nYou answered:\n{answer}\nThe result was: {error}\nWrite the arguments again. Answer with the JSON arguments only.",
+                    first_prompt(concept, kind)
+                );
+                let retry = ask(&agent, &key, &model, &prompt)
+                    .and_then(|text| diagram_code(&text))
+                    .and_then(|fixed| add(board, &fixed).0);
+                trials.push(Trial {
+                    title: (*concept).to_owned(),
+                    kind: (*kind).to_owned(),
+                    code: format!("(unusable answer)\n{answer}"),
+                    first: Err(format!("no usable call: {error}")),
+                    retry: Some(retry),
+                    first_stroke_ms: None,
+                    round_trip_ms: 0.0,
+                });
+                continue;
+            }
+        };
+        let mut trial = draw(board, concept, kind, &code);
+        if let Err(result) = &trial.first {
+            // As in a session: the model gets the result and sends its fix once.
+            let prompt = retry_prompt(concept, kind, &code, result);
+            trial.retry = Some(
+                ask(&agent, &key, &model, &prompt)
+                    .and_then(|text| diagram_code(&text))
+                    .and_then(|fixed| add(board, &fixed).0),
+            );
+        }
+        if let Some(folder) = &options.shots
+            && index % 5 == 0
+        {
+            shoot(board, folder, index, concept);
+        }
+        trials.push(trial);
+    }
+    let heading = format!(
+        "MODEL-WRITTEN diagrams: {} concepts, model {model}, written in {generation_s:.0} s",
+        CONCEPTS.len()
+    );
+    let mut text = summary(&heading, &trials);
+    text.push_str("\nSources:\n");
+    for (index, trial) in trials.iter().enumerate() {
+        let _ = writeln!(text, "--- {} {} ({})\n{}", index + 1, trial.title, trial.kind, trial.code);
+    }
+    Ok(text)
+}
+
+/// Opens a fresh board titled `title` and adds `code` as its first step.
+fn draw(board: BoardHandle, title: &str, kind: &str, code: &str) -> Trial {
+    let _ = board.call(BoardCall::Open { title: title.to_owned(), blocks: vec![] }, CALL_WAIT);
+    let started = Instant::now();
+    let (first, first_stroke_ms) = add(board, code);
+    Trial {
+        title: title.to_owned(),
+        kind: kind.to_owned(),
+        code: code.to_owned(),
+        first,
+        retry: None,
+        first_stroke_ms,
+        round_trip_ms: started.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+/// Adds a step with one diagram: `Ok` when drawn as written, else the result text.
+fn add(board: BoardHandle, code: &str) -> (Result<(), String>, Option<f64>) {
+    let call = BoardCall::Add { blocks: vec![Block::Mermaid { code: code.to_owned() }] };
+    let outcome = board.call(call, CALL_WAIT);
+    let Some(reply) = outcome.reply else { return (Err(outcome.text), None) };
+    let is_drawn = reply.blocks.iter().all(|block| *block == BlockOutcome::Drawn) && !reply.blocks.is_empty();
+    (if is_drawn { Ok(()) } else { Err(outcome.text) }, reply.first_stroke_ms)
+}
+
+fn shoot(board: BoardHandle, folder: &std::path::Path, index: usize, title: &str) {
+    // Long enough for the draw-on animation to finish.
+    std::thread::sleep(Duration::from_millis(1600));
+    let name: String =
+        title.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(40).collect();
+    let path = folder.join(format!("board-{:02}-{name}.png", index + 1));
+    if let Err(error) = board.snapshot_png(path.clone(), Duration::from_secs(5)) {
+        eprintln!("snapshot {}: {error}", path.display());
+    }
+}
+
+/// A board with every kind of block, as a lesson would build it.
+fn shoot_mixed(board: BoardHandle, options: &Options) {
+    let Some(folder) = &options.shots else { return };
+    let calls = [
+        r#"{"action":"open","title":"Why quicksort is fast"}"#,
+        r#"{"action":"add","blocks":[{"type":"mermaid","code":"flowchart TD\n  A[\"Pick a pivot\"] --> B[\"Split: smaller | larger\"]\n  B --> C[\"Sort each side\"]\n  C --> D[\"Join\"]"}]}"#,
+        r#"{"action":"add","blocks":[{"type":"math","tex":"T(n) = 2\\,T\\left(\\tfrac{n}{2}\\right) + O(n) = O(n \\log n)"}]}"#,
+        r#"{"action":"add","blocks":[{"type":"code","lang":"python","text":"def quicksort(xs):\n    if len(xs) < 2:\n        return xs\n    pivot, *rest = xs\n    return (quicksort([x for x in rest if x < pivot]) + [pivot]\n            + quicksort([x for x in rest if x >= pivot]))"}]}"#,
+        r#"{"action":"add","blocks":[{"type":"bullets","items":["Average: n log n","Worst: n squared, with a bad pivot","Sorts in place"]},{"type":"note","text":"A random pivot makes the worst case rare."}]}"#,
+        r#"{"action":"focus","step":2}"#,
+    ];
+    for arguments in calls {
+        match osd_board::parse_call(arguments) {
+            Ok(call) => {
+                let outcome = board.call(call, CALL_WAIT);
+                eprintln!("{}", outcome.text);
+            }
+            Err(error) => eprintln!("bad sample call: {error}"),
+        }
+    }
+    shoot(board, folder, 98, "mixed-lesson");
+}
+
+fn summary(heading: &str, trials: &[Trial]) -> String {
+    let count = trials.len();
+    let first_ok = trials.iter().filter(|trial| trial.first.is_ok()).count();
+    let retried: Vec<&Trial> = trials.iter().filter(|trial| trial.retry.is_some()).collect();
+    let retry_ok = retried.iter().filter(|trial| matches!(trial.retry, Some(Ok(())))).count();
+    let mut strokes: Vec<f64> = trials.iter().filter_map(|trial| trial.first_stroke_ms).collect();
+    strokes.sort_by(f64::total_cmp);
+    let mut trips: Vec<f64> =
+        trials.iter().filter(|trial| trial.first.is_ok()).map(|trial| trial.round_trip_ms).collect();
+    trips.sort_by(f64::total_cmp);
+    let mut text = format!("{heading}\n");
+    let _ = writeln!(text, "First-try renders: {first_ok}/{count} ({:.0}%)", percent(first_ok, count));
+    let _ = writeln!(
+        text,
+        "Retries: {} needed, {retry_ok} drew after the fix ({:.0}%); the rest were shown as label lists",
+        retried.len(),
+        percent(retry_ok, retried.len())
+    );
+    let _ = writeln!(
+        text,
+        "First painted stroke (apply to first frame, page clock): p50 {} ms, p90 {} ms, max {} ms, over {} renders",
+        quantile(&strokes, 0.5),
+        quantile(&strokes, 0.9),
+        quantile(&strokes, 1.0),
+        strokes.len()
+    );
+    let _ = writeln!(
+        text,
+        "Round trip (Rust call to the page's answer, drawn steps): p50 {} ms, p90 {} ms",
+        quantile(&trips, 0.5),
+        quantile(&trips, 0.9)
+    );
+    text.push('\n');
+    for (index, trial) in trials.iter().enumerate() {
+        let first = match &trial.first {
+            Ok(()) => "ok".to_owned(),
+            Err(error) => format!("FAILED: {error}"),
+        };
+        let retry = match &trial.retry {
+            None => String::new(),
+            Some(Ok(())) => " | retry: ok".to_owned(),
+            Some(Err(error)) => format!(" | retry: {error}"),
+        };
+        let stroke = trial.first_stroke_ms.map_or("-".to_owned(), |ms| format!("{ms:.0} ms"));
+        let _ = writeln!(
+            text,
+            "{:>2}. [{}] {} — first stroke {stroke} — {first}{retry}",
+            index + 1,
+            trial.kind,
+            trial.title
+        );
+    }
+    text
+}
+
+fn percent(part: usize, whole: usize) -> f64 {
+    if whole == 0 { 0.0 } else { part as f64 * 100.0 / whole as f64 }
+}
+
+/// The `q` quantile of sorted values (nearest rank), or `-` when there are none.
+fn quantile(sorted: &[f64], q: f64) -> String {
+    if sorted.is_empty() {
+        return "-".to_owned();
+    }
+    let rank = ((q * sorted.len() as f64).ceil() as usize).clamp(1, sorted.len());
+    format!("{:.0}", sorted[rank - 1])
+}
+
+fn system_prompt() -> String {
+    let (description, parameters) = osd_board::spec();
+    format!(
+        "{}\nThe `{}` tool: {description}\nIts arguments follow this JSON schema: {parameters}",
+        osd_engine::instructions::TEACHING,
+        osd_board::TOOL_NAME
+    )
+}
+
+fn first_prompt(concept: &str, kind: &str) -> String {
+    format!(
+        "The person says: \"Can you explain {concept} on the board?\" The board is already open with a title. \
+         Write the arguments of your next `board` call: an `add` step whose one block is a Mermaid {kind} diagram. \
+         Answer with the JSON arguments only."
+    )
+}
+
+fn retry_prompt(concept: &str, kind: &str, code: &str, result: &str) -> String {
+    let call = json!({"action": "add", "blocks": [{"type": "mermaid", "code": code}]});
+    format!(
+        "{}\n\nYou called `board` with {call}\nThe result was: {result}\nWrite the arguments of the call that fixes it. Answer with the JSON arguments only.",
+        first_prompt(concept, kind)
+    )
+}
+
+fn ask(agent: &ureq::Agent, key: &ApiKey, model: &str, prompt: &str) -> Result<String, String> {
+    let body = json!({
+        "model": model,
+        "reasoning": { "effort": "low" },
+        "store": false,
+        "input": [
+            { "role": "system", "content": system_prompt() },
+            { "role": "user", "content": prompt },
+        ],
+    });
+    let mut response = agent
+        .post(ENDPOINT)
+        .header("Authorization", &format!("Bearer {}", key.0))
+        .send_json(body)
+        .map_err(|_| "the request failed".to_owned())?;
+    let status = response.status().as_u16();
+    let value: Value =
+        response.body_mut().read_json().map_err(|_| format!("unreadable answer (status {status})"))?;
+    if status != 200 {
+        // Never the body of a 401/403: it can quote part of the key.
+        return Err(match status {
+            401 | 403 => format!("status {status}"),
+            _ => format!("status {status}: {}", value["error"]["message"].as_str().unwrap_or("")),
+        });
+    }
+    let text: String = value["output"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["content"].as_array())
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .collect();
+    Ok(text)
+}
+
+/// The Mermaid code of the call the model wrote, read with the tool's own parser.
+fn diagram_code(text: &str) -> Result<String, String> {
+    let start = text.find('{').ok_or("no JSON in the answer")?;
+    let end = text.rfind('}').ok_or("no JSON in the answer")?;
+    let call = osd_board::parse_call(&text[start..=end])?;
+    call.blocks()
+        .iter()
+        .find_map(|block| match block {
+            Block::Mermaid { code } => Some(code.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| "the call has no Mermaid block".to_owned())
+}
+
+/// The key, from the environment or the app's keychain item; never printed.
+fn api_key() -> Result<ApiKey, String> {
+    if let Ok(key) = std::env::var("OPENAI_API_KEY") {
+        let key = ApiKey::new(&key);
+        if !key.is_empty() {
+            return Ok(key);
+        }
+    }
+    let output = std::process::Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"])
+        .output()
+        .map_err(|_| "could not run /usr/bin/security".to_owned())?;
+    let key = ApiKey::new(&String::from_utf8_lossy(&output.stdout));
+    if !output.status.success() || key.is_empty() {
+        return Err("no API key in the environment or the keychain".to_owned());
+    }
+    Ok(key)
+}

@@ -1,0 +1,643 @@
+//! The messages between Rust and the board page.
+//!
+//! Rust calls one fixed page function, `window.board.apply`, with a single argument: a JSON
+//! value built here with `serde_json`. The model's words only ever travel inside JSON
+//! strings, so they cannot become code: JSON is valid JavaScript expression syntax, and the
+//! two line separators JSON allows raw inside strings are escaped as well. The page answers
+//! with a JSON string through its `board` message handler, read by [`parse_event`].
+
+use crate::layout::Rect;
+use crate::tool::{Block, BoardCall};
+use serde_json::{Value, json};
+
+/// The page function every message goes to.
+pub const PAGE_FUNCTION: &str = "window.board.apply";
+/// The name of the message handler the page posts its answers to.
+pub const HANDLER_NAME: &str = "board";
+/// The most characters of the page's own error text passed on to the model.
+const MAX_ERROR_CHARS: usize = 300;
+/// The most labels a diagram that does not parse is shown as.
+const MAX_FALLBACK_ITEMS: usize = 10;
+const MAX_FALLBACK_ITEM_CHARS: usize = 80;
+
+/// What a message to the page needs besides the call itself.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Context {
+    /// Where the board sits in the page, in CSS pixels.
+    pub frame: Rect,
+    /// The number the step being added will have.
+    pub step: usize,
+    /// True when a diagram that does not parse must be shown as a list instead of refused:
+    /// the model has already had its one chance to fix it.
+    pub is_last_try: bool,
+}
+
+/// The message for `call`, numbered `id` so its answer can be matched to it.
+pub fn message(id: u64, call: &BoardCall, context: &Context) -> Value {
+    let mut message = json!({ "id": id, "action": call.action() });
+    match call {
+        BoardCall::Open { title, blocks } => {
+            message["title"] = json!(title);
+            message["frame"] = json!({
+                "x": context.frame.x,
+                "y": context.frame.y,
+                "width": context.frame.width,
+                "height": context.frame.height,
+            });
+            if !blocks.is_empty() {
+                message["blocks"] = blocks_json(blocks);
+                message["step"] = json!(context.step);
+                message["lastTry"] = json!(context.is_last_try);
+            }
+        }
+        BoardCall::Add { blocks } => {
+            message["blocks"] = blocks_json(blocks);
+            message["step"] = json!(context.step);
+            message["lastTry"] = json!(context.is_last_try);
+        }
+        BoardCall::Focus { step } => message["step"] = json!(step),
+        BoardCall::Back | BoardCall::Clear | BoardCall::Close => {}
+    }
+    message
+}
+
+/// The message that empties and hides the page at once, after a stop.
+pub fn reset_message(id: u64) -> Value {
+    json!({ "id": id, "action": "reset" })
+}
+
+fn blocks_json(blocks: &[Block]) -> Value {
+    Value::Array(
+        blocks
+            .iter()
+            .map(|block| match block {
+                Block::Mermaid { code } => {
+                    json!({ "type": "mermaid", "code": code, "fallback": fallback_items(code) })
+                }
+                Block::Math { tex } => json!({ "type": "math", "tex": tex }),
+                Block::Code { lang, text } => json!({ "type": "code", "lang": lang, "text": text }),
+                Block::Bullets { items } => json!({ "type": "bullets", "items": items }),
+                Block::Text { text } => json!({ "type": "text", "text": text }),
+                Block::Note { text } => json!({ "type": "note", "text": text }),
+            })
+            .collect(),
+    )
+}
+
+/// The script that hands `message` to the page.
+pub fn script(message: &Value) -> String {
+    // JSON allows U+2028 and U+2029 raw inside strings; older JavaScript did not, so they are
+    // escaped to keep the expression valid in any engine.
+    let json = message.to_string().replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");
+    format!("{PAGE_FUNCTION}({json});")
+}
+
+/// The labels of a Mermaid diagram, to show as a list when it does not parse: text in
+/// brackets or quotes, and what follows a colon (messages, transitions). When there are
+/// none, the diagram's own lines after its first.
+pub fn fallback_items(code: &str) -> Vec<String> {
+    let mut items: Vec<String> = Vec::new();
+    let mut push = |text: &str| {
+        let text = text.trim().trim_matches(|c: char| "\"'`[](){}<>|".contains(c)).trim();
+        let is_new = !text.is_empty() && !items.iter().any(|item| item == text);
+        if is_new && items.len() < MAX_FALLBACK_ITEMS {
+            items.push(text.chars().take(MAX_FALLBACK_ITEM_CHARS).collect());
+        }
+    };
+    for line in code.lines().skip(1) {
+        let line = line.trim();
+        if line.starts_with("%%") {
+            continue;
+        }
+        let mut found = false;
+        // `|...|` is an edge's label in a flowchart.
+        for (open, close) in [('[', ']'), ('|', '|'), ('(', ')'), ('{', '}'), ('"', '"')] {
+            let mut rest = line;
+            while let Some(start) = rest.find(open) {
+                let after = &rest[start + open.len_utf8()..];
+                let Some(end) = after.find(close) else { break };
+                push(&after[..end]);
+                found = true;
+                rest = &after[end + close.len_utf8()..];
+            }
+        }
+        if !found && let Some((_, label)) = line.split_once(':') {
+            push(label);
+            found = true;
+        }
+        if !found {
+            push(line);
+        }
+    }
+    items
+}
+
+/// Something the page reported.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PageEvent {
+    /// The page has loaded and can take messages.
+    Ready,
+    /// The answer to a message.
+    Reply(PageReply),
+    /// Something went wrong in the page outside any message, such as a blocked load; for the log.
+    Problem(String),
+}
+
+/// How one block came out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockOutcome {
+    /// Drawn as asked.
+    Drawn,
+    /// Not drawn; the step was not added.
+    Failed(String),
+    /// Could not be drawn as asked, so it was shown another way (a diagram as a list, a
+    /// formula as its source).
+    FellBack(String),
+}
+
+/// The page's answer to one message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageReply {
+    /// The message's number.
+    pub id: u64,
+    /// True when the action was carried out.
+    pub is_ok: bool,
+    /// Why not, when it was not.
+    pub error: Option<String>,
+    /// How each block of an added step came out, in order.
+    pub blocks: Vec<BlockOutcome>,
+    /// How many steps the board holds now.
+    pub steps: usize,
+    /// Milliseconds from the message arriving to the first frame of the new step drawn, when
+    /// a step was drawn and a frame was seen.
+    pub first_stroke_ms: Option<f64>,
+}
+
+/// Reads what the page posted.
+///
+/// # Errors
+/// Returns a description when the text is not a message the page sends.
+pub fn parse_event(text: &str) -> Result<PageEvent, String> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|_| "the page sent something that is not JSON".to_owned())?;
+    match value["kind"].as_str() {
+        Some("ready") => Ok(PageEvent::Ready),
+        Some("problem") => Ok(PageEvent::Problem(clipped(value["detail"].as_str().unwrap_or("no detail")))),
+        Some("reply") => {
+            let id = value["id"].as_u64().ok_or("a reply without a number")?;
+            let blocks = value["blocks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|block| {
+                    let error = || clipped(block["error"].as_str().unwrap_or("no reason given"));
+                    match (block["ok"].as_bool(), block["fellBack"].as_bool()) {
+                        (Some(true), _) => BlockOutcome::Drawn,
+                        (_, Some(true)) => BlockOutcome::FellBack(error()),
+                        _ => BlockOutcome::Failed(error()),
+                    }
+                })
+                .collect();
+            Ok(PageEvent::Reply(PageReply {
+                id,
+                is_ok: value["ok"].as_bool() == Some(true),
+                error: value["error"].as_str().map(clipped),
+                blocks,
+                steps: value["steps"].as_u64().and_then(|steps| usize::try_from(steps).ok()).unwrap_or(0),
+                first_stroke_ms: value["firstStrokeMs"].as_f64().filter(|ms| ms.is_finite() && *ms >= 0.0),
+            }))
+        }
+        _ => Err("the page sent a message of an unknown kind".to_owned()),
+    }
+}
+
+/// The page's error text, on one line and short enough to hand to the model.
+fn clipped(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= MAX_ERROR_CHARS {
+        return line;
+    }
+    let mut short: String = line.chars().take(MAX_ERROR_CHARS - 1).collect();
+    short.push('…');
+    short
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context() -> Context {
+        Context { frame: Rect { x: 10.0, y: 20.0, width: 300.0, height: 200.0 }, step: 3, is_last_try: false }
+    }
+
+    #[test]
+    fn an_open_message_carries_the_title_and_frame() {
+        let call = BoardCall::Open { title: "Sorting".to_owned(), blocks: vec![] };
+        let value = message(7, &call, &context());
+        assert_eq!(
+            value,
+            json!({"id": 7, "action": "open", "title": "Sorting", "frame": {"x": 10.0, "y": 20.0, "width": 300.0, "height": 200.0}})
+        );
+    }
+
+    #[test]
+    fn an_add_message_carries_blocks_step_and_the_last_try_flag() {
+        let call = BoardCall::Add {
+            blocks: vec![
+                Block::Mermaid { code: "flowchart LR\n A[Start] --> B[End]".to_owned() },
+                Block::Code { lang: None, text: "x".to_owned() },
+            ],
+        };
+        let value = message(8, &call, &Context { is_last_try: true, ..context() });
+        assert_eq!(value["action"], "add");
+        assert_eq!(value["step"], 3);
+        assert_eq!(value["lastTry"], true);
+        assert_eq!(value["blocks"][0]["fallback"], json!(["Start", "End"]));
+        assert_eq!(value["blocks"][1], json!({"type": "code", "lang": null, "text": "x"}));
+        let open =
+            BoardCall::Open { title: "T".to_owned(), blocks: vec![Block::Text { text: "a".to_owned() }] };
+        assert_eq!(message(9, &open, &context())["blocks"][0]["text"], "a");
+    }
+
+    #[test]
+    fn other_messages_are_just_the_action() {
+        assert_eq!(
+            message(1, &BoardCall::Focus { step: 2 }, &context()),
+            json!({"id": 1, "action": "focus", "step": 2})
+        );
+        assert_eq!(message(2, &BoardCall::Back, &context()), json!({"id": 2, "action": "back"}));
+        assert_eq!(message(3, &BoardCall::Close, &context()), json!({"id": 3, "action": "close"}));
+        assert_eq!(reset_message(4), json!({"id": 4, "action": "reset"}));
+    }
+
+    #[test]
+    fn the_script_calls_the_one_page_function_with_json() {
+        let hostile = "\"); alert(1); (\"</script>\u{2028}\u{2029}";
+        let call = BoardCall::Add { blocks: vec![Block::Text { text: hostile.to_owned() }] };
+        let script = script(&message(5, &call, &context()));
+        assert!(script.starts_with("window.board.apply({") && script.ends_with("});"));
+        assert!(!script.contains('\u{2028}') && !script.contains('\u{2029}'));
+        assert!(script.contains("\\u2028\\u2029"));
+        // The argument is exactly the JSON message: the model's words stay inside one string.
+        let argument = &script["window.board.apply(".len()..script.len() - 2];
+        let parsed: Value = serde_json::from_str(argument).expect("the argument is JSON");
+        assert_eq!(parsed["blocks"][0]["text"], hostile);
+    }
+
+    #[test]
+    fn fallback_items_come_from_labels() {
+        let flow = "flowchart TD\n  A[Request arrives] --> B{Cached?}\n  B -->|yes| C(\"Serve copy\")\n  %% a comment\n";
+        assert_eq!(fallback_items(flow), vec!["Request arrives", "Cached?", "yes", "Serve copy"]);
+        let sequence = "sequenceDiagram\n  Client->>Server: SYN\n  Server-->>Client: SYN-ACK";
+        assert_eq!(fallback_items(sequence), vec!["SYN", "SYN-ACK"]);
+        let bare = "mindmap\n  root\n    branch one\n    branch one";
+        assert_eq!(fallback_items(bare), vec!["root", "branch one"]);
+        assert!(fallback_items("graph").is_empty());
+        let many: String = (0..30).map(|n| format!("  N{n}[Label {n}]\n")).collect();
+        assert_eq!(fallback_items(&format!("flowchart\n{many}")).len(), 10);
+    }
+
+    #[test]
+    fn replies_are_read() {
+        let text = r#"{"kind":"reply","id":12,"ok":false,"steps":2,"firstStrokeMs":41.5,
+            "blocks":[{"ok":true},{"ok":false,"error":"Parse error on line 2:\n...","fellBack":false},{"ok":false,"fellBack":true,"error":"bad"}],
+            "error":"a diagram did not parse"}"#;
+        let Ok(PageEvent::Reply(reply)) = parse_event(text) else { panic!("not a reply") };
+        assert_eq!(reply.id, 12);
+        assert!(!reply.is_ok);
+        assert_eq!(reply.steps, 2);
+        assert_eq!(reply.first_stroke_ms, Some(41.5));
+        assert_eq!(
+            reply.blocks,
+            vec![
+                BlockOutcome::Drawn,
+                BlockOutcome::Failed("Parse error on line 2: ...".to_owned()),
+                BlockOutcome::FellBack("bad".to_owned())
+            ]
+        );
+        assert_eq!(reply.error.as_deref(), Some("a diagram did not parse"));
+    }
+
+    #[test]
+    fn other_events_and_bad_text() {
+        assert_eq!(parse_event(r#"{"kind":"ready"}"#), Ok(PageEvent::Ready));
+        assert_eq!(parse_event(r#"{"kind":"problem","detail":"x"}"#), Ok(PageEvent::Problem("x".to_owned())));
+        assert!(parse_event("nope").is_err());
+        assert!(parse_event(r#"{"kind":"reply"}"#).is_err());
+        assert!(parse_event(r#"{"kind":"other"}"#).is_err());
+        let Ok(PageEvent::Reply(reply)) =
+            parse_event(r#"{"kind":"reply","id":1,"ok":true,"firstStrokeMs":-3}"#)
+        else {
+            panic!("not a reply")
+        };
+        assert_eq!(reply.first_stroke_ms, None);
+        assert!(reply.blocks.is_empty());
+    }
+
+    #[test]
+    fn long_page_errors_are_clipped() {
+        let text = json!({"kind": "problem", "detail": "e".repeat(1000)}).to_string();
+        let Ok(PageEvent::Problem(detail)) = parse_event(&text) else { panic!("not a problem") };
+        assert_eq!(detail.chars().count(), 300);
+        assert!(detail.ends_with('…'));
+    }
+}
+
+#[cfg(test)]
+mod edge_cases {
+    use super::*;
+
+    fn context() -> Context {
+        Context { frame: Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 }, step: 1, is_last_try: false }
+    }
+
+    /// The JSON argument of a script, read back the way the page's engine would.
+    fn argument_of(script: &str) -> Value {
+        let argument = script
+            .strip_prefix("window.board.apply(")
+            .and_then(|rest| rest.strip_suffix(");"))
+            .expect("the script is one call");
+        serde_json::from_str(argument).expect("the argument is JSON")
+    }
+
+    fn reply_of(text: &str) -> PageReply {
+        match parse_event(text) {
+            Ok(PageEvent::Reply(reply)) => reply,
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+
+    const HOSTILE: [&str; 8] = [
+        "</script><script>alert(1)</script>",
+        "\"); window.close(); (\"",
+        "'; DROP TABLE x; --",
+        "back\\slash \\\\ \\\" \\u0041 \\n",
+        "line\nbreak\ttab\r\nend",
+        "a\u{2028}b\u{2029}c",
+        "\u{feff}bom \u{202e}rtl \u{0}nul",
+        "`${process.exit()}` {{constructor}} <!-- -->",
+    ];
+
+    #[test]
+    fn hostile_text_round_trips_through_every_block_and_the_title() {
+        for hostile in HOSTILE {
+            let blocks = vec![
+                Block::Mermaid { code: hostile.to_owned() },
+                Block::Math { tex: hostile.to_owned() },
+                Block::Code { lang: Some("c".to_owned()), text: hostile.to_owned() },
+                Block::Bullets { items: vec![hostile.to_owned(), hostile.to_owned()] },
+                Block::Text { text: hostile.to_owned() },
+                Block::Note { text: hostile.to_owned() },
+            ];
+            let call = BoardCall::Open { title: hostile.to_owned(), blocks };
+            let script = script(&message(1, &call, &context()));
+            assert!(!script.contains(['\u{2028}', '\u{2029}']), "{hostile:?}");
+            assert!(!script.contains(['\n', '\r']), "raw line break in {hostile:?}");
+            let parsed = argument_of(&script);
+            assert_eq!(parsed["title"], hostile);
+            assert_eq!(parsed["blocks"][0]["code"], hostile);
+            assert_eq!(parsed["blocks"][1]["tex"], hostile);
+            assert_eq!(parsed["blocks"][2]["text"], hostile);
+            assert_eq!(parsed["blocks"][3]["items"], json!([hostile, hostile]));
+            assert_eq!(parsed["blocks"][4]["text"], hostile);
+            assert_eq!(parsed["blocks"][5]["text"], hostile);
+            // Only the fixed keys exist: nothing the model sent became a key.
+            let mut keys: Vec<_> = parsed.as_object().expect("an object").keys().cloned().collect();
+            keys.sort();
+            assert_eq!(keys, ["action", "blocks", "frame", "id", "lastTry", "step", "title"]);
+        }
+    }
+
+    #[test]
+    fn an_escaped_separator_typed_as_text_is_not_confused_with_a_real_one() {
+        // The model writes the six characters  ; a real U+2028 follows.
+        let typed = "\\u2028 and \u{2028}";
+        let call = BoardCall::Add { blocks: vec![Block::Text { text: typed.to_owned() }] };
+        let script = script(&message(1, &call, &context()));
+        assert_eq!(argument_of(&script)["blocks"][0]["text"], typed);
+    }
+
+    #[test]
+    fn the_script_is_one_statement_with_the_message_as_its_only_argument() {
+        for call in
+            [BoardCall::Back, BoardCall::Clear, BoardCall::Close, BoardCall::Focus { step: usize::MAX }]
+        {
+            let script = script(&message(u64::MAX, &call, &context()));
+            assert_eq!(script.matches(PAGE_FUNCTION).count(), 1, "{script}");
+            assert_eq!(argument_of(&script)["action"], call.action());
+        }
+        let reset = script(&reset_message(3));
+        assert_eq!(argument_of(&reset), json!({"id": 3, "action": "reset"}));
+    }
+
+    #[test]
+    fn an_open_with_blocks_carries_the_step_and_a_closed_form_without_blocks_does_not() {
+        let bare = message(1, &BoardCall::Open { title: "T".to_owned(), blocks: vec![] }, &context());
+        assert!(bare.get("blocks").is_none() && bare.get("step").is_none() && bare.get("lastTry").is_none());
+        let with =
+            BoardCall::Open { title: "T".to_owned(), blocks: vec![Block::Text { text: "x".to_owned() }] };
+        let last_try = Context { is_last_try: true, step: 1, ..context() };
+        let value = message(1, &with, &last_try);
+        assert_eq!((value["step"].clone(), value["lastTry"].clone()), (json!(1), json!(true)));
+    }
+
+    #[test]
+    fn a_frame_that_is_not_finite_still_makes_valid_json() {
+        // serde_json writes a non-finite number as null rather than invalid JSON.
+        let frame = Rect { x: f64::NAN, y: f64::INFINITY, width: 1.0, height: 2.0 };
+        let call = BoardCall::Open { title: "T".to_owned(), blocks: vec![] };
+        let script = script(&message(1, &call, &Context { frame, ..context() }));
+        let parsed = argument_of(&script);
+        assert_eq!(parsed["frame"], json!({"x": null, "y": null, "width": 1.0, "height": 2.0}));
+    }
+
+    #[test]
+    fn fallback_items_handle_odd_diagrams() {
+        assert!(fallback_items("").is_empty());
+        assert!(fallback_items("flowchart LR").is_empty(), "the first line is the diagram's type");
+        assert!(fallback_items("flowchart\n\n   \n").is_empty());
+        assert!(fallback_items("flowchart\n  A[]\n  B[   ]").is_empty());
+        assert_eq!(fallback_items("flowchart\r\n  A[One]\r\n  B[Two]\r\n"), vec!["One", "Two"]);
+        assert_eq!(fallback_items("flowchart\n  A[日本語] --> B[Ünï]"), vec!["日本語", "Ünï"]);
+        assert_eq!(fallback_items("flowchart\n  A[One] --> A[One]"), vec!["One"], "repeats are dropped");
+        // Unbalanced brackets and quotes do not panic or loop.
+        for broken in [
+            "flowchart\n  A[unclosed",
+            "flowchart\n  A]closed[",
+            "flowchart\n  \"open",
+            "flowchart\n  |",
+            "flowchart\n  (((",
+        ] {
+            let _ = fallback_items(broken);
+        }
+        assert_eq!(fallback_items("flowchart\n  A[unclosed"), vec!["A[unclosed"]);
+        // A colon splits once: the rest of the line is the label.
+        assert_eq!(fallback_items("sequenceDiagram\n  A->>B: note: careful"), vec!["note: careful"]);
+    }
+
+    #[test]
+    fn fallback_labels_are_clipped_and_capped() {
+        let long = format!("flowchart\n  A[{}]", "é".repeat(200));
+        let items = fallback_items(&long);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].chars().count(), 80);
+        let many: String = (0..50).map(|n| format!("  Q{n}: step {n}\n")).collect();
+        assert_eq!(fallback_items(&format!("sequenceDiagram\n{many}")).len(), 10);
+    }
+
+    #[test]
+    fn hostile_labels_stay_plain_strings_in_the_message() {
+        let code = "flowchart\n  A[\"</script>\"] --> B[`x`]";
+        let call = BoardCall::Add { blocks: vec![Block::Mermaid { code: code.to_owned() }] };
+        let value = message(1, &call, &context());
+        assert_eq!(value["blocks"][0]["fallback"], json!(["/script", "x"]));
+    }
+
+    #[test]
+    fn unreadable_events_are_errors_not_panics() {
+        for text in [
+            "",
+            " ",
+            "null",
+            "[]",
+            "7",
+            "\"ready\"",
+            "{}",
+            "{\"kind\":null}",
+            "{\"kind\":5}",
+            "{\"kind\":[\"ready\"]}",
+            "{\"kind\":\"Ready\"}",
+            "{",
+            "{\"kind\":\"ready\"} x",
+        ] {
+            assert!(parse_event(text).is_err(), "{text:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn a_reply_needs_a_whole_non_negative_number() {
+        for id in ["null", "-1", "1.5", "\"7\"", "true", "[1]", "18446744073709551616"] {
+            let text = format!(r#"{{"kind":"reply","id":{id},"ok":true}}"#);
+            assert!(parse_event(&text).is_err_and(|e| e.contains("without a number")), "{id}");
+        }
+        assert_eq!(reply_of(r#"{"kind":"reply","id":0,"ok":true}"#).id, 0);
+        assert_eq!(reply_of(&format!(r#"{{"kind":"reply","id":{},"ok":true}}"#, u64::MAX)).id, u64::MAX);
+    }
+
+    #[test]
+    fn a_reply_missing_its_other_fields_means_not_ok() {
+        let reply = reply_of(r#"{"kind":"reply","id":4}"#);
+        assert!(!reply.is_ok, "a reply that does not say ok is not ok");
+        assert_eq!((reply.error, reply.blocks, reply.steps, reply.first_stroke_ms), (None, vec![], 0, None));
+        for ok in ["\"true\"", "1", "null"] {
+            assert!(!reply_of(&format!(r#"{{"kind":"reply","id":4,"ok":{ok}}}"#)).is_ok, "{ok}");
+        }
+    }
+
+    #[test]
+    fn replies_with_odd_numbers_are_made_safe() {
+        assert_eq!(reply_of(r#"{"kind":"reply","id":1,"ok":true,"steps":-2}"#).steps, 0);
+        assert_eq!(reply_of(r#"{"kind":"reply","id":1,"ok":true,"steps":"3"}"#).steps, 0);
+        assert_eq!(reply_of(r#"{"kind":"reply","id":1,"ok":true,"steps":2.5}"#).steps, 0);
+        assert_eq!(reply_of(r#"{"kind":"reply","id":1,"ok":true,"steps":24}"#).steps, 24);
+        assert_eq!(
+            reply_of(r#"{"kind":"reply","id":1,"ok":true,"firstStrokeMs":0}"#).first_stroke_ms,
+            Some(0.0)
+        );
+        assert_eq!(
+            reply_of(r#"{"kind":"reply","id":1,"ok":true,"firstStrokeMs":"9"}"#).first_stroke_ms,
+            None
+        );
+        // A number JSON cannot hold makes the whole message unreadable, not infinite.
+        assert!(parse_event(r#"{"kind":"reply","id":1,"ok":true,"firstStrokeMs":1e999}"#).is_err());
+    }
+
+    #[test]
+    fn block_outcomes_follow_their_flags() {
+        let reply = reply_of(
+            r#"{"kind":"reply","id":1,"ok":true,"blocks":[
+                {"ok":true,"fellBack":true,"error":"ignored"},
+                {"ok":false},
+                {"fellBack":true},
+                {"ok":"yes"},
+                {},
+                null,
+                "text",
+                {"ok":false,"fellBack":false,"error":"x"}]}"#,
+        );
+        assert_eq!(
+            reply.blocks,
+            vec![
+                BlockOutcome::Drawn,
+                BlockOutcome::Failed("no reason given".to_owned()),
+                BlockOutcome::FellBack("no reason given".to_owned()),
+                BlockOutcome::Failed("no reason given".to_owned()),
+                BlockOutcome::Failed("no reason given".to_owned()),
+                BlockOutcome::Failed("no reason given".to_owned()),
+                BlockOutcome::Failed("no reason given".to_owned()),
+                BlockOutcome::Failed("x".to_owned()),
+            ]
+        );
+        assert!(reply_of(r#"{"kind":"reply","id":1,"blocks":"nope"}"#).blocks.is_empty());
+        assert!(reply_of(r#"{"kind":"reply","id":1,"blocks":{"ok":true}}"#).blocks.is_empty());
+    }
+
+    #[test]
+    fn oversized_error_text_is_clipped_everywhere() {
+        let huge = "x".repeat(100_000);
+        let text = json!({"kind": "reply", "id": 1, "ok": false, "error": huge,
+            "blocks": [{"ok": false, "error": huge}, {"fellBack": true, "error": huge}]})
+        .to_string();
+        let reply = reply_of(&text);
+        assert_eq!(reply.error.as_deref().map(|e| e.chars().count()), Some(300));
+        for outcome in &reply.blocks {
+            let (BlockOutcome::Failed(error) | BlockOutcome::FellBack(error)) = outcome else {
+                panic!("{outcome:?}")
+            };
+            assert_eq!(error.chars().count(), 300);
+            assert!(error.ends_with('…'));
+        }
+    }
+
+    #[test]
+    fn the_clip_is_exact_and_counts_characters() {
+        let detail = |text: String| match parse_event(&json!({"kind": "problem", "detail": text}).to_string())
+        {
+            Ok(PageEvent::Problem(detail)) => detail,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(detail("é".repeat(300)), "é".repeat(300), "300 characters are kept whole");
+        let clipped = detail("é".repeat(301));
+        assert_eq!(clipped.chars().count(), 300);
+        assert!(clipped.ends_with('…') && clipped.starts_with("éé"));
+        assert_eq!(detail("😀".repeat(1000)).chars().count(), 300);
+    }
+
+    #[test]
+    fn error_text_is_put_on_one_line() {
+        let detail = |text: &str| match parse_event(&json!({"kind": "problem", "detail": text}).to_string()) {
+            Ok(PageEvent::Problem(detail)) => detail,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(detail("a\n\n  b\t\tc\r\nd"), "a b c d");
+        assert_eq!(detail("a\u{2028}b\u{2029}c"), "a b c");
+        assert_eq!(detail("   "), "");
+        assert_eq!(detail("Error: bad </script> \"x\""), "Error: bad </script> \"x\"");
+    }
+
+    #[test]
+    fn a_problem_without_detail_still_says_something() {
+        assert_eq!(parse_event(r#"{"kind":"problem"}"#), Ok(PageEvent::Problem("no detail".to_owned())));
+        assert_eq!(
+            parse_event(r#"{"kind":"problem","detail":5}"#),
+            Ok(PageEvent::Problem("no detail".to_owned()))
+        );
+        assert_eq!(parse_event(r#"{"kind":"ready","id":"x","extra":[1]}"#), Ok(PageEvent::Ready));
+    }
+
+    #[test]
+    fn a_reply_does_not_leak_a_page_supplied_message_into_other_fields() {
+        let reply = reply_of(r#"{"kind":"reply","id":2,"ok":false,"error":5}"#);
+        assert_eq!(reply.error, None, "an error that is not text is dropped");
+    }
+}

@@ -46,6 +46,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+/// How long a `board` call waits for the page to draw and answer.
+const BOARD_WAIT: Duration = Duration::from_secs(3);
+
 /// Time for the screen to settle after earlier lines of a call, before a lookup.
 const SETTLE: Duration = Duration::from_millis(350);
 /// How long the confirm chip waits for the person before no answer counts as no.
@@ -414,6 +417,11 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         overlay.set_visible_in_recordings(true);
     }
     overlay.set_cursor_enabled(!options.no_cursor);
+    // Its page loads now, so the first `open` draws at once.
+    let board = osd_board::install(mtm, osd_board::Placement::Screen);
+    if board.is_none() {
+        session_log::record("board", "off: no screen or no page");
+    }
     // The cursor starts where the pointer is; from then on it goes where the assistant acts.
     match lock(&executor).pointer_in_picture() {
         Ok(pointer) => overlay.set_cursor(pointer),
@@ -518,6 +526,16 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     });
     // After the added tools' note: this is the app's own tool.
     tools.push(reply_mode::tool_spec());
+    if board.is_some() {
+        let (description, parameters) = osd_board::spec();
+        tools.push(osd_engine::protocol::ToolSpec {
+            name: osd_board::TOOL_NAME.to_owned(),
+            description,
+            parameters,
+        });
+        // Only with the tool: a model told to teach on a board it cannot call would try anyway.
+        model_instructions.push_str(&instructions::teaching_note());
+    }
     let config = RealtimeConfig {
         api_key,
         model: options.model.clone(),
@@ -556,6 +574,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         toolbox: toolbox.map(std::cell::RefCell::new),
         chess,
         chess_watch: std::cell::RefCell::default(),
+        board,
     };
     std::thread::spawn(move || worker.run(work_queue));
     if let Some(phrase) = wake_phrase {
@@ -592,6 +611,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         is_reply_interrupted: false,
         captions: Some(captions),
         meter: Arc::clone(&meter),
+        board,
     };
     let is_cursor_shown = !conductor.options.no_cursor;
     let should_check_for_update = !conductor.options.no_update_check;
@@ -1219,6 +1239,8 @@ struct Conductor {
     captions: Option<mpsc::Sender<String>>,
     /// Where the cost of the API use is added up.
     meter: Arc<osd_engine::cost::Meter>,
+    /// The teaching board, put away by a stop.
+    board: Option<osd_board::BoardHandle>,
 }
 
 impl Conductor {
@@ -1276,6 +1298,9 @@ impl Conductor {
                     // Stopping everything stops the task too, so nothing nudges it on.
                     self.shared.task().stop_by_person(self.shared.now());
                     self.interrupt();
+                    if let Some(board) = &self.board {
+                        board.hide();
+                    }
                     continue;
                 }
                 Signal::TakenOver { at } => {
@@ -1489,6 +1514,16 @@ impl Conductor {
                         zoom: None,
                         should_reply,
                     });
+                }
+                EngineEvent::ToolCall { call_id, name, arguments } if name == osd_board::TOOL_NAME => {
+                    had_call = true;
+                    // Drawing is not acting on the computer: it does not count toward a task's limits.
+                    let turn = self.turn_of(&call_id);
+                    self.call_turns.remove(&call_id);
+                    if expects_reply_for_call(turn, self.shared.turn()) {
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
+                    self.send_work(Work::Tool { call_id, name, arguments, turn });
                 }
                 EngineEvent::ToolCall { call_id, name, arguments } => {
                     had_call = true;
@@ -1875,6 +1910,8 @@ struct Worker {
     chess: Option<std::cell::RefCell<osd_chess::ChessTool>>,
     /// The last chess move whose reply was not seen in time, to look for it at the next call.
     chess_watch: std::cell::RefCell<Option<ChessWatch>>,
+    /// The teaching board, unless there was no screen or page for it.
+    board: Option<osd_board::BoardHandle>,
 }
 
 /// How watching the board for the opponent's reply ended.
@@ -1941,6 +1978,17 @@ impl Worker {
                     if name == osd_chess::TOOL_NAME && self.chess.is_some() =>
                 {
                     self.chess_move(call_id, &arguments, turn, &mut capturer, &mut detector);
+                }
+                Work::Tool { call_id, name, arguments, turn } if name == osd_board::TOOL_NAME => {
+                    let report = self.use_board(&arguments, turn);
+                    let should_reply = !self.is_stale(turn);
+                    self.shared.send(EngineInput::CallResult {
+                        call_id,
+                        report,
+                        picture: None,
+                        zoom: None,
+                        should_reply,
+                    });
                 }
                 Work::Tool { call_id, name, arguments, turn } => {
                     let report = self.use_tool(&name, &arguments, turn);
@@ -2266,6 +2314,38 @@ impl Worker {
 
     fn is_stale(&self, turn: u64) -> bool {
         turn != self.shared.turn()
+    }
+
+    /// Carries out a `board` call and returns the result for the model. A call from before
+    /// the person spoke is not drawn.
+    fn use_board(&self, arguments: &str, turn: u64) -> String {
+        let Some(board) = &self.board else {
+            return "The board is not available in this session.".to_owned();
+        };
+        let call = match osd_board::parse_call(arguments) {
+            Ok(call) => call,
+            Err(reason) => {
+                session_log::record("board", &format!("refused: {reason}"));
+                return format!("Not done: {reason}.");
+            }
+        };
+        // Read before the turn check: a stop bumps the turn and then hides the board, raising
+        // this count, so a call that passes the check just before a stop is still refused on
+        // the main thread rather than showing the board again after the hide.
+        let since = board.generation();
+        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return batch::INTERRUPTED.to_owned();
+        }
+        let action = call.action();
+        let outcome = board.call_unless_stopped(call, since, BOARD_WAIT);
+        let timing = outcome
+            .reply
+            .as_ref()
+            .and_then(|reply| reply.first_stroke_ms)
+            .map(|ms| format!(" (first stroke {ms:.0} ms)"))
+            .unwrap_or_default();
+        session_log::record("board", &format!("{action}: {}{timing}", outcome.text));
+        outcome.text
     }
 
     /// Runs a call to an added app's tool, after the person's click when it reads as risky
