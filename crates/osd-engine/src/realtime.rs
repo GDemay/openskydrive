@@ -181,7 +181,7 @@ where
                 is_renewal_due = true;
                 Vec::new()
             }
-            () = &mut hard_limit => break SessionEnd::TimeLimit,
+            () = &mut hard_limit, if is_ready => break SessionEnd::TimeLimit,
             () = &mut ready_deadline, if !is_ready => {
                 return Err(EngineError::Connection("the service did not accept the session in time".to_owned()));
             }
@@ -214,8 +214,9 @@ where
                 })?
                 .map_err(|error| EngineError::Connection(error.to_string()))?;
         }
-        // Renewing in the middle of a reply or a batch would cut it off.
-        if is_renewal_due && !session.is_busy() {
+        // Renewing in the middle of a reply or a batch would cut it off, and a session that never
+        // became ready must hit the setup deadline instead of triggering a zero-delay reconnect.
+        if is_renewal_due && is_ready && !session.is_busy() {
             break SessionEnd::TimeLimit;
         }
     };
@@ -353,7 +354,10 @@ mod tests {
             drive_session(socket, Session::new(settings()), None, timeouts, &mut rx, &mut on_event).await;
         assert_eq!(end.ok(), Some(SessionEnd::ServerClosed));
 
-        let (mut socket, _) = FakeSocket::new(vec![]);
+        let (mut socket, _) = FakeSocket::new(vec![
+            Message::Text(r#"{"type":"session.created"}"#.into()),
+            Message::Text(r#"{"type":"session.updated"}"#.into()),
+        ]);
         socket.stall_close = true;
         let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut on_event = |_| true;
@@ -434,5 +438,32 @@ mod tests {
         let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let outcome = run_session(config, SharedReplyMode::default(), &mut rx, &mut |_| true).await;
         assert!(matches!(outcome, Err(EngineError::Connection(ref msg)) if msg.contains("model")));
+    }
+
+    #[tokio::test]
+    async fn time_limit_does_not_fire_before_session_is_ready() {
+        let (socket, _) = FakeSocket::new(vec![Message::Text(r#"{"type":"session.created"}"#.into())]);
+        let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut on_event = |_| true;
+        let timeouts = Timeouts {
+            ready: Duration::from_millis(40),
+            send: Duration::from_secs(5),
+            close: Duration::from_secs(5),
+        };
+        let outcome = drive_session(
+            socket,
+            Session::new(settings()),
+            Some(Duration::ZERO),
+            timeouts,
+            &mut rx,
+            &mut on_event,
+        )
+        .await;
+        match outcome {
+            Err(EngineError::Connection(message)) => {
+                assert_eq!(message, "the service did not accept the session in time");
+            }
+            other => panic!("expected setup timeout before ready, got {other:?}"),
+        }
     }
 }
