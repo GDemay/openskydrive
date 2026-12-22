@@ -161,6 +161,12 @@ impl Gate {
         *self = Self { is_sound_coming_in: self.is_sound_coming_in, ..Self::default() };
     }
 
+    /// Forgets everything, the sound coming in included: listening has paused, so what was
+    /// being said will not be heard to its end.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
     fn take_awaited(&mut self, item_id: &str) -> bool {
         let Some(index) = self.awaited.iter().position(|awaited| awaited == item_id) else {
             return false;
@@ -328,6 +334,19 @@ mod tests {
         assert_eq!(gate.on_transcript("x", "hello"), Step::Nothing);
         assert_eq!(gate.on_timeout("x"), Step::Nothing);
         gate.reset();
+        assert!(!gate.is_holding());
+    }
+
+    #[test]
+    fn reset_keeps_the_sound_coming_in_but_clear_forgets_it() {
+        let mut gate = Gate::default();
+        gate.on_speech_started(true);
+        gate.reset();
+        assert!(gate.is_sound_coming_in());
+        assert!(!gate.is_holding());
+        gate.on_speech_started(true);
+        gate.clear();
+        assert!(!gate.is_sound_coming_in());
         assert!(!gate.is_holding());
     }
 }

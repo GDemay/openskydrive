@@ -218,6 +218,12 @@ struct Shared {
     /// True while the assistant waits for its name (`--wake-word`): nothing from the
     /// microphone or the screen is sent.
     is_asleep: AtomicBool,
+    /// True while listening is paused with Escape twice or the menu: nothing from the
+    /// microphone or the screen is sent, and the cursor is hidden, until it is resumed.
+    is_paused: AtomicBool,
+    /// Whether the person wants the assistant's cursor, from `--no-cursor` and the menu. It
+    /// is hidden anyway while listening is paused.
+    is_cursor_wanted: AtomicBool,
     inputs: UnboundedSender<EngineInput>,
     turn: AtomicU64,
     /// Set while the executor should stop what it is doing.
@@ -239,6 +245,12 @@ struct Shared {
 }
 
 impl Shared {
+    /// True while nothing from the microphone or the screen may leave this Mac: asleep
+    /// waiting for the wake word, or paused.
+    fn is_quiet(&self) -> bool {
+        self.is_asleep.load(Ordering::SeqCst) || self.is_paused.load(Ordering::SeqCst)
+    }
+
     /// Records that the menu-bar menu opened or closed.
     fn on_menu_shown(&self, is_open: bool) {
         self.is_menu_open.store(is_open, Ordering::SeqCst);
@@ -449,6 +461,8 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         microphone_level: AtomicU32::new(0),
         is_looking: AtomicBool::new(false),
         is_asleep: AtomicBool::new(false),
+        is_paused: AtomicBool::new(false),
+        is_cursor_wanted: AtomicBool::new(!options.no_cursor),
         inputs,
         turn: AtomicU64::new(0),
         cancel,
@@ -679,9 +693,17 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         mtm,
         crate::status_item::Actions {
             is_cursor_shown: std::cell::Cell::new(is_cursor_shown),
-            on_cursor_shown: Box::new(move |is_shown| {
-                session_log::record("cursor", if is_shown { "turned on" } else { "turned off" });
-                overlay.set_cursor_enabled(is_shown);
+            on_cursor_shown: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move |is_shown| {
+                    session_log::record("cursor", if is_shown { "turned on" } else { "turned off" });
+                    // The cursor's own thread shows or hides it, also while paused.
+                    shared.is_cursor_wanted.store(is_shown, Ordering::SeqCst);
+                }
+            }),
+            is_paused: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move || shared.is_paused.load(Ordering::SeqCst)
             }),
             is_reply_spoken: Box::new({
                 let shared = Arc::clone(&menu_shared);
@@ -824,6 +846,10 @@ fn start_audio(
         levels.microphone_level.store(level.to_bits(), Ordering::Relaxed);
         let is_speaking = slot.lock().ok().and_then(|slot| slot.as_ref().map(osd_audio::Playback::is_active));
         let samples = if is_speaking == Some(true) { vec![0; samples.len()] } else { samples };
+        // Paused, the microphone goes nowhere, not even to the wake word on this Mac.
+        if levels.is_paused.load(Ordering::SeqCst) {
+            return;
+        }
         if let Some(route) = &wake_listener {
             // The listener decides what reaches the model, and checks readiness itself.
             if let Some(listener) = route.get() {
@@ -925,17 +951,29 @@ fn spawn_cursor_mood(overlay: OverlayHandle, shared: Arc<Shared>, playback: Opti
     std::thread::spawn(move || {
         let mut shown = Mood::default();
         let (mut level, mut sent_level) = (0.0, 0.0);
+        let mut is_cursor_shown = shared.is_cursor_wanted.load(Ordering::SeqCst);
         loop {
             std::thread::sleep(MOOD_INTERVAL);
-            let mood = Mood::from_signals(MoodSignals {
-                is_person_heard: shared.is_person_speaking.load(Ordering::SeqCst)
-                    || shared.is_held.load(Ordering::SeqCst),
-                is_looking: shared.is_looking.load(Ordering::SeqCst),
-                is_acting: shared.is_executing.load(Ordering::SeqCst),
-                is_speaking: playback.as_ref().is_some_and(osd_audio::Playback::is_active),
-                is_thinking: shared.is_replying.load(Ordering::SeqCst)
-                    || shared.is_reply_expected.load(Ordering::SeqCst),
-            });
+            let is_paused = shared.is_paused.load(Ordering::SeqCst);
+            // A hidden cursor shows that nothing is heard while paused.
+            let should_show = shared.is_cursor_wanted.load(Ordering::SeqCst) && !is_paused;
+            if should_show != is_cursor_shown {
+                is_cursor_shown = should_show;
+                overlay.set_cursor_enabled(should_show);
+            }
+            let mood = if is_paused {
+                Mood::Idle
+            } else {
+                Mood::from_signals(MoodSignals {
+                    is_person_heard: shared.is_person_speaking.load(Ordering::SeqCst)
+                        || shared.is_held.load(Ordering::SeqCst),
+                    is_looking: shared.is_looking.load(Ordering::SeqCst),
+                    is_acting: shared.is_executing.load(Ordering::SeqCst),
+                    is_speaking: playback.as_ref().is_some_and(osd_audio::Playback::is_active),
+                    is_thinking: shared.is_replying.load(Ordering::SeqCst)
+                        || shared.is_reply_expected.load(Ordering::SeqCst),
+                })
+            };
             if mood != shown {
                 shown = mood;
                 overlay.set_cursor_mood(mood);
@@ -1377,14 +1415,30 @@ impl Conductor {
                     return Ending::Failed(reason);
                 }
                 Signal::StopKey => {
-                    session_log::record("stop", "asked for by the keyboard or the menu bar");
-                    tracing::info!("stopped by the person");
+                    if self.shared.is_paused.swap(false, Ordering::SeqCst) {
+                        session_log::record(
+                            "resume",
+                            "listening again, asked for by the keyboard or the menu bar",
+                        );
+                        tracing::info!("listening resumed by the person");
+                        // The model sees the screen as it is now, not as it was at the pause.
+                        self.send_work(Work::Picture);
+                        continue;
+                    }
+                    session_log::record("pause", "asked for by the keyboard or the menu bar");
+                    tracing::info!("stopped and paused by the person");
+                    self.shared.is_paused.store(true, Ordering::SeqCst);
                     // Stopping everything stops the task too, so nothing nudges it on.
                     self.shared.task().stop_by_person(self.shared.now());
                     self.interrupt();
                     if let Some(board) = &self.board {
                         board.hide();
                     }
+                    // Speech that was coming in when the pause began is not finished; drop it,
+                    // and forget it was coming in, so spoken task words are heard after resuming.
+                    self.gate.clear();
+                    self.shared.send(EngineInput::ClearAudio);
+                    self.shared.is_person_speaking.store(false, Ordering::SeqCst);
                     continue;
                 }
                 Signal::TakenOver { at } => {
@@ -1472,6 +1526,11 @@ impl Conductor {
                         self.shared.is_reply_expected.store(true, Ordering::SeqCst);
                         self.send_work(Work::Say(text));
                     }
+                }
+                // Asleep or paused, speech the service still reports, such as a sentence that
+                // ended just as Esc Esc paused, asks for nothing: no look, no reply.
+                EngineEvent::SpeechStarted | EngineEvent::SpeechStopped { .. } if self.shared.is_quiet() => {
+                    self.shared.is_person_speaking.store(false, Ordering::SeqCst);
                 }
                 EngineEvent::SpeechStarted => {
                     self.shared.is_person_speaking.store(true, Ordering::SeqCst);
@@ -1755,11 +1814,12 @@ impl Conductor {
     }
 
     /// True while the person is speaking or the assistant waits to learn what they said:
-    /// their words come before any reminder of the task.
+    /// their words come before any reminder of the task. Asleep or paused counts too, since
+    /// nothing may be said to the model then.
     fn is_person_heard(&self) -> bool {
         self.shared.is_person_speaking.load(Ordering::SeqCst)
             || self.shared.is_held.load(Ordering::SeqCst)
-            || self.shared.is_asleep.load(Ordering::SeqCst)
+            || self.shared.is_quiet()
     }
 
     /// Stops, pauses or resumes the open task at the person's word or from the menu, then
@@ -1784,8 +1844,9 @@ impl Conductor {
                 self.follow_nudge(Nudge::Tell(PAUSED.to_owned()));
             }
             task_words::TaskWord::Continue => {
-                // Asleep, nothing may run: the task stays paused until the assistant wakes.
-                if self.shared.is_asleep.load(Ordering::SeqCst) || !self.shared.task().resume_by_person(now) {
+                // Asleep or paused, nothing may run: the task stays paused until the assistant
+                // wakes or listens again.
+                if self.shared.is_quiet() || !self.shared.task().resume_by_person(now) {
                     return false;
                 }
                 // Whatever was held for the sound goes on.
@@ -1816,10 +1877,10 @@ impl Conductor {
 
     /// Carries out what the task desk decided after an idle reply or a round's time.
     fn follow_nudge(&mut self, nudge: Nudge) {
-        // Asleep, the model is asked nothing; a reply expected that never comes would leave
-        // the assistant looking busy when it wakes.
-        if self.shared.is_asleep.load(Ordering::SeqCst) && !matches!(nudge, Nudge::WaitUntil(_)) {
-            session_log::record("task", "nothing said to the model: asleep");
+        // Asleep or paused, the model is asked nothing; a reply expected that never comes
+        // would leave the assistant looking busy when it wakes or listens again.
+        if self.shared.is_quiet() && !matches!(nudge, Nudge::WaitUntil(_)) {
+            session_log::record("task", "nothing said to the model: asleep or paused");
             return;
         }
         match nudge {
@@ -2087,8 +2148,8 @@ impl Worker {
         let mut calls: HashMap<String, CallLog> = HashMap::new();
         for work in queue {
             match work {
-                // Asleep, the screen stays on this Mac like the microphone.
-                Work::Picture | Work::Watch if self.shared.is_asleep.load(Ordering::SeqCst) => {
+                // Asleep or paused, the screen stays on this Mac like the microphone.
+                Work::Picture | Work::Watch if self.shared.is_quiet() => {
                     self.shared.is_watch_queued.store(false, Ordering::SeqCst);
                 }
                 Work::Picture => {
@@ -2116,6 +2177,10 @@ impl Worker {
                     }
                 }
                 Work::Say(text) => self.shared.send(EngineInput::Text(text)),
+                // A reply asked for just before a pause is not requested while paused.
+                Work::Reply if self.shared.is_quiet() => {
+                    session_log::record("reply", "not asked for: asleep or paused");
+                }
                 Work::Reply => self.shared.send(EngineInput::Reply),
                 Work::Tool { call_id, name, arguments, turn }
                     if name == osd_chess::TOOL_NAME && self.chess.is_some() =>
@@ -2152,14 +2217,12 @@ impl Worker {
                     });
                 }
                 // A reminder that waited in the queue may be for a task the person has since
-                // stopped, or come while asleep: then nothing is looked at or asked.
-                Work::Nudge(_)
-                    if self.shared.is_asleep.load(Ordering::SeqCst) || !self.shared.task().is_running() =>
-                {
+                // stopped, or come while asleep or paused: then nothing is looked at or asked.
+                Work::Nudge(_) if self.shared.is_quiet() || !self.shared.task().is_running() => {
                     session_log::record("task", "reminder dropped: the task no longer runs");
                 }
-                Work::Tell { .. } if self.shared.is_asleep.load(Ordering::SeqCst) => {
-                    session_log::record("task", "news dropped: asleep");
+                Work::Tell { .. } if self.shared.is_quiet() => {
+                    session_log::record("task", "news dropped: asleep or paused");
                 }
                 // Something newer overtook it, such as Esc Esc after a takeover.
                 Work::Tell { turn, .. } if self.is_stale(turn) => {
@@ -2187,8 +2250,8 @@ impl Worker {
                         log.set_before(detector.last());
                     }
                     self.wait_while_held(turn);
-                    // Asleep, nothing acts on the screen, whatever asked for it.
-                    if self.is_stale(turn) || self.shared.is_asleep.load(Ordering::SeqCst) {
+                    // Asleep or paused, nothing acts on the screen, whatever asked for it.
+                    if self.is_stale(turn) || self.shared.is_quiet() {
                         log.fail(batch::INTERRUPTED);
                     } else {
                         self.run_line(&line, turn, log, &mut capturer);
@@ -2449,7 +2512,7 @@ impl Worker {
 
     /// Takes an enlarged picture of `region`, under the same rule as [`Worker::capture`].
     fn capture_zoom(&self, capturer: &Option<ScreenCapturer>, region: osd_capture::Region) -> Option<Frame> {
-        if self.shared.is_asleep.load(Ordering::SeqCst) || protected_frontmost_app().is_some() {
+        if self.shared.is_quiet() || protected_frontmost_app().is_some() {
             return None;
         }
         match capturer.as_ref()?.capture_region(region, true) {
@@ -2766,7 +2829,7 @@ impl Worker {
             let mut made_queen_instead = None;
             let mut seen_reply = None;
             let mut watch_end = WatchEnd::NotWatched;
-            if self.is_stale(turn) || self.shared.is_asleep.load(Ordering::SeqCst) {
+            if self.is_stale(turn) || self.shared.is_quiet() {
                 log.fail(batch::INTERRUPTED);
             } else {
                 self.run_line(&drag, turn, &mut log, capturer);
@@ -2899,7 +2962,7 @@ impl Worker {
     /// A picture of the screen as raw pixels, without the pointer, for the chess code.
     fn board_pixels(&self, capturer: &mut Option<ScreenCapturer>) -> Result<osd_capture::Pixels, String> {
         refuse_protected_app()?;
-        if self.shared.is_asleep.load(Ordering::SeqCst) {
+        if self.shared.is_quiet() {
             return Err(batch::INTERRUPTED.to_owned());
         }
         // A full picture sets the capturer up, with all its checks.
@@ -2996,7 +3059,7 @@ impl Worker {
                 log.fail(&stopped);
                 return WatchEnd::Stopped;
             }
-            if self.shared.is_asleep.load(Ordering::SeqCst) {
+            if self.shared.is_quiet() {
                 session_log::record("failed", batch::INTERRUPTED);
                 log.fail(batch::INTERRUPTED);
                 return WatchEnd::Stopped;
@@ -3138,8 +3201,8 @@ impl Worker {
     }
 
     fn capture(&self, capturer: &mut Option<ScreenCapturer>) -> Option<Frame> {
-        if self.shared.is_asleep.load(Ordering::SeqCst) {
-            tracing::info!("no picture taken while asleep");
+        if self.shared.is_quiet() {
+            tracing::info!("no picture taken while asleep or paused");
             return None;
         }
         if let Some(app) = protected_frontmost_app() {
@@ -3814,7 +3877,7 @@ impl Worker {
         let Some(region) = region else {
             return self.capture(capturer).map(|frame| frame.thumbnail).unwrap_or_default();
         };
-        if protected_frontmost_app().is_some() || self.shared.is_asleep.load(Ordering::SeqCst) {
+        if protected_frontmost_app().is_some() || self.shared.is_quiet() {
             return Vec::new();
         }
         if capturer.is_none() {
@@ -4001,6 +4064,8 @@ mod tests {
             microphone_level: AtomicU32::new(0),
             is_looking: AtomicBool::new(false),
             is_asleep: AtomicBool::new(false),
+            is_paused: AtomicBool::new(false),
+            is_cursor_wanted: AtomicBool::new(true),
             inputs,
             turn: AtomicU64::new(0),
             cancel: Arc::new(AtomicBool::new(false)),

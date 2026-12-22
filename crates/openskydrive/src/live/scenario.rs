@@ -79,6 +79,8 @@ impl Harness {
             microphone_level: AtomicU32::new(0),
             is_looking: AtomicBool::new(false),
             is_asleep: AtomicBool::new(false),
+            is_paused: AtomicBool::new(false),
+            is_cursor_wanted: AtomicBool::new(true),
             inputs,
             turn: AtomicU64::new(0),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -212,6 +214,15 @@ pub(super) fn interruption() -> Vec<Step> {
     vec![Step::Input(EngineInput::Cancel), Step::LetGo, Step::Work(Work::Picture)]
 }
 
+/// What Escape twice or the menu does while listening: interrupt, and drop the speech that
+/// was coming in, since listening pauses.
+#[cfg(test)]
+fn pause_by_person() -> Vec<Step> {
+    let mut steps = interruption();
+    steps.push(Step::Input(EngineInput::ClearAudio));
+    steps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,7 +324,7 @@ mod tests {
                 event(EngineEvent::ResponseStarted { is_cancelled: false }),
                 Step::Send(Signal::StopKey),
             ],
-            interruption(),
+            pause_by_person(),
         ));
         // The stopped reply's board call is handed over with its own turn, so the worker
         // answers it as interrupted instead of drawing on a board the stop just hid.
@@ -324,7 +335,9 @@ mod tests {
                 !shared.is_reply_expected.load(Ordering::SeqCst)
             }),
             reply_done("cancelled"),
-            // The next reply's board calls belong to the new turn.
+            // Listening again: the next reply's board calls belong to the new turn.
+            Step::Send(Signal::StopKey),
+            Step::Work(Work::Picture),
             board_call("b2", arguments),
             board_work("b2", arguments, 1),
             Step::Quiet,
@@ -361,7 +374,7 @@ mod tests {
                 Step::Work(line("c1", "press space", 0)),
                 Step::Send(Signal::StopKey),
             ],
-            interruption(),
+            pause_by_person(),
         ));
         harness.play(vec![
             Step::Check("a new turn", |shared| shared.turn() == 1),
@@ -382,6 +395,24 @@ mod tests {
     }
 
     #[test]
+    fn stopping_pauses_listening_and_stopping_again_resumes_it() {
+        let mut harness = Harness::start(&[]);
+        harness.play(then(
+            vec![event(EngineEvent::Ready), Step::Work(Work::Picture), Step::Send(Signal::StopKey)],
+            pause_by_person(),
+        ));
+        harness.play(vec![
+            Step::Check("listening is paused", |shared| shared.is_paused.load(Ordering::SeqCst)),
+            Step::Check("nothing leaves this Mac", Shared::is_quiet),
+            Step::Send(Signal::StopKey),
+            // Listening again, the model gets the screen as it is now; nothing is cancelled.
+            Step::Work(Work::Picture),
+            Step::Check("listening again", |shared| !shared.is_paused.load(Ordering::SeqCst)),
+            Step::Quiet,
+        ]);
+    }
+
+    #[test]
     fn audio_from_a_stopped_reply_is_not_played() {
         let mut harness = Harness::start(&[]);
         harness.play(then(
@@ -391,7 +422,7 @@ mod tests {
                 event(EngineEvent::ResponseStarted { is_cancelled: false }),
                 Step::Send(Signal::StopKey),
             ],
-            interruption(),
+            pause_by_person(),
         ));
         harness.play(vec![event(EngineEvent::Audio(vec![9000; 2400])), Step::Quiet]);
         assert!(!harness.playback.is_active(), "the stopped reply stays silent");
@@ -658,7 +689,7 @@ mod tests {
                     Step::Send(Signal::StopKey),
                 ],
             ),
-            interruption(),
+            pause_by_person(),
         ));
         harness.play(vec![
             reply_done("cancelled"),
@@ -682,7 +713,7 @@ mod tests {
                     Step::Send(Signal::StopKey),
                 ],
             ),
-            interruption(),
+            pause_by_person(),
         ));
         harness.play(vec![
             finished("c1"),
@@ -697,8 +728,10 @@ mod tests {
         let mut harness = Harness::start(&[]);
         harness.play(then(
             vec![event(EngineEvent::Ready), Step::Work(Work::Picture), Step::Send(Signal::StopKey)],
-            interruption(),
+            pause_by_person(),
         ));
+        // Listening again before the person speaks.
+        harness.play(vec![Step::Send(Signal::StopKey), Step::Work(Work::Picture)]);
         harness.play(vec![
             event(EngineEvent::SpeechStarted),
             Step::Work(Work::Picture),
@@ -720,6 +753,39 @@ mod tests {
             }),
             command("c2", "click 4,4"),
             Step::Work(line("c2", "click 4,4", 1)),
+        ]);
+    }
+
+    #[test]
+    fn speech_that_ends_while_paused_asks_for_no_reply() {
+        let mut harness = Harness::start(&[]);
+        // The person is still finishing a sentence when Esc Esc pauses.
+        harness.play(vec![
+            event(EngineEvent::Ready),
+            Step::Work(Work::Picture),
+            event(EngineEvent::SpeechStarted),
+            Step::Work(Work::Picture),
+        ]);
+        harness.play(then(vec![Step::Send(Signal::StopKey)], pause_by_person()));
+        // The end of that sentence, and any later sound, arrive while paused.
+        harness.play(vec![
+            event(EngineEvent::SpeechStopped { item_id: "i1".to_owned() }),
+            event(EngineEvent::SpeechStarted),
+            event(EngineEvent::SpeechStopped { item_id: "i2".to_owned() }),
+            Step::Check("no reply is awaited", |shared| !shared.is_reply_expected.load(Ordering::SeqCst)),
+            Step::Check("nobody is taken for speaking", |shared| {
+                !shared.is_person_speaking.load(Ordering::SeqCst)
+            }),
+            Step::Quiet,
+        ]);
+        // Listening again, speech is answered as usual.
+        harness.play(vec![
+            Step::Send(Signal::StopKey),
+            Step::Work(Work::Picture),
+            event(EngineEvent::SpeechStarted),
+            Step::Work(Work::Picture),
+            event(EngineEvent::SpeechStopped { item_id: "i3".to_owned() }),
+            Step::Work(Work::Reply),
         ]);
     }
 
@@ -1122,9 +1188,32 @@ mod tests {
     fn the_stop_key_stops_the_task_so_no_nudge_follows() {
         let mut harness = Harness::start(&[]);
         harness.play(planned_session());
-        harness.play(then(vec![Step::Send(Signal::StopKey)], interruption()));
+        harness.play(then(vec![Step::Send(Signal::StopKey)], pause_by_person()));
         harness.play(then(idle_reply(), vec![Step::Quiet]));
         harness.play(vec![Step::Check("the task is not running", |shared| !shared.task().is_running())]);
+    }
+
+    #[test]
+    fn a_task_nudge_while_paused_sends_nothing_and_comes_once_listening_again() {
+        let mut harness = Harness::start(&[]);
+        harness.play(planned_session());
+        // Paused with the task still running, which Esc Esc never leaves behind (it stops the
+        // task), so every path that could nudge the model must check the pause on its own.
+        harness.play(vec![Step::Check("paused with a running task", |shared| {
+            shared.is_paused.store(true, Ordering::SeqCst);
+            shared.task().is_running()
+        })]);
+        harness.play(then(idle_reply(), vec![Step::Quiet]));
+        harness.play(vec![Step::Send(Signal::TaskCheck), Step::Quiet]);
+        harness.play(vec![Step::Check("nothing is awaited from the model", |shared| {
+            !shared.is_reply_expected.load(Ordering::SeqCst)
+        })]);
+        // Listening again, the model gets the screen, and the next idle reply nudges it on.
+        harness.play(vec![Step::Send(Signal::StopKey), Step::Work(Work::Picture)]);
+        harness.play(then(
+            idle_reply(),
+            vec![Step::WorkWhere("a reminder to carry on with step 1", is_nudge_to_carry_on), Step::Quiet],
+        ));
     }
 
     #[test]
@@ -1139,7 +1228,7 @@ mod tests {
                     Step::Send(Signal::StopKey),
                 ],
             ),
-            interruption(),
+            pause_by_person(),
         ));
         harness.play(vec![
             task_call("t1", "plan", Some(PLAN)),
