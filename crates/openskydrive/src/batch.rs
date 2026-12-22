@@ -172,12 +172,30 @@ const PROTECTED_APPS: &[&str] = &[
     "org.keepassxc.",
 ];
 
-/// True when the frontmost app must not be controlled.
+/// Additional user-configured protected-app bundle-ID prefixes (from `config.json` and
+/// `--protect-app`), merged into all capture exclusion and input-refusal checks.
+static EXTRA_PROTECTED_APPS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Replaces the runtime list of user-configured protected-app bundle-ID prefixes.
+pub fn set_extra_protected_apps(apps: Vec<String>) {
+    *EXTRA_PROTECTED_APPS.write().unwrap_or_else(std::sync::PoisonError::into_inner) = apps;
+}
+
+/// True when the frontmost app must not be controlled (built-in password managers plus any
+/// user-configured entries in `config.json` / `--protect-app`).
 pub fn is_protected_app(bundle_id: Option<&str>) -> bool {
+    let matches_prefix = |id: &str, prefix: &str| {
+        id.as_bytes().get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    };
     bundle_id.is_some_and(|id| {
-        PROTECTED_APPS.iter().any(|prefix| {
-            id.as_bytes().get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
-        })
+        if PROTECTED_APPS.iter().any(|prefix| matches_prefix(id, prefix)) {
+            return true;
+        }
+        EXTRA_PROTECTED_APPS
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|prefix| matches_prefix(id, prefix))
     })
 }
 
@@ -1441,5 +1459,17 @@ mod tests {
         assert_eq!(without_key("refused AIzaSyD1234567890abcdef"), "refused AIza…");
         assert_eq!(without_key("bad \"AIzaSySecretKey\""), "bad \"AIza…");
         assert_eq!(without_key("prefixAIzaNotAKey"), "prefixAIzaNotAKey");
+    }
+
+    #[test]
+    fn custom_protected_apps_are_excluded_from_pictures_and_input() {
+        assert!(is_protected_app(Some("com.apple.Passwords")));
+        assert!(!is_protected_app(Some("com.mybank.desktop")));
+        set_extra_protected_apps(vec!["com.mybank.".to_owned(), "org.acme.hr".to_owned()]);
+        assert!(is_protected_app(Some("com.mybank.desktop")));
+        assert!(is_protected_app(Some("COM.MYBANK.MAC")));
+        assert!(is_hidden_from_pictures("org.acme.hr"));
+        assert!(!is_protected_app(Some("com.apple.Safari")));
+        set_extra_protected_apps(Vec::new());
     }
 }

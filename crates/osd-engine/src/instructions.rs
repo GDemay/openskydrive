@@ -72,6 +72,11 @@ pub fn board_notes(tutor_mode: Option<crate::tutor_mode::TutorMode>) -> String {
     notes
 }
 
+/// The control-mode section appended to session instructions.
+pub fn control_note(mode: crate::control_mode::ControlMode) -> String {
+    format!("\n# Mouse and keyboard control\n{}\n", mode.note())
+}
+
 /// The teaching section as a note to append to [`build`]'s text, set apart like the other
 /// notes a session adds (chess, added apps). Append it only when the `board` tool is offered.
 pub fn teaching_note() -> String {
@@ -324,6 +329,13 @@ mod tests {
         assert!(
             build_for_language(1280, 830, true, crate::language::Language::Auto)
                 .contains("Match the language the person speaks.")
+        );
+        assert!(
+            control_note(crate::control_mode::ControlMode::AllowInput)
+                .contains(&format!("call `{}`", crate::control_mode::TOOL_NAME))
+        );
+        assert!(
+            control_note(crate::control_mode::ControlMode::ObserveOnly).contains("Observe-only mode is ON")
         );
     }
 

@@ -4,6 +4,7 @@
 //! [`session::Session`] holds the protocol logic with no I/O, so it is tested directly.
 //! [`realtime::run`] connects it to the OpenAI Realtime API over a WebSocket.
 
+pub mod control_mode;
 pub mod cost;
 pub mod engine;
 pub mod gemini;

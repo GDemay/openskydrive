@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const FOLDER: &str = "Library/Application Support/OpenSkyDrive";
 
 /// The setting file `name`, or `None` when the home folder is unknown.
-fn path(name: &str) -> Option<PathBuf> {
+pub(crate) fn path(name: &str) -> Option<PathBuf> {
     path_in(std::env::var_os("HOME").as_deref(), name)
 }
 

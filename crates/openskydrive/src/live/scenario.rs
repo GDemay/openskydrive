@@ -91,6 +91,11 @@ impl Harness {
             reply_mode: osd_engine::reply_mode::SharedReplyMode::default(),
             tutor_mode: osd_engine::tutor_mode::SharedTutorMode::default(),
             language: osd_engine::language::SharedLanguage::new(options.language.unwrap_or_default()),
+            control_mode: osd_engine::control_mode::SharedControlMode::new(if options.observe_only {
+                osd_engine::control_mode::ControlMode::ObserveOnly
+            } else {
+                osd_engine::control_mode::ControlMode::AllowInput
+            }),
             active_display_id: AtomicU32::new(0),
             active_picture_size: Mutex::new((1280, 800)),
             persist_settings: false,
@@ -1833,6 +1838,32 @@ mod tests {
             Step::Work(Work::Picture),
             Step::Send(Signal::DisplayChanged(42)),
             Step::Work(Work::SwitchDisplay(42)),
+        ]);
+    }
+
+    #[test]
+    fn pause_input_tool_enters_observe_only_and_only_human_menu_re_enables_control() {
+        use osd_engine::control_mode::{self, ControlMode};
+        Harness::start(&[]).play(vec![
+            event(EngineEvent::Ready),
+            Step::Work(Work::Picture),
+            event(EngineEvent::ToolCall {
+                call_id: "c-obs".to_owned(),
+                name: control_mode::TOOL_NAME.to_owned(),
+                arguments: "{}".to_owned(),
+            }),
+            Step::Check("entered observe-only", |shared| shared.control_mode.is_observe_only()),
+            Step::LetGo,
+            Step::InputWhere("tool result confirms observe-only", |input| {
+                matches!(input, EngineInput::CallResult { call_id, report, should_reply: true, .. }
+                    if call_id == "c-obs" && report.contains("Observe-only mode is ON"))
+            }),
+            // Human re-enables mouse & keyboard from the menu bar.
+            Step::Send(Signal::ControlModeChanged(ControlMode::AllowInput)),
+            Step::Check("control re-enabled by human", |shared| !shared.control_mode.is_observe_only()),
+            Step::InputWhere("context note informs model control is back", |input| {
+                matches!(input, EngineInput::Context(text) if text.contains("Mouse and keyboard control is enabled"))
+            }),
         ]);
     }
 }

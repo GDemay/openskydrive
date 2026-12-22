@@ -46,6 +46,10 @@ const HEADER_TAG: isize = 4;
 const REPLY_TAG: isize = 5;
 /// The first line of the menu while no task is open.
 const HEADER: &str = "OpenSkyDrive is listening";
+/// The first line of the menu while observe-only (hands-off) mode is on.
+const OBSERVE_HEADER: &str = "OpenSkyDrive is observing (hands-off)";
+/// Marks the menu line that toggles mouse and keyboard control.
+const CONTROL_TAG: isize = 101;
 /// Marks the menu line that shows the cost so far.
 const COST_ITEM_TAG: isize = 6;
 /// Marks the "Tutor" line, whose submenu holds one line per mode.
@@ -134,6 +138,10 @@ pub struct Actions {
     pub is_cursor_shown: Cell<bool>,
     /// Shows or hides the assistant's cursor.
     pub on_cursor_shown: Box<dyn Fn(bool)>,
+    /// Whether mouse and keyboard control is allowed (ticked) or observe-only (unticked).
+    pub is_input_allowed: Box<dyn Fn() -> bool>,
+    /// Switches mouse and keyboard control on (true) or off (false, observe-only).
+    pub on_input_allowed: Box<dyn Fn(bool)>,
     /// Whether replies are spoken (ticked) or written; read each time the menu opens, since
     /// the model can also switch it.
     pub is_reply_spoken: Box<dyn Fn() -> bool>,
@@ -226,6 +234,16 @@ define_class!(
             (actions.on_cursor_shown)(is_shown);
         }
 
+        #[unsafe(method(toggleInputAllowed:))]
+        fn toggle_input_allowed(&self, sender: Option<&AnyObject>) {
+            let actions = self.ivars();
+            let is_allowed = !(actions.is_input_allowed)();
+            if let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) {
+                item.setState(tick(is_allowed));
+            }
+            (actions.on_input_allowed)(is_allowed);
+        }
+
         #[unsafe(method(toggleReplySpoken:))]
         fn toggle_reply_spoken(&self, sender: Option<&AnyObject>) {
             let actions = self.ivars();
@@ -302,10 +320,20 @@ define_class!(
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
             let is_paused = (self.ivars().is_paused)();
+            let is_input_allowed = (self.ivars().is_input_allowed)();
             if let Some(header) = menu.itemWithTag(HEADER_TAG) {
                 let line = if is_paused { None } else { (self.ivars().task_line)() };
-                let fallback = if is_paused { PAUSED_HEADER } else { HEADER };
+                let fallback = if is_paused {
+                    PAUSED_HEADER
+                } else if !is_input_allowed {
+                    OBSERVE_HEADER
+                } else {
+                    HEADER
+                };
                 header.setTitle(&NSString::from_str(line.as_deref().unwrap_or(fallback)));
+            }
+            if let Some(item) = menu.itemWithTag(CONTROL_TAG) {
+                item.setState(tick(is_input_allowed));
             }
             if let Some(item) = menu.itemWithTag(PAUSE_ITEM_TAG) {
                 item.setTitle(&NSString::from_str(pause_title(is_paused)));
@@ -417,6 +445,11 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     let cursor = menu_item(mtm, ns_string!("Show Cursor"), Some(sel!(toggleCursor:)), &target);
     cursor.setState(tick(target.ivars().is_cursor_shown.get()));
     menu.addItem(&cursor);
+    let control =
+        menu_item(mtm, ns_string!("Allow Mouse & Keyboard"), Some(sel!(toggleInputAllowed:)), &target);
+    control.setTag(CONTROL_TAG);
+    control.setState(tick((target.ivars().is_input_allowed)()));
+    menu.addItem(&control);
     let reply = menu_item(mtm, ns_string!("Speak Replies"), Some(sel!(toggleReplySpoken:)), &target);
     reply.setTag(REPLY_TAG);
     reply.setState(tick((target.ivars().is_reply_spoken)()));

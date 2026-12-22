@@ -31,6 +31,7 @@ use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use osd_capture::macos::ScreenCapturer;
 use osd_capture::{ChangeDetector, Frame, SettleRule, Settler};
 use osd_command::{AimedAction, Command, DisplayTarget, MoveTarget, Point, parse_line};
+use osd_engine::control_mode::{self, ControlMode, SharedControlMode};
 use osd_engine::engine::EngineConfig;
 use osd_engine::language::{self, Language, SharedLanguage};
 use osd_engine::locate::LocateClient;
@@ -190,6 +191,8 @@ enum Signal {
     LanguageChanged(Language),
     /// The person picked a different display in the menu bar.
     DisplayChanged(u32),
+    /// The person toggled "Allow Mouse & Keyboard" in the menu bar.
+    ControlModeChanged(ControlMode),
     /// Something the session cannot go on without failed: stop everything, let go of
     /// every key and button, and end with this reason.
     Failed(String),
@@ -254,6 +257,8 @@ struct Shared {
     tutor_mode: SharedTutorMode,
     /// Spoken and transcribed language, shared between the menu, conductor, and network thread.
     language: SharedLanguage,
+    /// Mouse and keyboard control mode (`AllowInput` vs `ObserveOnly`).
+    control_mode: SharedControlMode,
     /// `CGDirectDisplayID` currently watched and controlled.
     active_display_id: AtomicU32,
     /// Picture dimensions (`width`, `height`) of the currently watched display.
@@ -390,6 +395,7 @@ fn exit_process(status: i32) -> ! {
 pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()> {
     let mtm = MainThreadMarker::new().context("the session must be started on the main thread")?;
     runner::remember_usable_area(mtm);
+    batch::set_extra_protected_apps(options.protect_app.clone());
     if !osd_capture::macos::has_capture_permission() {
         anyhow::bail!("Screen Recording permission is missing; run `openskydrive doctor --request`");
     }
@@ -526,6 +532,11 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         }),
         tutor_mode: SharedTutorMode::new(tutor_setting::load()),
         language: SharedLanguage::new(options.language.unwrap_or_else(language_setting::load)),
+        control_mode: SharedControlMode::new(if options.observe_only {
+            ControlMode::ObserveOnly
+        } else {
+            ControlMode::AllowInput
+        }),
         active_display_id: AtomicU32::new(initial_display.id),
         active_picture_size: Mutex::new((width, height)),
         persist_settings: true,
@@ -533,6 +544,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     session_log::record("reply mode", shared.reply_mode.get().word());
     session_log::record("tutor mode", shared.tutor_mode.get().word());
     session_log::record("language", shared.language.get().word());
+    session_log::record("control mode", shared.control_mode.get().word());
     let (signals, signal_queue) = mpsc::channel();
 
     let is_ready = Arc::new(AtomicBool::new(false));
@@ -602,6 +614,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     // After the added tools' note: the app's own tools.
     tools.push(reply_mode::tool_spec());
     tools.push(language::tool_spec());
+    tools.push(control_mode::tool_spec());
     // Lessons need the board to show them and a planner to write them.
     let planner = (board.is_some() && !lesson_model.trim().is_empty()).then(|| tutor::Planner {
         provider,
@@ -645,6 +658,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         let (pic_w, pic_h) =
             *network_shared.active_picture_size.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut model_instructions = instructions::build_for_language(pic_w, pic_h, has_locator, language);
+        model_instructions.push_str(&instructions::control_note(network_shared.control_mode.get()));
         model_instructions.push_str(&instructions_suffix);
         EngineConfig {
             provider,
@@ -772,6 +786,17 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
                     session_log::record("cursor", if is_shown { "turned on" } else { "turned off" });
                     // The cursor's own thread shows or hides it, also while paused.
                     shared.is_cursor_wanted.store(is_shown, Ordering::SeqCst);
+                }
+            }),
+            is_input_allowed: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move || !shared.control_mode.is_observe_only()
+            }),
+            on_input_allowed: Box::new({
+                let signals = signals.clone();
+                move |is_allowed| {
+                    let mode = if is_allowed { ControlMode::AllowInput } else { ControlMode::ObserveOnly };
+                    let _ = signals.send(Signal::ControlModeChanged(mode));
                 }
             }),
             is_paused: Box::new({
@@ -1241,6 +1266,40 @@ impl Conductor {
     }
 }
 
+/// Exhaustive safety gate for observe-only (hands-off) mode: only viewing, annotating,
+/// reading, inspecting, watching, zooming, display switching, grids, and waits are allowed.
+fn is_allowed_in_observe_only(command: &Command) -> bool {
+    match command {
+        Command::Draw(_)
+        | Command::Clear { .. }
+        | Command::Stop
+        | Command::Sleep { .. }
+        | Command::Wait { .. }
+        | Command::Watch { .. }
+        | Command::Zoom(_)
+        | Command::Inspect
+        | Command::Read
+        | Command::Find(_)
+        | Command::Display(_)
+        | Command::Grid { .. } => true,
+        Command::Move { .. }
+        | Command::Click { .. }
+        | Command::Drag { .. }
+        | Command::Scroll { .. }
+        | Command::Press(_)
+        | Command::Keys { .. }
+        | Command::Hold(_)
+        | Command::Release
+        | Command::Text(_)
+        | Command::Hotkey(_)
+        | Command::Open(_)
+        | Command::OpenAddress(_)
+        | Command::Window(_)
+        | Command::Element { .. }
+        | Command::Aimed { .. } => false,
+    }
+}
+
 /// What the model is told when it names a grid: how it reads, so it can check it once.
 fn grid_note(name: &str, grid: &osd_command::grid::Grid) -> String {
     let corner = if grid.is_flipped { "top-right" } else { "bottom-left" };
@@ -1552,6 +1611,17 @@ impl Conductor {
                     self.send_work(Work::SwitchDisplay(display_id));
                     continue;
                 }
+                Signal::ControlModeChanged(mode) => {
+                    if self.shared.control_mode.set(mode) {
+                        session_log::record("control mode", &format!("{} by the menu", mode.word()));
+                        if mode.is_observe_only() {
+                            self.shared.cancel.store(true, Ordering::SeqCst);
+                            (self.let_go)();
+                        }
+                        self.shared.send(EngineInput::Context(mode.note().to_owned()));
+                    }
+                    continue;
+                }
                 Signal::WordsOverdue(item_id) => {
                     let step = self.gate.on_timeout(&item_id);
                     self.follow(step);
@@ -1801,6 +1871,34 @@ impl Conductor {
                     let should_reply = expects_reply_for_call(turn, self.shared.turn());
                     let report = if should_reply {
                         self.answer_tutor_mode(&arguments)
+                    } else {
+                        format!("Not done: {}.", batch::INTERRUPTED)
+                    };
+                    if should_reply {
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
+                    self.shared.send(EngineInput::CallResult {
+                        call_id,
+                        report,
+                        watch_frames: Vec::new(),
+                        picture: None,
+                        zoom: None,
+                        should_reply,
+                    });
+                }
+                EngineEvent::ToolCall { call_id, name, arguments } if name == control_mode::TOOL_NAME => {
+                    let _ = arguments;
+                    had_call = true;
+                    let turn = self.turn_of(&call_id);
+                    self.call_turns.remove(&call_id);
+                    let should_reply = expects_reply_for_call(turn, self.shared.turn());
+                    let report = if should_reply {
+                        if self.shared.control_mode.set(ControlMode::ObserveOnly) {
+                            session_log::record("control mode", "observe-only by the model");
+                            self.shared.cancel.store(true, Ordering::SeqCst);
+                            (self.let_go)();
+                        }
+                        ControlMode::ObserveOnly.note().to_owned()
                     } else {
                         format!("Not done: {}.", batch::INTERRUPTED)
                     };
@@ -2813,6 +2911,9 @@ impl Worker {
     /// Runs a call to an added app's tool, after the person's click when it reads as risky
     /// or its app is set to ask first, and returns the report for the model.
     fn use_tool(&self, name: &str, arguments: &str, turn: u64) -> String {
+        if self.shared.control_mode.is_observe_only() {
+            return crate::toolbox::failure(ControlMode::REFUSED_RESULT);
+        }
         let Some(toolbox) = &self.toolbox else {
             return crate::toolbox::failure("no apps were added");
         };
@@ -3771,10 +3872,8 @@ impl Worker {
             && (info.y - expected.display_origin.y).abs() < 0.5
             && (info.width - expected.width * expected.points_per_pixel).abs() < 1.0
             && (info.height - expected.height * expected.points_per_pixel).abs() < 2.0;
-        if !is_same {
-            if let Ok(note) = self.apply_display(info, capturer) {
-                self.shared.send(EngineInput::Context(note));
-            }
+        if !is_same && let Ok(note) = self.apply_display(info, capturer) {
+            self.shared.send(EngineInput::Context(note));
         }
     }
 
@@ -3937,6 +4036,9 @@ impl Worker {
         log: &mut CallLog,
         capturer: &mut Option<ScreenCapturer>,
     ) -> Result<(), String> {
+        if self.shared.control_mode.is_observe_only() && !is_allowed_in_observe_only(command) {
+            return Err(ControlMode::REFUSED_RESULT.to_owned());
+        }
         if command.is_annotation() {
             self.overlay.apply(command.clone());
             return Ok(());
@@ -4486,6 +4588,7 @@ mod tests {
             reply_mode: osd_engine::reply_mode::SharedReplyMode::default(),
             tutor_mode: SharedTutorMode::default(),
             language: SharedLanguage::default(),
+            control_mode: SharedControlMode::default(),
             active_display_id: AtomicU32::new(0),
             active_picture_size: Mutex::new((1280, 800)),
             persist_settings: false,
@@ -4497,6 +4600,49 @@ mod tests {
         let shared = test_shared();
         assert!(!shared.is_chess_game_going_on());
         assert!(shared.chess_nudge().is_none());
+    }
+
+    #[test]
+    fn observe_only_allows_only_non_input_observation_and_drawing_commands() {
+        for allowed in [
+            "rect 10,10,50,50 orange",
+            "clear",
+            "zoom 200,200",
+            "read",
+            "inspect",
+            "find search box",
+            "watch 3",
+            "wait until still",
+            "sleep 200",
+            "display next",
+            "grid board 10,10 100,100 8x8",
+            "stop",
+        ] {
+            let cmd = parse_line(allowed).expect("valid command");
+            assert!(is_allowed_in_observe_only(&cmd), "{allowed} should be allowed");
+        }
+        for refused in [
+            "move 10,10",
+            "click 10,10",
+            "drag 10,10 20,20",
+            "scroll 100",
+            "press return",
+            "press down x3",
+            "hold shift",
+            "release",
+            "text hello",
+            "hotkey spotlight",
+            "open Safari",
+            "open https://example.com",
+            "window left",
+            "press #1",
+            "fill #1 hello",
+            "pick #1 choice",
+            "click on the Save button",
+        ] {
+            let cmd = parse_line(refused).expect("valid command");
+            assert!(!is_allowed_in_observe_only(&cmd), "{refused} must be refused in observe-only");
+        }
     }
 
     #[test]
