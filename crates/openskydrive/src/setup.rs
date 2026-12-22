@@ -14,16 +14,18 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSBundle, NSPoint, NSRect, NSSize, NSString, NSURL, ns_string};
 use osd_engine::key_check::{self, KeyCheck};
+use osd_engine::provider::Provider;
 use osd_engine::realtime::ApiKey;
 
 /// Said when the service refuses a key.
-const KEY_REFUSED: &str =
-    "OpenAI refused that key. Check that it is copied whole and has not been revoked, then paste it again.";
+fn key_refused_text(provider: Provider) -> String {
+    format!(
+        "{} refused that key. Check that it is copied whole and has not been revoked, then paste it again.",
+        provider.title()
+    )
+}
 /// Said once, when setup is done.
 const READY_TEXT: &str = "It is listening now: just say what you need. Look for “◉ OSD” in the menu bar to stop it or quit.\n\nPress Escape twice at any time to stop what it is doing.";
-
-/// Where a person makes an API key.
-const KEYS_PAGE: &str = "https://platform.openai.com/api-keys";
 
 /// A permission a session needs that is not granted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,7 +130,16 @@ impl KeyProblem {
 ///
 /// # Errors
 /// Returns what is wrong with the text.
+#[cfg(test)]
 pub fn clean_api_key(text: &str) -> Result<String, KeyProblem> {
+    clean_api_key_for(Provider::OpenAi, text)
+}
+
+/// The key in `text` with surrounding space removed, validated for `provider`.
+///
+/// # Errors
+/// Returns what is wrong with the text.
+pub fn clean_api_key_for(provider: Provider, text: &str) -> Result<String, KeyProblem> {
     let key = text.trim();
     if key.is_empty() {
         return Err(KeyProblem::Empty);
@@ -136,7 +147,7 @@ pub fn clean_api_key(text: &str) -> Result<String, KeyProblem> {
     if !key.chars().all(|character| character.is_ascii_graphic()) {
         return Err(KeyProblem::BadCharacters);
     }
-    if !key.starts_with("sk-") {
+    if !key.starts_with(provider.key_prefix()) {
         return Err(KeyProblem::NotAnOpenAiKey);
     }
     if !(20..=512).contains(&key.len()) {
@@ -243,39 +254,51 @@ fn step_back(app: &NSApplication) {
 
 /// Asks for the API key until the service accepts one, and stores it. `None` means the
 /// person quit. `note` is shown under the explanation, for saying why the dialog is back.
-fn ask_for_key(mtm: MainThreadMarker, mut note: String) -> Option<ApiKey> {
+fn ask_for_key(mtm: MainThreadMarker, provider: Provider, mut note: String) -> Option<ApiKey> {
+    let title = format!("Add your {} API key", provider.title());
+    let placeholder = format!("{}…", provider.key_prefix());
     loop {
         let text = format!(
-            "OpenSkyDrive talks to OpenAI's realtime model with your own API key. Paste it below. It is kept in your Mac's keychain and sent only to OpenAI.{note}"
+            "OpenSkyDrive talks to {}'s realtime model with your own API key. Paste it below. It is kept in your Mac's keychain and sent only to {}.{note}",
+            provider.title(),
+            provider.title()
         );
-        let dialog = alert(mtm, "Add your OpenAI API key", &text, &["Save", "Get a Key…", "Quit"]);
+        let dialog = alert(mtm, &title, &text, &["Save", "Get a Key…", "Quit"]);
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(320.0, 24.0));
         let field = NSSecureTextField::initWithFrame(NSSecureTextField::alloc(mtm), frame);
-        field.setPlaceholderString(Some(ns_string!("sk-…")));
+        field.setPlaceholderString(Some(&NSString::from_str(&placeholder)));
         dialog.setAccessoryView(Some(&field));
         dialog.window().setInitialFirstResponder(Some(&field));
         match choice(&dialog) {
-            0 => match accept_key(&field.stringValue().to_string()) {
+            0 => match accept_key(provider, &field.stringValue().to_string()) {
                 Ok(key) => return Some(key),
                 Err(problem) => note = format!("\n\n{problem}"),
             },
-            1 => open_address(KEYS_PAGE),
+            1 => open_address(provider.keys_page()),
             _ => return None,
         }
     }
 }
 
 /// Checks pasted text with the service and stores it as the app's key.
-fn accept_key(text: &str) -> Result<ApiKey, String> {
-    let text = clean_api_key(text).map_err(|problem| problem.message().to_owned())?;
+fn accept_key(provider: Provider, text: &str) -> Result<ApiKey, String> {
+    let text = clean_api_key_for(provider, text).map_err(|problem| match problem {
+        KeyProblem::NotAnOpenAiKey => format!(
+            "{} keys start with {}. Copy the whole key and paste it again.",
+            provider.title(),
+            provider.key_prefix()
+        ),
+        other => other.message().to_owned(),
+    })?;
     let key = ApiKey::new(&text);
-    match key_check::check(&key) {
-        KeyCheck::Refused => return Err(KEY_REFUSED.to_owned()),
+    match key_check::check_for(provider, &key) {
+        KeyCheck::Refused => return Err(key_refused_text(provider)),
         // No answer is not a refusal: the key is kept, and a session will tell.
         KeyCheck::Unknown(reason) => tracing::warn!(reason, "the key could not be checked"),
         KeyCheck::Accepted => {}
     }
-    key_store::store(&text).map_err(|error| format!("The keychain refused to store the key: {error}"))?;
+    key_store::store_for(provider, &text)
+        .map_err(|error| format!("The keychain refused to store the key: {error}"))?;
     Ok(key)
 }
 
@@ -360,19 +383,22 @@ pub fn launch(options: OpenOptions) -> anyhow::Result<()> {
     let start = options.start;
     let mut has_asked = options.after_setup;
 
+    let provider = start.provider();
+    let keychain_service = start.resolved_keychain_service();
     // The key is read once and handed on, so the keychain asks the person at most once.
     let stored = match options.ask_for_key {
         true => None,
-        false => crate::live::load_api_key(&start.keychain_service, &start.keychain_account).ok(),
+        false => crate::live::load_api_key_for(provider, &keychain_service, &start.keychain_account).ok(),
     };
     let api_key = match stored {
         // A stored key the service now refuses would end the session without a word.
-        Some(key) if key_check::check(&key) != KeyCheck::Refused => key,
+        Some(key) if key_check::check_for(provider, &key) != KeyCheck::Refused => key,
         other => {
             has_asked = true;
             come_forward(mtm, &app);
-            let note = if other.is_some() { format!("\n\n{KEY_REFUSED}") } else { String::new() };
-            let Some(key) = ask_for_key(mtm, note) else {
+            let note =
+                if other.is_some() { format!("\n\n{}", key_refused_text(provider)) } else { String::new() };
+            let Some(key) = ask_for_key(mtm, provider, note) else {
                 return Ok(());
             };
             key
@@ -524,6 +550,16 @@ mod tests {
     fn a_key_is_trimmed_and_accepted() {
         let key = "sk-test-1234567890abcdefghij";
         assert_eq!(clean_api_key(&format!("  {key}\n")), Ok(key.to_owned()));
+    }
+
+    #[test]
+    fn gemini_keys_require_the_aiza_prefix() {
+        let key = "AIzaSyTest1234567890abcdefghij";
+        assert_eq!(clean_api_key_for(Provider::Gemini, &format!(" {key}\n")), Ok(key.to_owned()));
+        assert_eq!(
+            clean_api_key_for(Provider::Gemini, "sk-test-1234567890abcdefghij"),
+            Err(KeyProblem::NotAnOpenAiKey)
+        );
     }
 
     #[test]

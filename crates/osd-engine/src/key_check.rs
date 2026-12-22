@@ -1,12 +1,15 @@
 //! Asks the service whether an API key is accepted, before a session is built on it.
 
+use crate::provider::Provider;
 use crate::realtime::ApiKey;
 use serde_json::Value;
 use std::time::Duration;
 use ureq::http::HeaderValue;
 
-/// A cheap request that needs nothing but a valid key.
+/// A cheap request that needs nothing but a valid OpenAI key.
 const ENDPOINT: &str = "https://api.openai.com/v1/models";
+/// A cheap request that needs nothing but a valid Gemini key.
+const GEMINI_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1";
 /// A person is waiting on this answer.
 const TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -51,7 +54,61 @@ pub fn verdict(status: u16, body: Option<&Value>) -> KeyCheck {
     }
 }
 
-/// Asks the service about `api_key`. Blocks for at most a few seconds.
+/// What a Gemini answer says about the API key that was sent with the request.
+pub fn gemini_verdict(status: u16, body: Option<&Value>) -> KeyCheck {
+    match status {
+        200..=299 => KeyCheck::Accepted,
+        400 | 401 | 403 => {
+            let reason = body
+                .and_then(|body| body.pointer("/error/details/0/reason").and_then(Value::as_str))
+                .unwrap_or_default();
+            let message = body
+                .and_then(|body| body.pointer("/error/message").and_then(Value::as_str))
+                .unwrap_or_default();
+            if reason == "API_KEY_INVALID"
+                || message.contains("API key not valid")
+                || message.contains("API_KEY_INVALID")
+                || status == 401
+            {
+                KeyCheck::Refused
+            } else {
+                KeyCheck::Unknown(format!("the service answered {status}"))
+            }
+        }
+        other => KeyCheck::Unknown(format!("the service answered {other}")),
+    }
+}
+
+/// Asks `provider` about `api_key`. Blocks for at most a few seconds.
+pub fn check_for(provider: Provider, api_key: &ApiKey) -> KeyCheck {
+    match provider {
+        Provider::OpenAi => check(api_key),
+        Provider::Gemini => check_gemini(api_key),
+    }
+}
+
+fn check_gemini(api_key: &ApiKey) -> KeyCheck {
+    if api_key.is_empty() || HeaderValue::from_str(api_key.expose()).is_err() {
+        return KeyCheck::Refused;
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(TIMEOUT))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .into();
+    match agent.get(GEMINI_ENDPOINT).header(crate::gemini::API_KEY_HEADER, api_key.expose()).call() {
+        Ok(mut response) => {
+            let status = response.status().as_u16();
+            let body = response.body_mut().read_json::<Value>().ok();
+            gemini_verdict(status, body.as_ref())
+        }
+        Err(ureq::Error::Timeout(_)) => KeyCheck::Unknown("the service took too long to answer".to_owned()),
+        Err(_) => KeyCheck::Unknown("the service could not be reached".to_owned()),
+    }
+}
+
+/// Asks OpenAI about `api_key`. Blocks for at most a few seconds.
 pub fn check(api_key: &ApiKey) -> KeyCheck {
     let auth = format!("Bearer {}", api_key.expose());
     if api_key.is_empty() || HeaderValue::from_str(&auth).is_err() {
@@ -132,6 +189,24 @@ mod tests {
     fn empty_or_header_invalid_keys_are_refused_without_network() {
         for raw in ["", "   ", "sk-a\nb", "sk-é"] {
             assert_eq!(check(&ApiKey::new(raw)), KeyCheck::Refused, "{raw:?}");
+            assert_eq!(check_for(Provider::Gemini, &ApiKey::new(raw)), KeyCheck::Refused, "gemini {raw:?}");
         }
+    }
+
+    #[test]
+    fn gemini_verdict_distinguishes_invalid_keys_from_transient_errors() {
+        assert_eq!(gemini_verdict(200, None), KeyCheck::Accepted);
+        assert_eq!(gemini_verdict(401, None), KeyCheck::Refused);
+        let invalid = json!({
+            "error": {
+                "code": 400,
+                "message": "API key not valid. Please pass a valid API key.",
+                "details": [{ "reason": "API_KEY_INVALID" }]
+            }
+        });
+        assert_eq!(gemini_verdict(400, Some(&invalid)), KeyCheck::Refused);
+        let quota = json!({ "error": { "code": 403, "message": "Quota exceeded" } });
+        assert!(matches!(gemini_verdict(403, Some(&quota)), KeyCheck::Unknown(_)));
+        assert!(matches!(gemini_verdict(503, None), KeyCheck::Unknown(_)));
     }
 }

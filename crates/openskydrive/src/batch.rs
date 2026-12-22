@@ -80,19 +80,26 @@ pub fn loggable_error(error: &ParseError) -> String {
     }
 }
 
-/// `text` with anything that looks like an API key (a word starting `sk-`) masked. The
-/// service's error messages can quote part of a refused key.
+/// `text` with anything that looks like an API key (a word starting `sk-` or `AIza`) masked.
+/// Service error messages can quote part of a refused key.
 pub fn without_key(text: &str) -> String {
     text.split_inclusive(char::is_whitespace)
         .map(|word| {
-            let start = word
-                .match_indices("sk-")
-                .map(|(at, _)| at)
-                .find(|&at| at == 0 || !word[..at].ends_with(char::is_alphanumeric));
-            match start {
-                Some(at) => {
+            let mut found: Option<(usize, &str)> = None;
+            for prefix in ["sk-", "AIza"] {
+                if let Some(at) = word
+                    .match_indices(prefix)
+                    .map(|(at, _)| at)
+                    .find(|&at| at == 0 || !word[..at].ends_with(char::is_alphanumeric))
+                    && found.is_none_or(|(best, _)| at < best)
+                {
+                    found = Some((at, prefix));
+                }
+            }
+            match found {
+                Some((at, prefix)) => {
                     let end = word[at..].find(char::is_whitespace).map_or(word.len(), |len| at + len);
-                    format!("{}sk-…{}", &word[..at], &word[end..])
+                    format!("{}{prefix}…{}", &word[..at], &word[end..])
                 }
                 None => word.to_owned(),
             }
@@ -1407,5 +1414,12 @@ mod tests {
     fn multibyte_and_multiline_renewal_parts_are_joined_without_change() {
         let text = renewal_context(Some("é\n\"x\"".to_owned()), Some("日本\nline".to_owned())).expect("both");
         assert_eq!(text, "é\n\"x\"\n\n日本\nline");
+    }
+
+    #[test]
+    fn gemini_keys_are_also_masked_in_logs() {
+        assert_eq!(without_key("refused AIzaSyD1234567890abcdef"), "refused AIza…");
+        assert_eq!(without_key("bad \"AIzaSySecretKey\""), "bad \"AIza…");
+        assert_eq!(without_key("prefixAIzaNotAKey"), "prefixAIzaNotAKey");
     }
 }

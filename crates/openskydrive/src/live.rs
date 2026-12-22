@@ -30,9 +30,11 @@ use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use osd_capture::macos::ScreenCapturer;
 use osd_capture::{ChangeDetector, Frame, SettleRule, Settler};
 use osd_command::{AimedAction, Command, MoveTarget, Point, parse_line};
+use osd_engine::engine::EngineConfig;
 use osd_engine::locate::LocateClient;
 use osd_engine::protocol::SessionSettings;
-use osd_engine::realtime::{ApiKey, RealtimeConfig, SessionEnd};
+use osd_engine::provider::Provider;
+use osd_engine::realtime::{ApiKey, SessionEnd};
 use osd_engine::reply_mode::{self, ReplyMode, SharedReplyMode};
 use osd_engine::task_desk::{Nudge, TaskDesk};
 use osd_engine::tutor_mode::{self, SharedTutorMode, TutorMode};
@@ -334,7 +336,9 @@ impl Shared {
 /// # Errors
 /// Returns an error when a permission, the API key, the screen or an audio device is missing.
 pub fn run(options: StartOptions) -> anyhow::Result<()> {
-    let api_key = load_api_key(&options.keychain_service, &options.keychain_account)?;
+    let provider = options.provider();
+    let service = options.resolved_keychain_service();
+    let api_key = load_api_key_for(provider, &service, &options.keychain_account)?;
     run_with_key(options, api_key)
 }
 
@@ -407,13 +411,19 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
             Err(error) => tracing::warn!(%error, "no session log will be written"),
         }
     }
+    let provider = options.provider();
+    let model_name = options.resolved_model();
+    let voice_name = options.resolved_voice();
+    let locator_model = options.resolved_locator_model();
+    let lesson_model = options.resolved_lesson_model();
     session_log::record(
         "start",
         &format!(
-            "version {} model {} voice {} picture {width}x{height} audio {} wake word {}",
+            "version {} provider {} model {} voice {} picture {width}x{height} audio {} wake word {}",
             env!("CARGO_PKG_VERSION"),
-            options.model,
-            options.voice,
+            provider.word(),
+            model_name,
+            voice_name,
             if options.no_audio { "off" } else { "on" },
             if wake_phrase.is_some() { "on" } else { "off" }
         ),
@@ -502,9 +512,10 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
 
     // The cost of the API use since the app started, shown in the menu.
     let meter = Arc::new(osd_engine::cost::Meter::default());
-    let locator = (!options.locator_model.trim().is_empty()).then(|| Locator {
+    let locator = (!locator_model.trim().is_empty()).then(|| Locator {
+        provider,
         api_key: api_key.clone(),
-        model: options.locator_model.trim().to_owned(),
+        model: locator_model.trim().to_owned(),
         meter: Arc::clone(&meter),
         client: LocateClient::new(),
         is_broken: AtomicBool::new(false),
@@ -548,9 +559,10 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     // After the added tools' note: this is the app's own tool.
     tools.push(reply_mode::tool_spec());
     // Lessons need the board to show them and a planner to write them.
-    let planner = (board.is_some() && !options.lesson_model.trim().is_empty()).then(|| tutor::Planner {
+    let planner = (board.is_some() && !lesson_model.trim().is_empty()).then(|| tutor::Planner {
+        provider,
         api_key: api_key.clone(),
-        model: options.lesson_model.trim().to_owned(),
+        model: lesson_model.trim().to_owned(),
         effort: Some(options.lesson_effort.clone()).filter(|effort| effort != "default"),
         meter: Arc::clone(&meter),
         client: LocateClient::new(),
@@ -579,12 +591,13 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     // The mode the instructions were written for; a renewed session reuses them, so a later
     // change is told to it as a note.
     let instructed_tutor_mode = planner.is_some().then(|| shared.tutor_mode.get());
-    let config = RealtimeConfig {
+    let config = EngineConfig {
+        provider,
         api_key,
-        model: options.model.clone(),
+        model: model_name,
         settings: SessionSettings {
             instructions: model_instructions,
-            voice: options.voice.clone(),
+            voice: voice_name,
             tools,
             is_text_only: false,
         },
@@ -799,16 +812,21 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
 /// `security` tool, which the keychain already trusts to read an item made on the command
 /// line. When an item is named, the app's own key is never used in its place: a mistyped name
 /// must not start a session on another key.
-pub(crate) fn load_api_key(service: &str, account: &str) -> anyhow::Result<ApiKey> {
-    if let Ok(key) = std::env::var("OPENAI_API_KEY") {
-        let key = ApiKey::new(&key);
-        if !key.is_empty() {
-            return Ok(key);
+/// Reads the API key for `provider`. The environment comes first (including any fallback
+/// variable such as `GOOGLE_API_KEY` for Gemini). With the default item names, the key pasted
+/// into the app comes next, then the keychain item named by `service` and `account`.
+pub(crate) fn load_api_key_for(provider: Provider, service: &str, account: &str) -> anyhow::Result<ApiKey> {
+    for env_name in std::iter::once(provider.api_key_env()).chain(provider.fallback_api_key_env()) {
+        if let Ok(key) = std::env::var(env_name) {
+            let key = ApiKey::new(&key);
+            if !key.is_empty() {
+                return Ok(key);
+            }
         }
     }
     let is_default_item =
-        service == crate::DEFAULT_KEYCHAIN_SERVICE && account == crate::DEFAULT_KEYCHAIN_ACCOUNT;
-    if is_default_item && let Some(key) = crate::key_store::load() {
+        service == provider.default_keychain_service() && account == crate::DEFAULT_KEYCHAIN_ACCOUNT;
+    if is_default_item && let Some(key) = crate::key_store::load_for(provider) {
         return Ok(ApiKey::new(&key));
     }
     let output = Process::new("/usr/bin/security")
@@ -818,7 +836,9 @@ pub(crate) fn load_api_key(service: &str, account: &str) -> anyhow::Result<ApiKe
     let key = ApiKey::new(&String::from_utf8_lossy(&output.stdout));
     if !output.status.success() || key.is_empty() {
         anyhow::bail!(
-            "no OpenAI API key: open the OpenSkyDrive app to set one up, set OPENAI_API_KEY, or store one in the keychain under service `{service}`, account `{account}`"
+            "no {} API key: open the OpenSkyDrive app to set one up, set {}, or store one in the keychain under service `{service}`, account `{account}`",
+            provider.title(),
+            provider.api_key_env()
         );
     }
     Ok(key)
@@ -1158,7 +1178,7 @@ fn spawn_screen_watch(
 /// time limit, a dropped network) a new one is started on the same channels; the process
 /// exits when the app closes its side or the connection keeps failing.
 fn spawn_network(
-    config: RealtimeConfig,
+    config: EngineConfig,
     reply_mode: SharedReplyMode,
     mut inputs: UnboundedReceiver<EngineInput>,
     should_renew: bool,
@@ -1195,7 +1215,7 @@ fn spawn_network(
             // ahead of the notice that it ended.
             let event_signals = signals.clone();
             let mut on_event = move |event| event_signals.send(Signal::Engine(event)).is_ok();
-            let result = runtime.block_on(osd_engine::realtime::run_session(
+            let result = runtime.block_on(osd_engine::engine::run_session(
                 config.clone(),
                 reply_mode.clone(),
                 &mut inputs,
@@ -1781,7 +1801,8 @@ impl Conductor {
                     return Ending::Failed(format!("the service rejected the session: {message}"));
                 }
                 EngineEvent::Usage(usage) => {
-                    self.meter.add(&self.options.model, &osd_engine::cost::Usage::Reply(usage));
+                    let model = self.options.resolved_model();
+                    self.meter.add(&model, &osd_engine::cost::Usage::Reply(usage));
                 }
                 EngineEvent::TranscriptionUsage(usage) => {
                     let model = osd_engine::cost::TRANSCRIPTION_MODEL;
@@ -2055,6 +2076,7 @@ fn print_line(speaker: &str, text: &str) {
 
 /// What `find` needs to ask a vision model where things are.
 struct Locator {
+    provider: Provider,
     api_key: osd_engine::realtime::ApiKey,
     model: String,
     /// Where the cost of each lookup is added up.
@@ -2397,15 +2419,23 @@ impl Worker {
         // The request runs on its own thread so that an interruption is noticed at once
         // instead of after the service answers.
         let (sender, receiver) = mpsc::channel();
-        let (client, api_key) = (locator.client.clone(), locator.api_key.clone());
+        let (provider, client, api_key) = (locator.provider, locator.client.clone(), locator.api_key.clone());
         let (model, wanted) = (locator.model.clone(), targets.to_vec());
         let meter = Arc::clone(&locator.meter);
         std::thread::spawn(move || {
             let on_usage = |usage: &osd_engine::cost::TextUsage| {
                 meter.add(&model, &osd_engine::cost::Usage::Text(*usage))
             };
-            let result =
-                client.locate(&api_key, &model, &frame.jpeg, frame.width, frame.height, &wanted, &on_usage);
+            let result = client.locate_for(
+                provider,
+                &api_key,
+                &model,
+                &frame.jpeg,
+                frame.width,
+                frame.height,
+                &wanted,
+                &on_usage,
+            );
             // The receiver is gone when the lookup was abandoned.
             let _ = sender.send(result);
         });

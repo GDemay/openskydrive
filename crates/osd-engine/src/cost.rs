@@ -58,20 +58,43 @@ struct TextPrices {
 }
 
 fn reply_prices(model: &str) -> Option<ReplyPrices> {
-    is_model(model, "gpt-realtime-2.1").then_some(ReplyPrices {
-        text_in: 4.0,
-        cached_text_in: 0.4,
-        audio_in: 32.0,
-        cached_audio_in: 0.4,
-        image_in: 5.0,
-        cached_image_in: 0.5,
-        text_out: 24.0,
-        audio_out: 64.0,
-    })
+    if is_model(model, "gpt-realtime-2.1") {
+        return Some(ReplyPrices {
+            text_in: 4.0,
+            cached_text_in: 0.4,
+            audio_in: 32.0,
+            cached_audio_in: 0.4,
+            image_in: 5.0,
+            cached_image_in: 0.5,
+            text_out: 24.0,
+            audio_out: 64.0,
+        });
+    }
+    let bare = model.strip_prefix("models/").unwrap_or(model);
+    if is_model(bare, "gemini-4-live") {
+        return Some(ReplyPrices {
+            text_in: 0.5,
+            cached_text_in: 0.125,
+            audio_in: 3.0,
+            cached_audio_in: 0.75,
+            image_in: 1.0,
+            cached_image_in: 0.25,
+            text_out: 2.0,
+            audio_out: 12.0,
+        });
+    }
+    None
 }
 
 fn text_prices(model: &str) -> Option<TextPrices> {
-    is_model(model, "gpt-6-luna").then_some(TextPrices { input: 0.1, cached_input: 0.01, output: 0.5 })
+    if is_model(model, "gpt-6-luna") {
+        return Some(TextPrices { input: 0.1, cached_input: 0.01, output: 0.5 });
+    }
+    let bare = model.strip_prefix("models/").unwrap_or(model);
+    if is_model(bare, "gemini-3-flash-preview") || is_model(bare, "gemini-2.5-flash") {
+        return Some(TextPrices { input: 0.3, cached_input: 0.075, output: 2.5 });
+    }
+    None
 }
 
 /// True when `model` is `family` or one of its dated snapshots, such as `family-2026-11-02`.
@@ -118,6 +141,17 @@ pub fn price(model: &str, usage: &Usage) -> Option<f64> {
             )
         }
     }
+}
+
+/// The usage in a Gemini `generateContent` answer, or `None` when it has none.
+pub fn from_gemini_response(body: &Value) -> Option<TextUsage> {
+    let usage = body.get("usageMetadata")?;
+    let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+    Some(TextUsage {
+        input: count("promptTokenCount"),
+        cached_input: count("cachedContentTokenCount"),
+        output: count("candidatesTokenCount").saturating_add(count("thoughtsTokenCount")),
+    })
 }
 
 /// The usage in a Responses API answer, or `None` when it has none.
@@ -257,5 +291,40 @@ mod tests {
         meter.add("gpt-6-luna", &Usage::Text(TextUsage { input: 0, cached_input: 0, output: 3_000_000 }));
         assert_eq!(meter.dollars(), 1.7);
         assert!(meter.summary().starts_with("$1.70"));
+    }
+
+    #[test]
+    fn gemini_live_and_flash_usage_are_priced() {
+        let live_usage = ReplyUsage {
+            input: 3_000_000,
+            output: 2_000_000,
+            details: UsageDetails {
+                text_in: 1_000_000,
+                cached_text_in: 0,
+                audio_in: 1_000_000,
+                cached_audio_in: 0,
+                image_in: 1_000_000,
+                cached_image_in: 0,
+                text_out: 1_000_000,
+                audio_out: 1_000_000,
+            },
+        };
+        let live_cost = price("gemini-4-live", &Usage::Reply(live_usage)).expect("gemini live priced");
+        assert!((live_cost - (0.5 + 3.0 + 1.0 + 2.0 + 12.0)).abs() < 1e-9, "{live_cost}");
+        assert_eq!(
+            price("models/gemini-4-live", &Usage::Reply(live_usage)),
+            Some(live_cost),
+            "models/ prefix is accepted"
+        );
+        let body = serde_json::json!({
+            "usageMetadata": {
+                "promptTokenCount": 2_000_000,
+                "cachedContentTokenCount": 1_000_000,
+                "candidatesTokenCount": 1_000_000
+            }
+        });
+        let text_usage = from_gemini_response(&body).expect("gemini text usage");
+        let text_cost = price("gemini-3-flash-preview", &Usage::Text(text_usage)).expect("flash priced");
+        assert!((text_cost - (0.3 + 0.075 + 2.5)).abs() < 1e-9, "{text_cost}");
     }
 }

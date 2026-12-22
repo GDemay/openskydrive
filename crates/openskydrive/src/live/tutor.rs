@@ -69,6 +69,7 @@ const TRANSCRIPT_AFTER_S: f64 = 15.0;
 
 /// The lesson planner: the fast text model, its key and the session's connection to it.
 pub(super) struct Planner {
+    pub(super) provider: osd_engine::provider::Provider,
     pub(super) api_key: ApiKey,
     pub(super) model: String,
     /// The reasoning effort asked for, or `None` for a model that takes none.
@@ -1805,7 +1806,8 @@ impl Worker {
             screen.jpeg.as_deref(),
         );
         let (sender, receiver) = mpsc::channel();
-        let (client, api_key, model, meter) = (
+        let (provider, client, api_key, model, meter) = (
+            planner.provider,
             planner.client.clone(),
             planner.api_key.clone(),
             planner.model.clone(),
@@ -1823,7 +1825,8 @@ impl Worker {
                     let _ = sender.send(PlanEvent::Start(start));
                 }
             };
-            let result = client.respond_streaming(&api_key, request, &mut on_text, &on_usage);
+            let result =
+                client.respond_streaming_for(provider, &api_key, &model, request, &mut on_text, &on_usage);
             if stream.is_too_long {
                 session_log::record("lesson", &format!("planner answer cut off past {MAX_PLAN_BYTES} bytes"));
                 let _ = sender.send(PlanEvent::Done(Err("the planner's answer was too long".to_owned())));

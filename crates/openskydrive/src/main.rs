@@ -59,6 +59,11 @@ fn resolve(base: Option<&std::path::Path>, path: &std::path::Path) -> std::path:
     }
 }
 
+/// Parses a model provider name (`openai` or `gemini`).
+fn parse_provider(text: &str) -> Result<osd_engine::provider::Provider, String> {
+    osd_engine::provider::Provider::from_word(text).ok_or_else(|| "expected `openai` or `gemini`".to_owned())
+}
+
 /// Parses a number of seconds: finite and not negative.
 fn parse_seconds(text: &str) -> Result<f64, String> {
     match text.parse::<f64>() {
@@ -129,9 +134,7 @@ enum CliCommand {
     Run(RunOptions),
 }
 
-/// The keychain item `start` reads when none is named.
-const DEFAULT_KEYCHAIN_SERVICE: &str = "openskydrive.openai";
-/// The account of that item.
+/// The account of the default keychain item.
 const DEFAULT_KEYCHAIN_ACCOUNT: &str = "default";
 
 /// Options for opening the app the way a person does: set up what is missing, then start.
@@ -150,19 +153,24 @@ struct OpenOptions {
 /// Options for the `start` subcommand.
 #[derive(Debug, clap::Args)]
 struct StartOptions {
-    /// The realtime model to talk to.
-    #[arg(long, default_value = "gpt-realtime-2.1")]
-    model: String,
-    /// The voice the model speaks with.
-    #[arg(long, default_value = "marin")]
-    voice: String,
+    /// Model provider: `openai` (default) or `gemini` (Gemini Live).
+    #[arg(long, default_value = "openai", value_parser = parse_provider)]
+    provider: osd_engine::provider::Provider,
+    /// The realtime model to talk to. Defaults to `gpt-realtime-2.1` for OpenAI and
+    /// `gemini-4-live` for Gemini.
+    #[arg(long)]
+    model: Option<String>,
+    /// The voice the model speaks with. Defaults to `marin` for OpenAI and `Puck` for Gemini.
+    #[arg(long)]
+    voice: Option<String>,
     /// Largest width in pixels of the pictures sent to the model.
     #[arg(long, default_value_t = 1280)]
     picture_width: u32,
-    /// Keychain service that holds the OpenAI API key, used when OPENAI_API_KEY is not set.
-    #[arg(long, default_value = DEFAULT_KEYCHAIN_SERVICE)]
-    keychain_service: String,
-    /// Keychain account that holds the OpenAI API key.
+    /// Keychain service that holds the provider's API key, used when its environment variable is
+    /// not set. Defaults to `openskydrive.openai` or `openskydrive.gemini`.
+    #[arg(long)]
+    keychain_service: Option<String>,
+    /// Keychain account that holds the API key.
     #[arg(long, default_value = DEFAULT_KEYCHAIN_ACCOUNT)]
     keychain_account: String,
     /// Send this text as the first request instead of waiting for speech.
@@ -187,14 +195,14 @@ struct StartOptions {
     #[arg(long)]
     record: bool,
     /// The vision model that `find` asks for exact positions of things the voice model
-    /// cannot aim at by itself. It must accept a reasoning effort. An empty name turns
-    /// `find` off.
-    #[arg(long, default_value = "gpt-6-luna")]
-    locator_model: String,
-    /// The text model `explain` asks to plan a lesson. A fast one keeps the wait short: the
-    /// board shows step 1 within a few seconds. An empty name turns `explain` off.
-    #[arg(long, default_value = osd_board::lesson::DEFAULT_PLANNER_MODEL)]
-    lesson_model: String,
+    /// cannot aim at by itself. Defaults to `gpt-6-luna` for OpenAI and `gemini-3-flash-preview`
+    /// for Gemini. An empty name turns `find` off.
+    #[arg(long)]
+    locator_model: Option<String>,
+    /// The text model `explain` asks to plan a lesson. Defaults to `gpt-6-luna` for OpenAI and
+    /// `gemini-3-flash-preview` for Gemini. An empty name turns `explain` off.
+    #[arg(long)]
+    lesson_model: Option<String>,
     /// The reasoning effort asked of the lesson model; `default` sends none and leaves it to
     /// the model.
     #[arg(long, default_value = osd_board::lesson::DEFAULT_PLANNER_EFFORT,
@@ -244,6 +252,38 @@ struct StartOptions {
     /// Seconds to keep the overlay on screen before exiting with --exit-when-idle.
     #[arg(long, default_value_t = 2.0, value_parser = parse_seconds)]
     linger: f64,
+}
+
+impl StartOptions {
+    /// Selected model provider.
+    fn provider(&self) -> osd_engine::provider::Provider {
+        self.provider
+    }
+
+    /// Resolved realtime model name for the selected provider.
+    fn resolved_model(&self) -> String {
+        self.model.clone().unwrap_or_else(|| self.provider.default_realtime_model().to_owned())
+    }
+
+    /// Resolved voice name for the selected provider.
+    fn resolved_voice(&self) -> String {
+        self.voice.clone().unwrap_or_else(|| self.provider.default_voice().to_owned())
+    }
+
+    /// Resolved keychain service for the selected provider.
+    fn resolved_keychain_service(&self) -> String {
+        self.keychain_service.clone().unwrap_or_else(|| self.provider.default_keychain_service().to_owned())
+    }
+
+    /// Resolved vision locator model name for the selected provider.
+    fn resolved_locator_model(&self) -> String {
+        self.locator_model.clone().unwrap_or_else(|| self.provider.default_locator_model().to_owned())
+    }
+
+    /// Resolved lesson planner model name for the selected provider.
+    fn resolved_lesson_model(&self) -> String {
+        self.lesson_model.clone().unwrap_or_else(|| self.provider.default_lesson_model().to_owned())
+    }
 }
 
 /// Options for the `run` subcommand.
@@ -673,5 +713,30 @@ mod tests {
         assert!(parse_cli(&["cursor-demo", "--tour", "--frames"]).is_err());
         assert!(parse_cli(&["cursor-demo", "--frames"]).is_err());
         assert!(parse_cli(&["cursor-demo", "--frames", "out", "--idle", "3"]).is_err());
+    }
+
+    #[test]
+    fn provider_flag_resolves_gemini_and_openai_defaults() {
+        let Ok(Cli { command: Some(CliCommand::Start(openai)), .. }) = parse_cli(&["start"]) else {
+            panic!("default start should parse");
+        };
+        assert_eq!(openai.provider(), osd_engine::provider::Provider::OpenAi);
+        assert_eq!(openai.resolved_model(), "gpt-realtime-2.1");
+        assert_eq!(openai.resolved_voice(), "marin");
+        assert_eq!(openai.resolved_locator_model(), "gpt-6-luna");
+        assert_eq!(openai.resolved_keychain_service(), "openskydrive.openai");
+
+        let Ok(Cli { command: Some(CliCommand::Start(gemini)), .. }) =
+            parse_cli(&["start", "--provider", "gemini"])
+        else {
+            panic!("gemini start should parse");
+        };
+        assert_eq!(gemini.provider(), osd_engine::provider::Provider::Gemini);
+        assert_eq!(gemini.resolved_model(), "gemini-4-live");
+        assert_eq!(gemini.resolved_voice(), "Puck");
+        assert_eq!(gemini.resolved_locator_model(), "gemini-3-flash-preview");
+        assert_eq!(gemini.resolved_lesson_model(), "gemini-3-flash-preview");
+        assert_eq!(gemini.resolved_keychain_service(), "openskydrive.gemini");
+        assert!(parse_cli(&["start", "--provider", "unknown"]).is_err());
     }
 }

@@ -5,11 +5,14 @@
 //! [`realtime::run`] connects it to the OpenAI Realtime API over a WebSocket.
 
 pub mod cost;
+pub mod engine;
+pub mod gemini;
 pub mod instructions;
 pub mod key_check;
 pub mod line_stream;
 pub mod locate;
 pub mod protocol;
+pub mod provider;
 pub mod realtime;
 pub mod reply_mode;
 pub mod session;
