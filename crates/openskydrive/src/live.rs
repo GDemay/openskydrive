@@ -30,7 +30,7 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use osd_capture::macos::ScreenCapturer;
 use osd_capture::{ChangeDetector, Frame, SettleRule, Settler};
-use osd_command::{AimedAction, Command, MoveTarget, Point, parse_line};
+use osd_command::{AimedAction, Command, DisplayTarget, MoveTarget, Point, parse_line};
 use osd_engine::engine::EngineConfig;
 use osd_engine::language::{self, Language, SharedLanguage};
 use osd_engine::locate::LocateClient;
@@ -41,7 +41,7 @@ use osd_engine::reply_mode::{self, ReplyMode, SharedReplyMode};
 use osd_engine::task_desk::{Nudge, TaskDesk};
 use osd_engine::tutor_mode::{self, SharedTutorMode, TutorMode};
 use osd_engine::{EngineEvent, EngineInput, SAMPLE_RATE, instructions};
-use osd_input::macos::{CgSink, main_display_geometry, monitor_keys};
+use osd_input::macos::{CgSink, display_geometry_for, monitor_keys};
 use osd_input::{Executor, ExecutorConfig, PersonKey, PictureGeometry};
 use osd_overlay::cursor::Signals as MoodSignals;
 use osd_overlay::{Mood, OverlayHandle};
@@ -160,6 +160,8 @@ enum Work {
         text: String,
         turn: u64,
     },
+    /// Switch the watched and controlled display to this `CGDirectDisplayID`.
+    SwitchDisplay(u32),
 }
 
 /// What the conductor reacts to.
@@ -186,6 +188,8 @@ enum Signal {
     Asleep,
     /// The person picked a new language in the menu bar.
     LanguageChanged(Language),
+    /// The person picked a different display in the menu bar.
+    DisplayChanged(u32),
     /// Something the session cannot go on without failed: stop everything, let go of
     /// every key and button, and end with this reason.
     Failed(String),
@@ -250,6 +254,10 @@ struct Shared {
     tutor_mode: SharedTutorMode,
     /// Spoken and transcribed language, shared between the menu, conductor, and network thread.
     language: SharedLanguage,
+    /// `CGDirectDisplayID` currently watched and controlled.
+    active_display_id: AtomicU32,
+    /// Picture dimensions (`width`, `height`) of the currently watched display.
+    active_picture_size: Mutex<(u32, u32)>,
     /// Whether live changes persist to the user's Application Support folder (false in tests).
     persist_settings: bool,
 }
@@ -410,9 +418,30 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         None
     };
 
-    let bounds = CGDisplay::main().bounds();
+    let displays = osd_capture::macos::list_displays();
+    let initial_display = match options.display.as_deref() {
+        Some(selector) => *osd_capture::display::resolve_display(&displays, selector)
+            .with_context(|| format!("unknown display `{selector}`; run `openskydrive displays`"))?,
+        None => displays
+            .iter()
+            .find(|display| display.is_main)
+            .or_else(|| displays.first())
+            .copied()
+            .unwrap_or_else(|| {
+                let bounds = CGDisplay::main().bounds();
+                osd_capture::display::DisplayInfo {
+                    id: CGDisplay::main().id,
+                    index: 1,
+                    is_main: true,
+                    x: bounds.origin.x,
+                    y: bounds.origin.y,
+                    width: bounds.size.width,
+                    height: bounds.size.height,
+                }
+            }),
+    };
     let (width, height) =
-        osd_capture::picture_size(bounds.size.width, bounds.size.height, options.picture_width);
+        osd_capture::picture_size(initial_display.width, initial_display.height, options.picture_width);
     if !options.no_log {
         match session_log::start() {
             Ok(path) => tracing::info!(path = %path.display(), "session log"),
@@ -427,16 +456,17 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     session_log::record(
         "start",
         &format!(
-            "version {} provider {} model {} voice {} picture {width}x{height} audio {} wake word {}",
+            "version {} provider {} model {} voice {} display {} picture {width}x{height} audio {} wake word {}",
             env!("CARGO_PKG_VERSION"),
             provider.word(),
             model_name,
             voice_name,
+            initial_display.index,
             if options.no_audio { "off" } else { "on" },
             if wake_phrase.is_some() { "on" } else { "off" }
         ),
     );
-    let geometry = main_display_geometry(f64::from(width), f64::from(height));
+    let geometry = display_geometry_for(initial_display.id, f64::from(width), f64::from(height));
     let sink = CgSink::new().context("cannot post input; run `openskydrive doctor --request`")?;
     let executor = Executor::new(sink, geometry, ExecutorConfig::default());
     let cancel = executor.cancel_flag();
@@ -445,7 +475,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
 
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    let overlay = osd_overlay::install(mtm, geometry.points_per_pixel)
+    let overlay = osd_overlay::install_on_display(mtm, Some(initial_display.id), geometry.points_per_pixel)
         .context("there is no screen to draw the overlay on")?;
     if options.record {
         // Safe for the model's pictures: the capturer leaves this app's windows out.
@@ -496,6 +526,8 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         }),
         tutor_mode: SharedTutorMode::new(tutor_setting::load()),
         language: SharedLanguage::new(options.language.unwrap_or_else(language_setting::load)),
+        active_display_id: AtomicU32::new(initial_display.id),
+        active_picture_size: Mutex::new((width, height)),
         persist_settings: true,
     });
     session_log::record("reply mode", shared.reply_mode.get().word());
@@ -607,9 +639,12 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     let max_session = (options.session_minutes > 0.0)
         .then(|| Duration::from_secs_f64((options.session_minutes * 60.0).clamp(10.0, 55.0 * 60.0)));
     let network_language = shared.language.clone();
+    let network_shared = Arc::clone(&shared);
     let build_config = move || {
         let language = network_language.get();
-        let mut model_instructions = instructions::build_for_language(width, height, has_locator, language);
+        let (pic_w, pic_h) =
+            *network_shared.active_picture_size.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut model_instructions = instructions::build_for_language(pic_w, pic_h, has_locator, language);
         model_instructions.push_str(&instructions_suffix);
         EngineConfig {
             provider,
@@ -638,7 +673,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
 
     let (work, work_queue) = mpsc::channel();
     let worker = Worker {
-        geometry,
+        geometry: std::cell::Cell::new(geometry),
         executor: Arc::clone(&executor),
         overlay,
         shared: Arc::clone(&shared),
@@ -780,6 +815,17 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
                     let _ = signals.send(Signal::LanguageChanged(language));
                 }
             }),
+            displays: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move || (osd_capture::macos::list_displays(), shared.active_display_id.load(Ordering::SeqCst))
+            }),
+            on_display: Box::new({
+                let signals = signals.clone();
+                move |display_id| {
+                    let _ = signals.send(Signal::DisplayChanged(display_id));
+                }
+            }),
+            display_ids_at_open: std::cell::RefCell::new(Vec::new()),
             on_stop: Box::new({
                 let signals = signals.clone();
                 let shared = Arc::clone(&menu_shared);
@@ -1502,6 +1548,10 @@ impl Conductor {
                     }
                     continue;
                 }
+                Signal::DisplayChanged(display_id) => {
+                    self.send_work(Work::SwitchDisplay(display_id));
+                    continue;
+                }
                 Signal::WordsOverdue(item_id) => {
                     let step = self.gate.on_timeout(&item_id);
                     self.follow(step);
@@ -2203,7 +2253,7 @@ const MAX_REFUSALS: u32 = 3;
 /// Executes commands and takes pictures, one thing at a time.
 struct Worker {
     locator: Option<Locator>,
-    geometry: PictureGeometry,
+    geometry: std::cell::Cell<PictureGeometry>,
     executor: SharedExecutor,
     overlay: OverlayHandle,
     shared: Arc<Shared>,
@@ -2361,6 +2411,18 @@ impl Worker {
                     session_log::record("task", "news dropped: overtaken");
                 }
                 Work::Tell { text, .. } => self.shared.send(EngineInput::Announce(text)),
+                Work::SwitchDisplay(display_id) => {
+                    match self.switch_display_by_id(display_id, &mut capturer) {
+                        Ok(note) => {
+                            self.shared.send(EngineInput::Context(note));
+                            if let Some(frame) = self.capture(&mut capturer) {
+                                detector.remember(&frame);
+                                self.shared.send(EngineInput::Picture(frame.jpeg));
+                            }
+                        }
+                        Err(reason) => tracing::warn!(reason, "could not switch display from menu"),
+                    }
+                }
                 Work::Nudge(text) => {
                     // Sent even if the person has just started speaking: like any reply, its
                     // answer is paused or cut off for them by the gate.
@@ -2454,8 +2516,8 @@ impl Worker {
             session_log::record("click", "the screen looks the same as before it");
         }
         let zoom = picture.as_ref().and(log.zoom()).and_then(|point| {
-            let region =
-                osd_capture::zoom_region(point.x, point.y, self.geometry.width, self.geometry.height);
+            let geometry = self.geometry.get();
+            let region = osd_capture::zoom_region(point.x, point.y, geometry.width, geometry.height);
             let frame = self.capture_zoom(capturer, region)?;
             log.set_zoom_note(batch::zoom_note(region));
             Some(frame.jpeg)
@@ -3359,9 +3421,14 @@ impl Worker {
             tracing::info!(app, "no picture taken while a protected app is frontmost");
             return None;
         }
-        self.exit_if_display_changed();
+        self.sync_display_if_changed(capturer);
         if capturer.is_none() {
-            match ScreenCapturer::new(self.picture_width, batch::is_hidden_from_pictures) {
+            let display_id = self.shared.active_display_id.load(Ordering::SeqCst);
+            match ScreenCapturer::for_display(
+                Some(display_id),
+                self.picture_width,
+                batch::is_hidden_from_pictures,
+            ) {
                 Ok(created) => *capturer = Some(created),
                 Err(error) => tracing::error!(%error, "screen capture is unavailable"),
             }
@@ -3390,11 +3457,12 @@ impl Worker {
             let mut executor = lock(&self.executor);
             // A step `act` would refuse anyway is refused before asking, and nothing is read
             // from a protected window to show on the chip.
-            runner::touched_places(&mut executor, command, self.geometry)
+            let geometry = self.geometry.get();
+            runner::touched_places(&mut executor, command, geometry)
                 .and_then(|places| runner::refuse_protected_window(&places))
                 .map_err(|error| error.to_string())?;
             let Some(found) =
-                runner::risk_of(&mut executor, command, self.geometry).map_err(|error| error.to_string())?
+                runner::risk_of(&mut executor, command, geometry).map_err(|error| error.to_string())?
             else {
                 return Ok(None);
             };
@@ -3460,8 +3528,8 @@ impl Worker {
                 executor.execute(&back).map_err(|error| error.to_string())?;
             }
             let pointer = executor.pointer_in_picture().map_err(|error| error.to_string())?;
-            let again =
-                runner::risk_of(&mut executor, command, self.geometry).map_err(|error| error.to_string())?;
+            let again = runner::risk_of(&mut executor, command, self.geometry.get())
+                .map_err(|error| error.to_string())?;
             (again, pointer)
         };
         // A key combination has no label to compare: the app it goes to must be the same.
@@ -3507,7 +3575,7 @@ impl Worker {
         if !log.is_untouched() {
             std::thread::sleep(SETTLE);
         }
-        let (fresh, now_from) = runner::reading(self.geometry).map_err(|error| error.to_string())?;
+        let (fresh, now_from) = runner::reading(self.geometry.get()).map_err(|error| error.to_string())?;
         // A sound during the reading pauses the assistant as it does between lines. A long
         // pause leaves time for the window to change under the place just read.
         let paused_for = self.wait_while_held(turn);
@@ -3546,7 +3614,7 @@ impl Worker {
             _ => {}
         }
         // The middle of the part on the picture, where `read` said it is.
-        let Some(middle) = runner::picture_middle(self.geometry, now.frame) else {
+        let Some(middle) = runner::picture_middle(self.geometry.get(), now.frame) else {
             return Err(format!("#{number} is no longer on the screen; use `read` again"));
         };
         let click = Command::Click { button: osd_command::MouseButton::Left, count: 1, at: Some(middle) };
@@ -3664,7 +3732,7 @@ impl Worker {
     /// for. The option is left out of the message, which may be logged.
     fn check_picked(&self, number: usize, menu: &osd_inspect::read::Ref, option: &str) -> Result<(), String> {
         std::thread::sleep(SETTLE);
-        let (fresh, _) = runner::reading(self.geometry).map_err(|error| error.to_string())?;
+        let (fresh, _) = runner::reading(self.geometry.get()).map_err(|error| error.to_string())?;
         // Found by place, not name: a menu named after its choice changes name with it.
         let Some(found) = osd_inspect::read::find_at(menu, &fresh.refs) else {
             return Err(format!(
@@ -3684,22 +3752,108 @@ impl Worker {
         }
     }
 
-    /// Ends the session if the main display is no longer the one the session was set up for.
-    /// Coordinates, the model's instructions and the picture size all depend on it, and
-    /// carrying on would put clicks in the wrong place.
-    fn exit_if_display_changed(&self) {
-        let bounds = CGDisplay::main().bounds();
-        let expected = self.geometry;
-        let is_same = (bounds.origin.x - expected.display_origin.x).abs() < 0.5
-            && (bounds.origin.y - expected.display_origin.y).abs() < 0.5
-            && (bounds.size.width - expected.width * expected.points_per_pixel).abs() < 1.0
-            && (bounds.size.height - expected.height * expected.points_per_pixel).abs() < 2.0;
+    /// Adapts geometry, capturer, and overlay dynamically when the active display's resolution
+    /// or topology changes (for example plugging/unplugging an external monitor), instead of
+    /// aborting the session.
+    fn sync_display_if_changed(&self, capturer: &mut Option<ScreenCapturer>) {
+        let active_id = self.shared.active_display_id.load(Ordering::SeqCst);
+        let displays = osd_capture::macos::list_displays();
+        let current = displays
+            .iter()
+            .find(|display| display.id == active_id)
+            .or_else(|| displays.iter().find(|display| display.is_main))
+            .or_else(|| displays.first())
+            .copied();
+        let Some(info) = current else { return };
+        let expected = self.geometry.get();
+        let is_same = info.id == active_id
+            && (info.x - expected.display_origin.x).abs() < 0.5
+            && (info.y - expected.display_origin.y).abs() < 0.5
+            && (info.width - expected.width * expected.points_per_pixel).abs() < 1.0
+            && (info.height - expected.height * expected.points_per_pixel).abs() < 2.0;
         if !is_same {
-            release(&self.executor);
-            session_log::record("error", "the main display changed");
-            tracing::error!("the main display changed; start a new session");
-            exit_on_failure("the main display changed, and positions on it would no longer be right");
+            if let Ok(note) = self.apply_display(info, capturer) {
+                self.shared.send(EngineInput::Context(note));
+            }
         }
+    }
+
+    /// Switches capture, input geometry, and overlay to `display_id`.
+    fn switch_display_by_id(
+        &self,
+        display_id: u32,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Result<String, String> {
+        let displays = osd_capture::macos::list_displays();
+        let info = displays
+            .iter()
+            .find(|display| display.id == display_id)
+            .copied()
+            .ok_or_else(|| "that display is no longer connected".to_owned())?;
+        self.apply_display(info, capturer)
+    }
+
+    /// Resolves and runs a `display` command (`list`, `main`, `next`, `front`, or `N`).
+    fn switch_display_target(
+        &self,
+        target: DisplayTarget,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Result<String, String> {
+        let displays = osd_capture::macos::list_displays();
+        let active_id = self.shared.active_display_id.load(Ordering::SeqCst);
+        if target == DisplayTarget::List {
+            return Ok(osd_capture::display::format_display_list(&displays, Some(active_id)));
+        }
+        let chosen = match target {
+            DisplayTarget::List => unreachable!(),
+            DisplayTarget::Main => osd_capture::display::resolve_display(&displays, "main").copied(),
+            DisplayTarget::Next => osd_capture::display::next_display(&displays, active_id).copied(),
+            DisplayTarget::Front => {
+                let frame = osd_inspect::macos::frontmost_window_frame()
+                    .ok_or_else(|| "could not read the frontmost window's position".to_owned())?;
+                let cx = frame.x + frame.width / 2.0;
+                let cy = frame.y + frame.height / 2.0;
+                osd_capture::display::display_containing_point(&displays, cx, cy).copied()
+            }
+            DisplayTarget::Index(index) => displays.iter().find(|display| display.index == index).copied(),
+        }
+        .ok_or_else(|| {
+            format!(
+                "no matching display found; connected displays:\n{}",
+                osd_capture::display::format_display_list(&displays, Some(active_id))
+            )
+        })?;
+        self.apply_display(chosen, capturer)
+    }
+
+    /// Applies a new active display to the capturer, input executor, overlay, and shared state.
+    fn apply_display(
+        &self,
+        info: osd_capture::display::DisplayInfo,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Result<String, String> {
+        let (width, height) = osd_capture::picture_size(info.width, info.height, self.picture_width);
+        let new_capturer =
+            ScreenCapturer::for_display(Some(info.id), self.picture_width, batch::is_hidden_from_pictures)
+                .map_err(|error| format!("could not capture {}: {error}", info.summary()))?;
+        let geometry = display_geometry_for(info.id, f64::from(width), f64::from(height));
+        *capturer = Some(new_capturer);
+        self.geometry.set(geometry);
+        lock(&self.executor).set_geometry(geometry);
+        self.overlay.set_display(info.id, geometry.points_per_pixel);
+        self.shared.active_display_id.store(info.id, Ordering::SeqCst);
+        *self.shared.active_picture_size.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (width, height);
+        // Controls and grids from the previous display no longer match these coordinates.
+        self.forget_refs();
+        *self.grids.borrow_mut() = osd_command::grid::Grids::default();
+        session_log::record("display", &format!("switched to {} (picture {width}x{height})", info.summary()));
+        Ok(format!(
+            "Now viewing {} (picture {width}x{height}; X 0..{}, Y 0..{}).",
+            info.summary(),
+            width.saturating_sub(1),
+            height.saturating_sub(1),
+        ))
     }
 
     fn run_line(&self, line: &str, turn: u64, log: &mut CallLog, capturer: &mut Option<ScreenCapturer>) {
@@ -3858,20 +4012,26 @@ impl Worker {
             log.add_note(&runner::arrange_window(*action)?);
             return Ok(());
         }
+        if let Command::Display(target) = command {
+            let note = self.switch_display_target(*target, capturer)?;
+            log.add_note(&note);
+            return Ok(());
+        }
         if let Command::Grid { name, grid } = command {
             self.grids.borrow_mut().set(name, *grid).map_err(|error| error.to_string())?;
             log.add_note(&grid_note(name, grid));
             return Ok(());
         }
         if matches!(command, Command::Inspect) {
-            let text = runner::inspect_text(self.geometry).map_err(|error| error.to_string())?;
+            let text = runner::inspect_text(self.geometry.get()).map_err(|error| error.to_string())?;
             log.add_note(&text);
             return Ok(());
         }
         if matches!(command, Command::Read) {
             // A failed read leaves no numbers behind that the model might take as current.
             self.refs.borrow_mut().1.clear();
-            let (reading, read_from) = runner::reading(self.geometry).map_err(|error| error.to_string())?;
+            let (reading, read_from) =
+                runner::reading(self.geometry.get()).map_err(|error| error.to_string())?;
             // First, so that no words of the page can stand before it.
             let note = format!("\n{READING_NOTICE}\n{}", reading.text);
             let kept = log.add_note(&note);
@@ -3989,7 +4149,12 @@ impl Worker {
         max_width: Option<u32>,
     ) -> Option<Frame> {
         if capturer.is_none() {
-            match ScreenCapturer::new(self.picture_width, batch::is_hidden_from_pictures) {
+            let display_id = self.shared.active_display_id.load(Ordering::SeqCst);
+            match ScreenCapturer::for_display(
+                Some(display_id),
+                self.picture_width,
+                batch::is_hidden_from_pictures,
+            ) {
                 Ok(new) => *capturer = Some(new),
                 Err(error) => {
                     tracing::warn!(%error, "could not start screen capturer for watch");
@@ -4027,13 +4192,14 @@ impl Worker {
         // A change is a change from the picture the model had, so one that the lines
         // before this one already caused counts. A region is compared from when this starts.
         let mut watch = waiting::Watch::new(condition, up_to, log.before());
+        let geometry = self.geometry.get();
         let region = match condition {
             osd_command::WaitCondition::Changed { region: Some((top_left, bottom_right)) } => {
                 Some(osd_capture::Region {
-                    left: top_left.x.min(self.geometry.width),
-                    top: top_left.y.min(self.geometry.height),
-                    right: bottom_right.x.min(self.geometry.width),
-                    bottom: bottom_right.y.min(self.geometry.height),
+                    left: top_left.x.min(geometry.width),
+                    top: top_left.y.min(geometry.height),
+                    right: bottom_right.x.min(geometry.width),
+                    bottom: bottom_right.y.min(geometry.height),
                 })
             }
             _ => None,
@@ -4192,7 +4358,7 @@ impl Worker {
         }
         // The frontmost app was checked already; this covers a protected window that is
         // visible behind or beside it.
-        runner::touched_places(&mut executor, command, self.geometry)
+        runner::touched_places(&mut executor, command, self.geometry.get())
             .and_then(|places| runner::refuse_protected_window(&places))
             .map_err(|error| error.to_string())?;
         if let Some(target) = cursor_target(command) {
@@ -4320,6 +4486,8 @@ mod tests {
             reply_mode: osd_engine::reply_mode::SharedReplyMode::default(),
             tutor_mode: SharedTutorMode::default(),
             language: SharedLanguage::default(),
+            active_display_id: AtomicU32::new(0),
+            active_picture_size: Mutex::new((1280, 800)),
             persist_settings: false,
         }
     }

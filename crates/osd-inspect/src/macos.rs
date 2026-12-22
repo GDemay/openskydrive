@@ -731,17 +731,48 @@ fn read_element(element: &AXUIElement, depth: usize, budget: &mut Budget) -> Ele
 /// The part of the main screen that the menu bar and the Dock leave free, in global points
 /// measured from the top left, as Accessibility measures them.
 pub fn usable_area(mtm: MainThreadMarker) -> Option<Frame> {
-    // The first screen is the one with the menu bar; global coordinates start at its corner.
-    let screen = NSScreen::screens(mtm).firstObject()?;
-    let whole = screen.frame();
-    let visible = screen.visibleFrame();
-    Some(Frame {
-        x: visible.origin.x - whole.origin.x,
-        // AppKit measures from the bottom of the screen.
-        y: whole.size.height - (visible.origin.y - whole.origin.y) - visible.size.height,
-        width: visible.size.width,
-        height: visible.size.height,
-    })
+    usable_areas(mtm).into_iter().next().map(|(_, frame)| frame)
+}
+
+/// The usable part of every connected screen (excluding menu bar and Dock), keyed by each
+/// screen's `CGDirectDisplayID`, in global top-left Accessibility coordinates.
+pub fn usable_areas(mtm: MainThreadMarker) -> Vec<(u32, Frame)> {
+    use objc2_foundation::{NSNumber, ns_string};
+    let screens = NSScreen::screens(mtm);
+    let Some(primary) = screens.firstObject() else {
+        return Vec::new();
+    };
+    let primary_height = primary.frame().size.height;
+    let key = ns_string!("NSScreenNumber");
+    screens
+        .iter()
+        .filter_map(|screen| {
+            let desc = screen.deviceDescription();
+            let display_id = desc
+                .objectForKey(key)
+                .and_then(|value| value.downcast::<NSNumber>().ok())
+                .map(|number| number.unsignedIntValue())?;
+            let visible = screen.visibleFrame();
+            Some((
+                display_id,
+                Frame {
+                    x: visible.origin.x,
+                    // AppKit measures from the bottom-left of the primary screen.
+                    y: primary_height - (visible.origin.y + visible.size.height),
+                    width: visible.size.width,
+                    height: visible.size.height,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// The global screen frame of the frontmost app's focused window, if readable.
+pub fn frontmost_window_frame() -> Option<Frame> {
+    let (_, application) = frontmost_application().ok()?;
+    let window =
+        attribute(&application, "AXFocusedWindow").and_then(|value| value.downcast::<AXUIElement>().ok())?;
+    frame(&window)
 }
 
 /// Changes the focused window of the frontmost app.

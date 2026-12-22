@@ -78,6 +78,26 @@ pub enum Placement {
     LeftHalf,
     /// The right half.
     RightHalf,
+    /// The top half.
+    TopHalf,
+    /// The bottom half.
+    BottomHalf,
+    /// The top-left quarter.
+    TopLeft,
+    /// The top-right quarter.
+    TopRight,
+    /// The bottom-left quarter.
+    BottomLeft,
+    /// The bottom-right quarter.
+    BottomRight,
+    /// Centered with comfortable margins (70% width x 78% height).
+    Center,
+    /// The left third.
+    LeftThird,
+    /// The center third.
+    CenterThird,
+    /// The right third.
+    RightThird,
     /// All of it.
     Full,
 }
@@ -96,10 +116,38 @@ pub enum WindowChange {
 /// The frame a window gets for `placement` inside `area`, the part of the screen that the
 /// menu bar and the Dock leave free.
 pub fn placed(area: Frame, placement: Placement) -> Frame {
-    let half = (area.width / 2.0).floor();
+    let half_w = (area.width / 2.0).floor();
+    let half_h = (area.height / 2.0).floor();
+    let third_w = (area.width / 3.0).floor();
+    let two_thirds_w = (area.width * 2.0 / 3.0).floor();
     match placement {
-        Placement::LeftHalf => Frame { width: half, ..area },
-        Placement::RightHalf => Frame { x: area.x + half, width: area.width - half, ..area },
+        Placement::LeftHalf => Frame { width: half_w, ..area },
+        Placement::RightHalf => Frame { x: area.x + half_w, width: area.width - half_w, ..area },
+        Placement::TopHalf => Frame { height: half_h, ..area },
+        Placement::BottomHalf => Frame { y: area.y + half_h, height: area.height - half_h, ..area },
+        Placement::TopLeft => Frame { width: half_w, height: half_h, ..area },
+        Placement::TopRight => {
+            Frame { x: area.x + half_w, y: area.y, width: area.width - half_w, height: half_h }
+        }
+        Placement::BottomLeft => {
+            Frame { x: area.x, y: area.y + half_h, width: half_w, height: area.height - half_h }
+        }
+        Placement::BottomRight => Frame {
+            x: area.x + half_w,
+            y: area.y + half_h,
+            width: area.width - half_w,
+            height: area.height - half_h,
+        },
+        Placement::Center => {
+            let width = (area.width * 0.70).floor();
+            let height = (area.height * 0.78).floor();
+            let x = area.x + ((area.width - width) / 2.0).floor();
+            let y = area.y + ((area.height - height) / 2.0).floor();
+            Frame { x, y, width, height }
+        }
+        Placement::LeftThird => Frame { width: third_w, ..area },
+        Placement::CenterThird => Frame { x: area.x + third_w, width: two_thirds_w - third_w, ..area },
+        Placement::RightThird => Frame { x: area.x + two_thirds_w, width: area.width - two_thirds_w, ..area },
         Placement::Full => area,
     }
 }
@@ -264,6 +312,37 @@ mod tests {
         assert_eq!(left.x + left.width, right.x);
         assert_eq!(right.x + right.width, area.x + area.width);
         assert_eq!(placed(area, Placement::Full), area);
+    }
+
+    #[test]
+    fn quarters_thirds_vertical_halves_and_center_tile_without_gaps_or_overlaps() {
+        let area = Frame { x: -1920.0, y: 25.0, width: 1919.0, height: 1055.0 };
+        let top = placed(area, Placement::TopHalf);
+        let bottom = placed(area, Placement::BottomHalf);
+        assert_eq!(top.y + top.height, bottom.y);
+        assert_eq!(bottom.y + bottom.height, area.y + area.height);
+
+        let tl = placed(area, Placement::TopLeft);
+        let tr = placed(area, Placement::TopRight);
+        let bl = placed(area, Placement::BottomLeft);
+        let br = placed(area, Placement::BottomRight);
+        assert_eq!(tl.x + tl.width, tr.x);
+        assert_eq!(tr.x + tr.width, area.x + area.width);
+        assert_eq!(tl.y + tl.height, bl.y);
+        assert_eq!(bl.y + bl.height, area.y + area.height);
+        assert_eq!(br.x, tr.x);
+        assert_eq!(br.y, bl.y);
+
+        let l3 = placed(area, Placement::LeftThird);
+        let c3 = placed(area, Placement::CenterThird);
+        let r3 = placed(area, Placement::RightThird);
+        assert_eq!(l3.x + l3.width, c3.x);
+        assert_eq!(c3.x + c3.width, r3.x);
+        assert_eq!(r3.x + r3.width, area.x + area.width);
+
+        let center = placed(area, Placement::Center);
+        assert!(center.x > area.x && center.x + center.width < area.x + area.width);
+        assert!(center.y > area.y && center.y + center.height < area.y + area.height);
     }
 
     #[test]

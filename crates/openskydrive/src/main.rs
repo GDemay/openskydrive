@@ -91,6 +91,8 @@ enum CliCommand {
     },
     /// Print the frontmost app's interface as a text outline.
     Inspect,
+    /// List connected displays with their indices, resolutions, and origins.
+    Displays,
     /// Take one picture of the screen and write it as a JPEG.
     Capture {
         /// Where to write the picture.
@@ -98,6 +100,9 @@ enum CliCommand {
         /// Largest picture width in pixels.
         #[arg(long, default_value_t = 1280)]
         max_width: u32,
+        /// Display to capture (`main`, `1`, `2`, ..., or a macOS display ID).
+        #[arg(long)]
+        display: Option<String>,
     },
     /// Start a live voice session with the model.
     Start(Box<StartOptions>),
@@ -179,6 +184,9 @@ struct StartOptions {
     /// Largest width in pixels of the pictures sent to the model.
     #[arg(long, default_value_t = 1280)]
     picture_width: u32,
+    /// Initial display to watch and control (`main`, `1`, `2`, ..., or a macOS display ID).
+    #[arg(long)]
+    display: Option<String>,
     /// Keychain service that holds the provider's API key, used when its environment variable is
     /// not set. Defaults to `openskydrive.openai` or `openskydrive.gemini`.
     #[arg(long)]
@@ -337,7 +345,15 @@ fn main() -> anyhow::Result<()> {
             print_stdout(&runner::inspect_text(runner::default_geometry(None))?);
             Ok(())
         }
-        CliCommand::Capture { path, max_width } => capture_once(&resolve(base, &path), max_width),
+        CliCommand::Displays => {
+            let displays = osd_capture::macos::list_displays();
+            let text = osd_capture::display::format_display_list(&displays, None);
+            print_stdout(&format!("{text}\n"));
+            Ok(())
+        }
+        CliCommand::Capture { path, max_width, display } => {
+            capture_once(&resolve(base, &path), max_width, display.as_deref())
+        }
         CliCommand::Start(options) => live::run(*options),
         CliCommand::Logs { path, list } => show_logs(path, list),
         CliCommand::AudioCheck => audio_check::run(),
@@ -401,10 +417,23 @@ fn show_logs(path_only: bool, list: bool) -> anyhow::Result<()> {
 
 /// Takes one picture of the screen and writes it to `path`.
 #[cfg(target_os = "macos")]
-fn capture_once(path: &std::path::Path, max_width: u32) -> anyhow::Result<()> {
+fn capture_once(path: &std::path::Path, max_width: u32, display: Option<&str>) -> anyhow::Result<()> {
     use anyhow::Context;
-    let frame =
-        osd_capture::macos::ScreenCapturer::new(max_width, batch::is_hidden_from_pictures)?.capture()?;
+    let display_id = match display {
+        Some(selector) => {
+            let displays = osd_capture::macos::list_displays();
+            let found = osd_capture::display::resolve_display(&displays, selector)
+                .with_context(|| format!("unknown display `{selector}`; run `openskydrive displays`"))?;
+            Some(found.id)
+        }
+        None => None,
+    };
+    let frame = osd_capture::macos::ScreenCapturer::for_display(
+        display_id,
+        max_width,
+        batch::is_hidden_from_pictures,
+    )?
+    .capture()?;
     std::fs::write(path, &frame.jpeg).with_context(|| format!("could not write {}", path.display()))?;
     tracing::info!(width = frame.width, height = frame.height, bytes = frame.jpeg.len(), "picture written");
     Ok(())
@@ -768,5 +797,21 @@ mod tests {
         };
         assert_eq!(auto_opts.language, Some(osd_engine::language::Language::Auto));
         assert!(parse_cli(&["start", "--language", "klingon"]).is_err());
+    }
+
+    #[test]
+    fn displays_subcommand_and_display_flags_parse() {
+        assert!(matches!(parse_cli(&["displays"]), Ok(Cli { command: Some(CliCommand::Displays), .. })));
+        let Ok(Cli { command: Some(CliCommand::Start(opts)), .. }) = parse_cli(&["start", "--display", "2"])
+        else {
+            panic!("start --display should parse");
+        };
+        assert_eq!(opts.display.as_deref(), Some("2"));
+        let Ok(Cli { command: Some(CliCommand::Capture { display, .. }), .. }) =
+            parse_cli(&["capture", "out.jpg", "--display", "main"])
+        else {
+            panic!("capture --display should parse");
+        };
+        assert_eq!(display.as_deref(), Some("main"));
     }
 }

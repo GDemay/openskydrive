@@ -117,14 +117,34 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 /// Time for the app's window to appear once it is in front.
 const OPEN_SETTLE: Duration = Duration::from_millis(400);
 
-/// The part of the screen windows may fill, read once at start: the screen can only be asked
-/// on the main thread, and commands run on another.
-static USABLE_AREA: std::sync::OnceLock<Option<osd_inspect::Frame>> = std::sync::OnceLock::new();
+/// The usable part of every connected display, read once on the main thread at start.
+static USABLE_AREAS: std::sync::OnceLock<Vec<(u32, osd_inspect::Frame)>> = std::sync::OnceLock::new();
 
-/// Reads the usable part of the screen for later `window` commands. Call it on the main
+/// Reads the usable part of every screen for later `window` commands. Call it on the main
 /// thread before any command runs.
 pub fn remember_usable_area(mtm: MainThreadMarker) {
-    let _ = USABLE_AREA.set(osd_inspect::macos::usable_area(mtm));
+    let _ = USABLE_AREAS.set(osd_inspect::macos::usable_areas(mtm));
+}
+
+/// Picks which display's usable area contains `window_frame` (by center point), falling back
+/// to the first (primary) display.
+fn area_for_window(
+    areas: &[(u32, osd_inspect::Frame)],
+    window_frame: Option<osd_inspect::Frame>,
+) -> Option<(usize, u32, osd_inspect::Frame)> {
+    if areas.is_empty() {
+        return None;
+    }
+    if let Some(win) = window_frame {
+        let cx = win.x + win.width / 2.0;
+        let cy = win.y + win.height / 2.0;
+        if let Some((index, &(id, area))) = areas.iter().enumerate().find(|(_, (_, area))| {
+            cx >= area.x && cx <= area.x + area.width && cy >= area.y && cy <= area.y + area.height
+        }) {
+            return Some((index, id, area));
+        }
+    }
+    areas.first().map(|&(id, area)| (0, id, area))
 }
 
 /// Carries out `window ACTION` on the frontmost window and says what happened.
@@ -133,21 +153,80 @@ pub fn remember_usable_area(mtm: MainThreadMarker) {
 /// Returns a message for the model when the window could not be changed.
 pub fn arrange_window(action: WindowAction) -> Result<String, String> {
     use osd_inspect::{Placement, WindowChange, placed};
+    let areas = USABLE_AREAS.get().map(Vec::as_slice).unwrap_or_default();
+    let window_frame = osd_inspect::macos::frontmost_window_frame();
+    let current = area_for_window(areas, window_frame);
     let place = |placement| {
-        let area = USABLE_AREA.get().copied().flatten().ok_or("the screen's size is not known")?;
+        let (_, _, area) = current.ok_or("the screen's size is not known")?;
         Ok::<_, String>(WindowChange::Place(placed(area, placement)))
     };
     let (change, done) = match action {
-        WindowAction::Left => (place(Placement::LeftHalf)?, "The window fills the left half of the screen."),
-        WindowAction::Right => {
-            (place(Placement::RightHalf)?, "The window fills the right half of the screen.")
+        WindowAction::Left => {
+            (place(Placement::LeftHalf)?, "The window fills the left half of the screen.".to_owned())
         }
-        WindowAction::Maximize => (place(Placement::Full)?, "The window fills the screen."),
-        WindowAction::Minimize => (WindowChange::Minimize, "The window is in the Dock."),
-        WindowAction::Close => (WindowChange::Close, "The window is closed."),
+        WindowAction::Right => {
+            (place(Placement::RightHalf)?, "The window fills the right half of the screen.".to_owned())
+        }
+        WindowAction::Top => {
+            (place(Placement::TopHalf)?, "The window fills the top half of the screen.".to_owned())
+        }
+        WindowAction::Bottom => {
+            (place(Placement::BottomHalf)?, "The window fills the bottom half of the screen.".to_owned())
+        }
+        WindowAction::TopLeft => {
+            (place(Placement::TopLeft)?, "The window fills the top-left quarter of the screen.".to_owned())
+        }
+        WindowAction::TopRight => {
+            (place(Placement::TopRight)?, "The window fills the top-right quarter of the screen.".to_owned())
+        }
+        WindowAction::BottomLeft => (
+            place(Placement::BottomLeft)?,
+            "The window fills the bottom-left quarter of the screen.".to_owned(),
+        ),
+        WindowAction::BottomRight => (
+            place(Placement::BottomRight)?,
+            "The window fills the bottom-right quarter of the screen.".to_owned(),
+        ),
+        WindowAction::Center => {
+            (place(Placement::Center)?, "The window is centered on the screen.".to_owned())
+        }
+        WindowAction::LeftThird => {
+            (place(Placement::LeftThird)?, "The window fills the left third of the screen.".to_owned())
+        }
+        WindowAction::CenterThird => {
+            (place(Placement::CenterThird)?, "The window fills the center third of the screen.".to_owned())
+        }
+        WindowAction::RightThird => {
+            (place(Placement::RightThird)?, "The window fills the right third of the screen.".to_owned())
+        }
+        WindowAction::NextDisplay => {
+            if areas.len() < 2 {
+                return Err("only one display is connected".to_owned());
+            }
+            let (current_index, _, _) = current.ok_or("the screen's size is not known")?;
+            let next_index = (current_index + 1) % areas.len();
+            let (_, target_area) = areas[next_index];
+            let target_frame = match window_frame {
+                Some(win) if win.width > 1.0 && win.height > 1.0 => {
+                    let width = win.width.min(target_area.width);
+                    let height = win.height.min(target_area.height);
+                    osd_inspect::Frame {
+                        x: target_area.x + ((target_area.width - width) / 2.0).floor(),
+                        y: target_area.y + ((target_area.height - height) / 2.0).floor(),
+                        width,
+                        height,
+                    }
+                }
+                _ => placed(target_area, Placement::Center),
+            };
+            (WindowChange::Place(target_frame), format!("Moved the window to display {}.", next_index + 1))
+        }
+        WindowAction::Maximize => (place(Placement::Full)?, "The window fills the screen.".to_owned()),
+        WindowAction::Minimize => (WindowChange::Minimize, "The window is in the Dock.".to_owned()),
+        WindowAction::Close => (WindowChange::Close, "The window is closed.".to_owned()),
     };
     osd_inspect::macos::change_frontmost_window(change).map_err(|error| error.to_string())?;
-    Ok(done.to_owned())
+    Ok(done)
 }
 
 /// Brings an app to the front by name, starting it if needed, and waits until it is there.
@@ -589,9 +668,9 @@ impl Worker {
                 "finding things by description needs a live session; it is not available in run".to_owned(),
             ));
         }
-        if matches!(command, Command::Wait { .. } | Command::Watch { .. }) {
+        if matches!(command, Command::Wait { .. } | Command::Watch { .. } | Command::Display(_)) {
             return Err(InputError::Other(
-                "waiting for or watching the screen needs a live session; it is not available in run"
+                "waiting, watching, or switching displays needs a live session; it is not available in run"
                     .to_owned(),
             ));
         }

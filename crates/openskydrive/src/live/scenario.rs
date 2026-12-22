@@ -91,6 +91,8 @@ impl Harness {
             reply_mode: osd_engine::reply_mode::SharedReplyMode::default(),
             tutor_mode: osd_engine::tutor_mode::SharedTutorMode::default(),
             language: osd_engine::language::SharedLanguage::new(options.language.unwrap_or_default()),
+            active_display_id: AtomicU32::new(0),
+            active_picture_size: Mutex::new((1280, 800)),
             persist_settings: false,
         });
         let (work, work_queue) = mpsc::channel();
@@ -1821,6 +1823,16 @@ mod tests {
                 |input| matches!(input, EngineInput::Context(text) if text.contains("French")),
             ),
             Step::Input(EngineInput::Renew),
+        ]);
+    }
+
+    #[test]
+    fn switching_display_from_menu_queues_switch_work() {
+        Harness::start(&[]).play(vec![
+            event(EngineEvent::Ready),
+            Step::Work(Work::Picture),
+            Step::Send(Signal::DisplayChanged(42)),
+            Step::Work(Work::SwitchDisplay(42)),
         ]);
     }
 }

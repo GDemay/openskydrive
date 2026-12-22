@@ -20,7 +20,7 @@ pub use cursor::Mood;
 pub use scene::{Scene, SceneChange, ShapeKey};
 
 #[cfg(target_os = "macos")]
-pub use handle::{OverlayHandle, install};
+pub use handle::{OverlayHandle, install, install_on_display};
 
 #[cfg(target_os = "macos")]
 mod handle {
@@ -56,9 +56,25 @@ mod handle {
     /// `points_per_pixel` is how many screen points one picture pixel covers. Returns `None`
     /// when there is no screen to draw on.
     pub fn install(mtm: MainThreadMarker, points_per_pixel: f64) -> Option<OverlayHandle> {
-        let window = OverlayWindow::new(mtm, points_per_pixel)?;
+        install_on_display(mtm, None, points_per_pixel)
+    }
+
+    /// Creates the overlay window on `display_id` (or the primary display when `None`).
+    pub fn install_on_display(
+        mtm: MainThreadMarker,
+        display_id: Option<u32>,
+        points_per_pixel: f64,
+    ) -> Option<OverlayHandle> {
+        let window = OverlayWindow::new_for_display(mtm, display_id, points_per_pixel)?;
         let window_number = window.window_number();
         OVERLAY.with(|overlay| overlay.replace(Some(window)));
+        if let Some(id) = display_id {
+            CHIP.with(|chip| {
+                if let Some(chip) = chip.borrow().as_ref() {
+                    chip.move_to_display(mtm, id);
+                }
+            });
+        }
         Some(OverlayHandle { window_number })
     }
 
@@ -134,6 +150,23 @@ mod handle {
         /// Updates how many screen points one picture pixel covers.
         pub fn set_points_per_pixel(&self, points_per_pixel: f64) {
             Self::on_main(move |overlay| overlay.set_points_per_pixel(points_per_pixel));
+        }
+
+        /// Moves the overlay and confirmation chip onto `display_id` with `points_per_pixel`.
+        pub fn set_display(&self, display_id: u32, points_per_pixel: f64) {
+            DispatchQueue::main().exec_async(move || {
+                let Some(mtm) = MainThreadMarker::new() else { return };
+                OVERLAY.with(|overlay| {
+                    if let Some(window) = overlay.borrow_mut().as_mut() {
+                        window.set_display(mtm, display_id, points_per_pixel);
+                    }
+                });
+                CHIP.with(|chip| {
+                    if let Some(chip) = chip.borrow().as_ref() {
+                        chip.move_to_display(mtm, display_id);
+                    }
+                });
+            });
         }
 
         /// Renders the overlay to a PNG file, with every drawing complete, and waits until

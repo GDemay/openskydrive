@@ -1,5 +1,6 @@
 //! Capture of the primary display through ScreenCaptureKit.
 
+use crate::display::{DisplayInfo, assign_indices};
 use crate::{CaptureError, Frame, PixelLayout, Pixels, Region, TextLevel, picture_size, thumbnail};
 use block2::RcBlock;
 use objc2::AnyThread;
@@ -7,7 +8,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImageCompressionFactor};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGImage, CGMainDisplayID};
+use objc2_core_graphics::{CGDisplayBounds, CGGetActiveDisplayList, CGImage, CGMainDisplayID};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCRunningApplication, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
@@ -32,6 +33,37 @@ pub fn has_capture_permission() -> bool {
     unsafe { CGPreflightScreenCaptureAccess() }
 }
 
+/// Lists all active displays in deterministic order: main display first (`index = 1`), then
+/// remaining displays sorted left-to-right.
+pub fn list_displays() -> Vec<DisplayInfo> {
+    const MAX_DISPLAYS: u32 = 16;
+    let mut ids = [0_u32; MAX_DISPLAYS as usize];
+    let mut count = 0_u32;
+    // SAFETY: `ids` has capacity for `MAX_DISPLAYS` `u32` values and `count` is a valid out-pointer.
+    let status = unsafe { CGGetActiveDisplayList(MAX_DISPLAYS, ids.as_mut_ptr(), &mut count) };
+    if status != objc2_core_graphics::CGError::Success || count == 0 {
+        return Vec::new();
+    }
+    let main_id = CGMainDisplayID();
+    let displays: Vec<DisplayInfo> = ids
+        .into_iter()
+        .take(count as usize)
+        .map(|id| {
+            let bounds = CGDisplayBounds(id);
+            DisplayInfo {
+                id,
+                index: 0,
+                is_main: id == main_id,
+                x: bounds.origin.x,
+                y: bounds.origin.y,
+                width: bounds.size.width,
+                height: bounds.size.height,
+            }
+        })
+        .collect();
+    assign_indices(displays)
+}
+
 /// Decides, from an app's bundle identifier, whether its windows are left out of pictures.
 pub type HiddenApp = fn(&str) -> bool;
 
@@ -41,9 +73,10 @@ struct Handoff(Retained<SCContentFilter>);
 // by exactly one thread; nothing retains a second reference.
 unsafe impl Send for Handoff {}
 
-/// Takes pictures of the primary display. Windows that opt out of screen sharing, such as the
+/// Takes pictures of a display. Windows that opt out of screen sharing, such as the
 /// OpenSkyDrive overlay, do not appear in them, and neither do the windows of hidden apps.
 pub struct ScreenCapturer {
+    display_id: u32,
     configuration: Retained<SCStreamConfiguration>,
     is_hidden: HiddenApp,
     width: u32,
@@ -59,10 +92,24 @@ impl ScreenCapturer {
     /// # Errors
     /// Returns an error when permission is missing or macOS reports no display.
     pub fn new(max_width: u32, is_hidden: HiddenApp) -> Result<Self, CaptureError> {
+        Self::for_display(None, max_width, is_hidden)
+    }
+
+    /// Prepares capture of `display_id` (or the primary display when `None`), scaled to at most
+    /// `max_width` pixels wide.
+    ///
+    /// # Errors
+    /// Returns an error when permission is missing or macOS reports no matching display.
+    pub fn for_display(
+        display_id: Option<u32>,
+        max_width: u32,
+        is_hidden: HiddenApp,
+    ) -> Result<Self, CaptureError> {
         if !has_capture_permission() {
             return Err(CaptureError::PermissionDenied);
         }
-        let (_, display_width, display_height) = primary_display_filter(is_hidden)?;
+        let target_id = display_id.unwrap_or_else(|| CGMainDisplayID());
+        let (_, resolved_id, display_width, display_height) = display_filter(Some(target_id), is_hidden)?;
         let (width, height) = picture_size(display_width, display_height, max_width);
         // SAFETY: plain property setters on a configuration object this function owns.
         let configuration = unsafe {
@@ -73,12 +120,18 @@ impl ScreenCapturer {
             configuration
         };
         Ok(Self {
+            display_id: resolved_id,
             configuration,
             is_hidden,
             width,
             height,
             points_per_pixel: display_width / f64::from(width),
         })
+    }
+
+    /// The `CGDirectDisplayID` this capturer watches.
+    pub fn display_id(&self) -> u32 {
+        self.display_id
     }
 
     /// Picture size in pixels.
@@ -211,7 +264,7 @@ impl ScreenCapturer {
         configuration: &SCStreamConfiguration,
         convert: fn(&CGImage) -> Result<T, CaptureError>,
     ) -> Result<T, CaptureError> {
-        let (filter, _, _) = primary_display_filter(self.is_hidden)?;
+        let (filter, _, _, _) = display_filter(Some(self.display_id), self.is_hidden)?;
         let (sender, receiver) = mpsc::channel();
         let handler = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
             // SAFETY: ScreenCaptureKit passes either a valid image or null, and either a valid
@@ -237,41 +290,55 @@ impl ScreenCapturer {
     }
 }
 
-/// Finds the primary display and returns a filter for it, without the hidden apps, together
-/// with the display's size in points.
-fn primary_display_filter(
+/// Finds `display_id` (or the primary display when `None`) and returns a filter for it,
+/// without the hidden apps, together with its resolved display id and size in points.
+fn display_filter(
+    display_id: Option<u32>,
     is_hidden: HiddenApp,
-) -> Result<(Retained<SCContentFilter>, f64, f64), CaptureError> {
+) -> Result<(Retained<SCContentFilter>, u32, f64, f64), CaptureError> {
     let (sender, receiver) = mpsc::channel();
     let handler = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
         // SAFETY: as in `capture`: valid or null, alive for this call.
         let result = match unsafe { (content.as_ref(), error.as_ref()) } {
-            (Some(content), _) => filter_for_primary(content, is_hidden),
+            (Some(content), _) => filter_for_display(content, display_id, is_hidden),
             (None, Some(error)) => Err(CaptureError::System(error.localizedDescription().to_string())),
             (None, None) => Err(CaptureError::NoDisplay),
         };
-        let _ = sender.send(result.map(|(filter, width, height)| (Handoff(filter), width, height)));
+        let _ = sender.send(result.map(|(filter, id, width, height)| (Handoff(filter), id, width, height)));
     });
     // SAFETY: the handler is a heap block that ScreenCaptureKit copies and calls once.
     unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&handler) };
-    let (filter, width, height) = receiver.recv_timeout(TIMEOUT).map_err(|_| CaptureError::TimedOut)??;
-    Ok((filter.0, width, height))
+    let (filter, id, width, height) =
+        receiver.recv_timeout(TIMEOUT).map_err(|_| CaptureError::TimedOut)??;
+    Ok((filter.0, id, width, height))
 }
 
-fn filter_for_primary(
+fn filter_for_display(
     content: &SCShareableContent,
+    requested_id: Option<u32>,
     is_hidden: HiddenApp,
-) -> Result<(Retained<SCContentFilter>, f64, f64), CaptureError> {
+) -> Result<(Retained<SCContentFilter>, u32, f64, f64), CaptureError> {
     let primary_id = CGMainDisplayID();
     let own_pid = std::process::id();
     // SAFETY: property reads and an initialiser on valid ScreenCaptureKit objects.
     unsafe {
         let displays = content.displays();
-        let display = displays
-            .iter()
-            .find(|display| display.displayID() == primary_id)
-            .or_else(|| displays.firstObject())
-            .ok_or(CaptureError::NoDisplay)?;
+        let display = match requested_id {
+            Some(wanted) => displays.iter().find(|display| display.displayID() == wanted),
+            None => None,
+        }
+        .or_else(|| {
+            if requested_id.is_some_and(|wanted| wanted != primary_id) {
+                None
+            } else {
+                displays
+                    .iter()
+                    .find(|display| display.displayID() == primary_id)
+                    .or_else(|| displays.firstObject())
+            }
+        })
+        .ok_or(CaptureError::NoDisplay)?;
+        let resolved_id = display.displayID();
         let hidden: Vec<Retained<SCRunningApplication>> = content
             .applications()
             .iter()
@@ -288,7 +355,7 @@ fn filter_for_primary(
             &NSArray::from_retained_slice(&hidden),
             &NSArray::new(),
         );
-        Ok((filter, display.width() as f64, display.height() as f64))
+        Ok((filter, resolved_id, display.width() as f64, display.height() as f64))
     }
 }
 

@@ -101,7 +101,13 @@ pub fn windows_on_screen() -> Option<Vec<WindowOnScreen>> {
 
 /// Geometry for a picture of the given pixel size that covers the whole main display.
 pub fn main_display_geometry(picture_width: f64, picture_height: f64) -> PictureGeometry {
-    let bounds = CGDisplay::main().bounds();
+    display_geometry_for(CGDisplay::main().id, picture_width, picture_height)
+}
+
+/// Geometry for a picture of the given pixel size that covers the display `display_id`
+/// (preserving arbitrary global origins, including negative coordinates on secondary screens).
+pub fn display_geometry_for(display_id: u32, picture_width: f64, picture_height: f64) -> PictureGeometry {
+    let bounds = CGDisplay::new(display_id).bounds();
     PictureGeometry {
         display_origin: ScreenPoint { x: bounds.origin.x, y: bounds.origin.y },
         points_per_pixel: bounds.size.width / picture_width,

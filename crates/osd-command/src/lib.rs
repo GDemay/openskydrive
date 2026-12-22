@@ -31,12 +31,49 @@ pub enum WindowAction {
     Left,
     /// Fill the right half of the screen.
     Right,
+    /// Fill the top half of the screen.
+    Top,
+    /// Fill the bottom half of the screen.
+    Bottom,
+    /// Fill the top-left quarter of the screen.
+    TopLeft,
+    /// Fill the top-right quarter of the screen.
+    TopRight,
+    /// Fill the bottom-left quarter of the screen.
+    BottomLeft,
+    /// Fill the bottom-right quarter of the screen.
+    BottomRight,
+    /// Center the window comfortably inside the usable screen area.
+    Center,
+    /// Fill the left third of the screen.
+    LeftThird,
+    /// Fill the middle third of the screen.
+    CenterThird,
+    /// Fill the right third of the screen.
+    RightThird,
+    /// Move the window onto the next connected display.
+    NextDisplay,
     /// Fill the screen, below the menu bar and beside the Dock.
     Maximize,
     /// Send the window to the Dock.
     Minimize,
     /// Close the window.
     Close,
+}
+
+/// Which display a `display` command inspects or switches to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayTarget {
+    /// List connected displays and mark the active one.
+    List,
+    /// Switch to the primary display.
+    Main,
+    /// Switch to the next display in order.
+    Next,
+    /// Switch to the display holding the frontmost window.
+    Front,
+    /// Switch to display `N` (1-based).
+    Index(usize),
 }
 
 pub use parse::{
@@ -219,6 +256,8 @@ pub enum Command {
     OpenAddress(String),
     /// Arrange the frontmost window.
     Window(WindowAction),
+    /// List connected displays or switch which display OpenSkyDrive watches and controls.
+    Display(DisplayTarget),
     /// Ask where things are in the picture: descriptions separated by `;`.
     Find(String),
     /// A pointer command aimed at things described in words instead of at coordinates. The

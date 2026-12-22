@@ -159,6 +159,19 @@ impl ConfirmChip {
         self.label.setStringValue(&NSString::from_str(text));
     }
 
+    /// Moves the chip to the top-center of `display_id` (or the primary screen if missing).
+    pub fn move_to_display(&self, mtm: MainThreadMarker, display_id: u32) {
+        let Some(screen) = crate::window::screen_for_display(mtm, Some(display_id)) else {
+            return;
+        };
+        let usable = screen.visibleFrame();
+        let origin = CGPoint::new(
+            usable.origin.x + (usable.size.width - WIDTH) / 2.0,
+            usable.origin.y + usable.size.height - HEIGHT - TOP_GAP,
+        );
+        self.panel.setFrame_display(CGRect::new(origin, CGSize::new(WIDTH, HEIGHT)), true);
+    }
+
     /// Hides the chip; a click after this answers nothing.
     pub fn hide(&self) {
         let state = self.target.ivars();

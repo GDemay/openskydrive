@@ -1,8 +1,8 @@
 //! Text → [`Command`] parsing.
 
 use crate::{
-    AimedAction, Color, Command, ElementAction, HoldTarget, KeyChord, MouseButton, MoveTarget, Point, Shape,
-    ShapeKind, Style, WaitCondition, WindowAction, grid, web_address,
+    AimedAction, Color, Command, DisplayTarget, ElementAction, HoldTarget, KeyChord, MouseButton, MoveTarget,
+    Point, Shape, ShapeKind, Style, WaitCondition, WindowAction, grid, web_address,
 };
 
 /// Longest wait a single `wait` may ask for.
@@ -106,6 +106,7 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
         "watch" => parse_watch(rest),
         "open" => parse_open(rest),
         "window" => parse_window(rest),
+        "display" => parse_display(rest),
         "find" => parse_find(rest),
         "zoom" => parse_point(rest)
             .map(Command::Zoom)
@@ -482,22 +483,49 @@ fn parse_open(rest: &str) -> Result<Command, ParseError> {
     Ok(Command::Open(rest.to_owned()))
 }
 
-/// Parses `window left|right|maximize|minimize|close`.
+/// Parses `window ACTION` for tiling, moving across displays, minimizing, or closing.
 fn parse_window(rest: &str) -> Result<Command, ParseError> {
     let action = match rest.to_ascii_lowercase().as_str() {
         "left" => WindowAction::Left,
         "right" => WindowAction::Right,
+        "top" => WindowAction::Top,
+        "bottom" => WindowAction::Bottom,
+        "top-left" | "topleft" => WindowAction::TopLeft,
+        "top-right" | "topright" => WindowAction::TopRight,
+        "bottom-left" | "bottomleft" => WindowAction::BottomLeft,
+        "bottom-right" | "bottomright" => WindowAction::BottomRight,
+        "center" | "centre" => WindowAction::Center,
+        "left-third" | "leftthird" => WindowAction::LeftThird,
+        "center-third" | "centre-third" | "centerthird" | "middle-third" => WindowAction::CenterThird,
+        "right-third" | "rightthird" => WindowAction::RightThird,
+        "next-display" | "nextdisplay" => WindowAction::NextDisplay,
         "maximize" | "maximise" => WindowAction::Maximize,
         "minimize" | "minimise" => WindowAction::Minimize,
         "close" => WindowAction::Close,
         _ => {
             return Err(usage(
                 "window",
-                "window left, window right, window maximize, window minimize or window close; it acts on the frontmost window",
+                "window left|right|top|bottom|top-left|top-right|bottom-left|bottom-right|center|left-third|center-third|right-third|next-display|maximize|minimize|close; it acts on the frontmost window",
             ));
         }
     };
     Ok(Command::Window(action))
+}
+
+/// Parses `display list|main|next|front|N`.
+fn parse_display(rest: &str) -> Result<Command, ParseError> {
+    const USAGE: &str = "display list|main|next|front|N (1 to 16)";
+    let target = match rest.to_ascii_lowercase().as_str() {
+        "list" => DisplayTarget::List,
+        "main" | "primary" => DisplayTarget::Main,
+        "next" => DisplayTarget::Next,
+        "front" => DisplayTarget::Front,
+        other => match other.parse::<usize>() {
+            Ok(index) if (1..=16).contains(&index) => DisplayTarget::Index(index),
+            _ => return Err(usage("display", USAGE)),
+        },
+    };
+    Ok(Command::Display(target))
 }
 
 /// Parses `find DESCRIPTION; DESCRIPTION`. The text is only ever sent as a description of
@@ -2141,6 +2169,34 @@ mod tests {
             "watch soon",
         ] {
             assert!(is_usage_error(bad, "watch"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn extended_window_actions_and_display_commands_parse() {
+        for (line, expected) in [
+            ("window top", WindowAction::Top),
+            ("window bottom", WindowAction::Bottom),
+            ("window top-left", WindowAction::TopLeft),
+            ("window topright", WindowAction::TopRight),
+            ("window bottom-left", WindowAction::BottomLeft),
+            ("window bottom-right", WindowAction::BottomRight),
+            ("window center", WindowAction::Center),
+            ("window centre", WindowAction::Center),
+            ("window left-third", WindowAction::LeftThird),
+            ("window center-third", WindowAction::CenterThird),
+            ("window right-third", WindowAction::RightThird),
+            ("window next-display", WindowAction::NextDisplay),
+        ] {
+            assert_eq!(parse(line), Command::Window(expected), "{line}");
+        }
+        assert_eq!(parse("display list"), Command::Display(DisplayTarget::List));
+        assert_eq!(parse("display main"), Command::Display(DisplayTarget::Main));
+        assert_eq!(parse("display next"), Command::Display(DisplayTarget::Next));
+        assert_eq!(parse("display front"), Command::Display(DisplayTarget::Front));
+        assert_eq!(parse("display 2"), Command::Display(DisplayTarget::Index(2)));
+        for bad in ["display", "display 0", "display 17", "display left", "display 1 2"] {
+            assert!(is_usage_error(bad, "display"), "{bad}");
         }
     }
 }

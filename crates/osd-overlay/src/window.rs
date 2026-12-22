@@ -55,13 +55,17 @@ pub struct OverlayWindow {
 }
 
 impl OverlayWindow {
-    /// Creates the overlay over the primary display and shows it.
+    /// Creates the overlay over `display_id` (or the primary display when `None`) and shows it.
     ///
     /// Returns `None` when there is no screen to draw on.
-    pub fn new(mtm: MainThreadMarker, points_per_pixel: f64) -> Option<Self> {
+    pub fn new_for_display(
+        mtm: MainThreadMarker,
+        display_id: Option<u32>,
+        points_per_pixel: f64,
+    ) -> Option<Self> {
         // The first screen is the primary display, the same one input coordinates are mapped
         // to. `mainScreen` would follow keyboard focus to another display.
-        let screen = NSScreen::screens(mtm).firstObject()?;
+        let screen = screen_for_display(mtm, display_id)?;
         let frame = screen.frame();
         // SAFETY: called on the main thread with a valid frame; these are the designated
         // initializer's ordinary arguments.
@@ -120,6 +124,26 @@ impl OverlayWindow {
     /// Updates the picture scale, for example after the capture size changes.
     pub fn set_points_per_pixel(&mut self, points_per_pixel: f64) {
         self.points_per_pixel = points_per_pixel;
+    }
+
+    /// Moves and resizes the overlay to cover `display_id` with `points_per_pixel`, clearing
+    /// stale drawings whose coordinates belonged to the previous display.
+    pub fn set_display(&mut self, mtm: MainThreadMarker, display_id: u32, points_per_pixel: f64) {
+        let Some(screen) = screen_for_display(mtm, Some(display_id)) else {
+            return;
+        };
+        let frame = screen.frame();
+        self.window.setFrame_display(frame, true);
+        self.points_per_pixel = points_per_pixel;
+        self.height = frame.size.height;
+        self.backing_scale = self.window.backingScaleFactor();
+        let bounds = CGRect::new(CGPoint::new(0.0, 0.0), frame.size);
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.root.setFrame(bounds);
+        // Drawings from the previous display no longer match the new coordinates.
+        self.apply(&Command::Clear { id: None });
+        CATransaction::commit();
     }
 
     /// Lets screen recordings and screen sharing see the drawings, or hides them again.
@@ -426,6 +450,27 @@ impl OverlayWindow {
 fn cg_color(color: Color) -> CFRetained<CGColor> {
     let channel = |value: u8| CGFloat::from(value) / 255.0;
     CGColor::new_srgb(channel(color.r), channel(color.g), channel(color.b), channel(color.a))
+}
+
+/// Finds the `NSScreen` matching `display_id`, or the primary screen when `None` or missing.
+pub(crate) fn screen_for_display(
+    mtm: MainThreadMarker,
+    display_id: Option<u32>,
+) -> Option<Retained<NSScreen>> {
+    let screens = NSScreen::screens(mtm);
+    if let Some(wanted) = display_id {
+        let key = ns_string!("NSScreenNumber");
+        if let Some(found) = screens.iter().find(|screen| {
+            screen
+                .deviceDescription()
+                .objectForKey(key)
+                .and_then(|value| value.downcast::<NSNumber>().ok())
+                .is_some_and(|number| number.unsignedIntValue() == wanted)
+        }) {
+            return Some(found);
+        }
+    }
+    screens.firstObject()
 }
 
 /// Makes a stroke draw itself from start to end.

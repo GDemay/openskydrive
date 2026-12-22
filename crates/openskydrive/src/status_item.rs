@@ -52,10 +52,28 @@ const COST_ITEM_TAG: isize = 6;
 const TUTOR_TAG: isize = 7;
 /// Marks the "Language" line, whose submenu holds one line per supported language.
 const LANGUAGE_TAG: isize = 9;
+/// Marks the "Display" line, whose submenu holds one line per connected display.
+const DISPLAY_TAG: isize = 100;
 /// The tag of the first mode's line in the "Tutor" submenu; the others follow in menu order.
 const FIRST_TUTOR_MODE_TAG: isize = 10;
 /// The tag of the first language's line in the "Language" submenu.
 const FIRST_LANGUAGE_TAG: isize = 30;
+/// Base tag for dynamically populated display entries (`50..66`).
+const FIRST_DISPLAY_TAG: isize = 50;
+/// Maximum displays listed in the "Display" submenu.
+const MAX_DISPLAY_ITEMS: usize = 16;
+
+/// The menu tag for the 0-based display entry `slot`.
+pub fn display_tag(slot: usize) -> Option<isize> {
+    (slot < MAX_DISPLAY_ITEMS).then(|| FIRST_DISPLAY_TAG + isize::try_from(slot).unwrap_or_default())
+}
+
+/// The 0-based display entry slot for `tag`, or `None` for any other tag.
+pub fn display_slot_for_tag(tag: isize) -> Option<usize> {
+    let offset = tag.checked_sub(FIRST_DISPLAY_TAG)?;
+    let slot = usize::try_from(offset).ok()?;
+    (slot < MAX_DISPLAY_ITEMS).then_some(slot)
+}
 
 /// The tag of `mode`'s line in the "Tutor" submenu.
 pub fn tutor_tag(mode: TutorMode) -> isize {
@@ -135,6 +153,12 @@ pub struct Actions {
     pub language: Box<dyn Fn() -> Language>,
     /// Sets the language the person picked.
     pub on_language: Box<dyn Fn(Language)>,
+    /// Connected displays and the currently watched display ID, read when the menu opens.
+    pub displays: Box<dyn Fn() -> (Vec<osd_capture::display::DisplayInfo>, u32)>,
+    /// Switches the watched display to the selected `CGDirectDisplayID`.
+    pub on_display: Box<dyn Fn(u32)>,
+    /// Snapshot of connected display IDs built when the menu opened, indexed by submenu slot.
+    pub display_ids_at_open: std::cell::RefCell<Vec<u32>>,
     /// Whether listening is paused.
     pub is_paused: Box<dyn Fn() -> bool>,
     /// Listening: stop what the assistant is saying and doing, and pause listening.
@@ -227,6 +251,16 @@ define_class!(
             (self.ivars().on_language)(language);
         }
 
+        #[unsafe(method(chooseDisplay:))]
+        fn choose_display(&self, sender: Option<&AnyObject>) {
+            let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) else { return };
+            let Some(slot) = display_slot_for_tag(item.tag()) else { return };
+            let display_id = self.ivars().display_ids_at_open.borrow().get(slot).copied();
+            if let Some(id) = display_id {
+                (self.ivars().on_display)(id);
+            }
+        }
+
         #[unsafe(method(toggleTask:))]
         fn toggle_task(&self, _sender: Option<&AnyObject>) {
             let actions = self.ivars();
@@ -284,6 +318,15 @@ define_class!(
             }
             if let Some(submenu) = menu.itemWithTag(LANGUAGE_TAG).and_then(|item| item.submenu()) {
                 tick_language(&submenu, (self.ivars().language)());
+            }
+            if let Some(display_item) = menu.itemWithTag(DISPLAY_TAG)
+                && let Some(submenu) = display_item.submenu()
+            {
+                let (displays, active_id) = (self.ivars().displays)();
+                populate_displays(self.mtm(), &submenu, self, &displays, active_id);
+                display_item.setEnabled(displays.len() > 1);
+                *self.ivars().display_ids_at_open.borrow_mut() =
+                    displays.iter().take(MAX_DISPLAY_ITEMS).map(|d| d.id).collect();
             }
             let shown = (self.ivars().task_shown)();
             self.ivars().task_shown_at_open.set(shown);
@@ -404,6 +447,17 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     tick_language(&languages, (target.ivars().language)());
     language.setSubmenu(Some(&languages));
     menu.addItem(&language);
+    let display = menu_item(mtm, ns_string!("Display"), None, &target);
+    display.setTag(DISPLAY_TAG);
+    let display_menu = NSMenu::new(mtm);
+    display_menu.setAutoenablesItems(false);
+    let (displays, active_id) = (target.ivars().displays)();
+    populate_displays(mtm, &display_menu, &target, &displays, active_id);
+    display.setEnabled(displays.len() > 1);
+    *target.ivars().display_ids_at_open.borrow_mut() =
+        displays.iter().take(MAX_DISPLAY_ITEMS).map(|d| d.id).collect();
+    display.setSubmenu(Some(&display_menu));
+    menu.addItem(&display);
     // Hidden until a newer version is known; see `menu_needs_update`.
     let update = menu_item(mtm, ns_string!(""), Some(sel!(openReleases:)), &target);
     update.setTag(UPDATE_ITEM_TAG);
@@ -448,6 +502,26 @@ fn tick_language(submenu: &NSMenu, language: Language) {
     }
 }
 
+/// Rebuilds the "Display" submenu items from connected displays and ticks `active_id`.
+fn populate_displays(
+    mtm: MainThreadMarker,
+    submenu: &NSMenu,
+    target: &MenuTarget,
+    displays: &[osd_capture::display::DisplayInfo],
+    active_id: u32,
+) {
+    submenu.removeAllItems();
+    for (slot, display) in displays.iter().take(MAX_DISPLAY_ITEMS).enumerate() {
+        let line =
+            menu_item(mtm, &NSString::from_str(&display.menu_title()), Some(sel!(chooseDisplay:)), target);
+        if let Some(tag) = display_tag(slot) {
+            line.setTag(tag);
+        }
+        line.setState(tick(display.id == active_id));
+        submenu.addItem(&line);
+    }
+}
+
 /// The tick beside a menu item that is switched on.
 fn tick(is_on: bool) -> NSControlStateValue {
     if is_on { NSControlStateValueOn } else { NSControlStateValueOff }
@@ -476,8 +550,9 @@ fn menu_item(
 #[cfg(test)]
 mod tests {
     use super::{
-        Language, TaskShown, TutorMode, cost_title, icon_title, language_for_tag, language_tag, pause_title,
-        task_toggle_title, tutor_mode_for_tag, tutor_tag, update_title,
+        Language, TaskShown, TutorMode, cost_title, display_slot_for_tag, display_tag, icon_title,
+        language_for_tag, language_tag, pause_title, task_toggle_title, tutor_mode_for_tag, tutor_tag,
+        update_title,
     };
 
     #[test]
@@ -516,6 +591,19 @@ mod tests {
         for tag in [0, 1, 9, 10, 11, 12, 29, 99, -1] {
             assert_eq!(language_for_tag(tag), None, "{tag}");
         }
+    }
+
+    #[test]
+    fn display_tags_round_trip_without_colliding_with_other_menus() {
+        for slot in 0..16 {
+            let tag = display_tag(slot).expect("valid slot");
+            assert_eq!(display_slot_for_tag(tag), Some(slot));
+            assert_eq!(tutor_mode_for_tag(tag), None);
+            assert_eq!(language_for_tag(tag), None);
+        }
+        assert_eq!(display_tag(16), None);
+        assert_eq!(display_slot_for_tag(49), None);
+        assert_eq!(display_slot_for_tag(66), None);
     }
 
     #[test]
