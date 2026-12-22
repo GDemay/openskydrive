@@ -90,6 +90,8 @@ impl Harness {
             menu_seen: AtomicU64::new(0),
             reply_mode: osd_engine::reply_mode::SharedReplyMode::default(),
             tutor_mode: osd_engine::tutor_mode::SharedTutorMode::default(),
+            language: osd_engine::language::SharedLanguage::new(options.language.unwrap_or_default()),
+            persist_settings: false,
         });
         let (work, work_queue) = mpsc::channel();
         let (signals, signal_queue) = mpsc::channel();
@@ -98,6 +100,7 @@ impl Harness {
         let playback = osd_audio::Playback::new(SAMPLE_RATE, SAMPLE_RATE);
         // Each scenario has its own flag, so scenarios running side by side never meet.
         let is_shutting_down: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let initial_language = shared.language.get();
         let conductor = Conductor {
             shared: Arc::clone(&shared),
             work,
@@ -110,7 +113,7 @@ impl Harness {
             options,
             is_ready: Arc::new(AtomicBool::new(false)),
             call_turns: HashMap::new(),
-            gate: gate::Gate::default(),
+            gate: gate::Gate::new(initial_language),
             signals: signals.clone(),
             transcript: batch::Transcript::default(),
             has_started: false,
@@ -1802,5 +1805,22 @@ mod tests {
                 Step::Check("a reply is awaited", |shared| shared.is_reply_expected.load(Ordering::SeqCst)),
             ],
         ));
+    }
+
+    #[test]
+    fn switching_language_updates_state_and_requests_session_renewal() {
+        Harness::start(&[]).play(vec![
+            event(EngineEvent::Ready),
+            Step::Work(Work::Picture),
+            Step::Send(Signal::LanguageChanged(osd_engine::language::Language::French)),
+            Step::Check("language switched to French", |shared| {
+                shared.language.get() == osd_engine::language::Language::French
+            }),
+            Step::InputWhere(
+                "context note names French",
+                |input| matches!(input, EngineInput::Context(text) if text.contains("French")),
+            ),
+            Step::Input(EngineInput::Renew),
+        ]);
     }
 }

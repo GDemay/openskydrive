@@ -265,6 +265,7 @@ async fn play_game(
         settings: SessionSettings {
             instructions: settings_instructions,
             voice: "marin".to_owned(),
+            language: osd_engine::language::Language::English,
             is_text_only: true,
             tools,
         },

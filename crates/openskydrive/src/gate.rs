@@ -4,6 +4,8 @@
 //! for each of those loses the rest of its answer. So a sound only pauses it; it is stopped
 //! for good once the words are known to be something said to it, and carries on otherwise.
 
+use osd_engine::language::Language;
+
 /// What the app should do next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
@@ -48,24 +50,69 @@ pub enum Heard {
 }
 
 /// Sounds people make while listening that carry no meaning.
-const FILLERS: [&str; 17] = [
-    "mm", "mmm", "hm", "hmm", "uh", "um", "oh", "ah", "eh", "er", "erm", "huh", "ha", "aha", "wow", "ooh",
+const FILLERS: &[&str] = &[
+    "mm",
+    "mmm",
+    "hm",
+    "hmm",
+    "uh",
+    "um",
+    "oh",
+    "ah",
+    "eh",
+    "er",
+    "erm",
+    "huh",
+    "ha",
+    "aha",
+    "wow",
+    "ooh",
     "whoa",
+    // Multilingual hesitations and humming
+    "euh",
+    "ben",
+    "bah",
+    "äh",
+    "ähm",
+    "mah",
+    "えー",
+    "あの",
+    "うーん",
+    "어",
+    "음",
+    "嗯",
+    "哦",
+    "呃",
 ];
 
 /// Short words of agreement.
-const ACKNOWLEDGEMENTS: [&str; 6] = ["yeah", "yep", "yup", "mhm", "cool", "nice"];
+const ACKNOWLEDGEMENTS: &[&str] = &[
+    "yeah", "yep", "yup", "mhm", "cool", "nice",
+    // Casual backchannels in other languages (explicit "yes"/"oui"/"ja"/"はい"/"네" remain requests)
+    "ouais", "super", "génial", "genial", "vale", "genau", "prima", "beleza", "legal", "うん", "응",
+];
 
-/// Sorts a transcript into request, acknowledgement or noise.
+/// Sorts an English transcript into request, acknowledgement or noise.
+#[cfg(test)]
 pub fn classify(transcript: &str) -> Heard {
+    classify_for(transcript, Language::English)
+}
+
+/// Sorts a transcript into request, acknowledgement or noise for `language`.
+///
+/// In English mode, non-Latin scripts are treated as noise hallucinations from silence.
+/// In `Auto` or any other language, Unicode words in native scripts are accepted as requests
+/// unless they are known fillers or casual acknowledgements.
+pub fn classify_for(transcript: &str, language: Language) -> Heard {
     let lowered = transcript.to_lowercase();
     let words: Vec<&str> = lowered
         .split(|character: char| !character.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .collect();
-    // Sessions are English for now, so text in another script is noise that was "heard"
-    // as a foreign word.
-    let is_request = |word: &&str| word.is_ascii() && !ACKNOWLEDGEMENTS.contains(word) && !is_filler(word);
+    let is_request = |word: &&str| {
+        let script_ok = if language == Language::English { word.is_ascii() } else { true };
+        script_ok && !ACKNOWLEDGEMENTS.contains(word) && !is_filler(word)
+    };
     if words.iter().any(is_request) {
         return Heard::Request;
     }
@@ -84,6 +131,7 @@ fn is_filler(word: &str) -> bool {
 /// The state of one conversation's microphone gate.
 #[derive(Debug, Default)]
 pub struct Gate {
+    language: Language,
     is_holding: bool,
     is_sound_coming_in: bool,
     /// An acknowledgement was heard during this pause and kept in the conversation.
@@ -93,6 +141,15 @@ pub struct Gate {
 }
 
 impl Gate {
+    /// Creates a gate configured for `language`.
+    pub fn new(language: Language) -> Self {
+        Self { language, ..Self::default() }
+    }
+
+    /// Updates the language used to classify incoming transcripts.
+    pub fn set_language(&mut self, language: Language) {
+        self.language = language;
+    }
     /// True while the person is still making a sound: what they say is not over yet.
     pub fn is_sound_coming_in(&self) -> bool {
         self.is_sound_coming_in
@@ -134,7 +191,7 @@ impl Gate {
         if !self.take_awaited(item_id) {
             return Step::Nothing;
         }
-        let discard = match classify(transcript) {
+        let discard = match classify_for(transcript, self.language) {
             Heard::Request => return self.interrupt(),
             Heard::Acknowledgement => {
                 self.has_kept_words = true;
@@ -158,13 +215,14 @@ impl Gate {
     /// Ends any pause, for when the assistant was stopped some other way. Whether sound is
     /// coming in right now is a fact about the microphone and is kept.
     pub fn reset(&mut self) {
-        *self = Self { is_sound_coming_in: self.is_sound_coming_in, ..Self::default() };
+        *self =
+            Self { language: self.language, is_sound_coming_in: self.is_sound_coming_in, ..Self::default() };
     }
 
     /// Forgets everything, the sound coming in included: listening has paused, so what was
     /// being said will not be heard to its end.
     pub fn clear(&mut self) {
-        *self = Self::default();
+        *self = Self { language: self.language, ..Self::default() };
     }
 
     fn take_awaited(&mut self, item_id: &str) -> bool {
@@ -348,5 +406,30 @@ mod tests {
         gate.clear();
         assert!(!gate.is_sound_coming_in());
         assert!(!gate.is_holding());
+    }
+
+    #[test]
+    fn multilingual_mode_accepts_non_latin_requests_and_localized_backchannels() {
+        // English mode still filters non-Latin silence hallucinations.
+        assert_eq!(classify_for("開いて", Language::English), Heard::Noise);
+        assert_eq!(classify_for("열어줘", Language::English), Heard::Noise);
+        // Non-English and Auto modes accept real non-Latin requests.
+        assert_eq!(classify_for("Ouvre Safari", Language::French), Heard::Request);
+        assert_eq!(classify_for("Arrête", Language::French), Heard::Request);
+        assert_eq!(classify_for("Safariを開いて", Language::Japanese), Heard::Request);
+        assert_eq!(classify_for("打开浏览器", Language::Chinese), Heard::Request);
+        assert_eq!(classify_for("사파리 열어줘", Language::Auto), Heard::Request);
+        // Localized fillers and backchannels work without interrupting.
+        assert_eq!(classify_for("euh", Language::French), Heard::Noise);
+        assert_eq!(classify_for("ouais", Language::French), Heard::Acknowledgement);
+        assert_eq!(classify_for("うん", Language::Japanese), Heard::Acknowledgement);
+        assert_eq!(classify_for("嗯", Language::Chinese), Heard::Noise);
+        // Language survives reset and clear.
+        let mut gate = Gate::new(Language::Japanese);
+        gate.reset();
+        gate.clear();
+        gate.on_speech_started(true);
+        gate.on_speech_stopped("j1");
+        assert_eq!(gate.on_transcript("j1", "止めて"), INTERRUPT_AND_REPLY);
     }
 }

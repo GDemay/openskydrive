@@ -11,6 +11,7 @@ use objc2_app_kit::{
     NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSTimer, NSURL, ns_string};
+use osd_engine::language::Language;
 use osd_engine::tutor_mode::TutorMode;
 use std::cell::Cell;
 use std::sync::{Arc, OnceLock};
@@ -49,8 +50,12 @@ const HEADER: &str = "OpenSkyDrive is listening";
 const COST_ITEM_TAG: isize = 6;
 /// Marks the "Tutor" line, whose submenu holds one line per mode.
 const TUTOR_TAG: isize = 7;
+/// Marks the "Language" line, whose submenu holds one line per supported language.
+const LANGUAGE_TAG: isize = 9;
 /// The tag of the first mode's line in the "Tutor" submenu; the others follow in menu order.
 const FIRST_TUTOR_MODE_TAG: isize = 10;
+/// The tag of the first language's line in the "Language" submenu.
+const FIRST_LANGUAGE_TAG: isize = 30;
 
 /// The tag of `mode`'s line in the "Tutor" submenu.
 pub fn tutor_tag(mode: TutorMode) -> isize {
@@ -61,6 +66,17 @@ pub fn tutor_tag(mode: TutorMode) -> isize {
 /// The mode a line of the "Tutor" submenu stands for, or `None` for any other tag.
 pub fn tutor_mode_for_tag(tag: isize) -> Option<TutorMode> {
     TutorMode::ALL.into_iter().find(|mode| tutor_tag(*mode) == tag)
+}
+
+/// The tag of `language`'s line in the "Language" submenu.
+pub fn language_tag(language: Language) -> isize {
+    let index = Language::ALL.iter().position(|each| *each == language).unwrap_or_default();
+    FIRST_LANGUAGE_TAG + isize::try_from(index).unwrap_or_default()
+}
+
+/// The language a line of the "Language" submenu stands for, or `None` for any other tag.
+pub fn language_for_tag(tag: isize) -> Option<Language> {
+    Language::ALL.into_iter().find(|language| language_tag(*language) == tag)
 }
 
 /// The menu line for the cost so far, such as
@@ -115,6 +131,10 @@ pub struct Actions {
     /// False when the session has no board or no lesson planner: the "Tutor" line is shown
     /// greyed out.
     pub can_tutor: bool,
+    /// The active language; read each time the menu opens since the model can also switch it.
+    pub language: Box<dyn Fn() -> Language>,
+    /// Sets the language the person picked.
+    pub on_language: Box<dyn Fn(Language)>,
     /// Whether listening is paused.
     pub is_paused: Box<dyn Fn() -> bool>,
     /// Listening: stop what the assistant is saying and doing, and pause listening.
@@ -200,6 +220,13 @@ define_class!(
             (self.ivars().on_tutor_mode)(mode);
         }
 
+        #[unsafe(method(chooseLanguage:))]
+        fn choose_language(&self, sender: Option<&AnyObject>) {
+            let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) else { return };
+            let Some(language) = language_for_tag(item.tag()) else { return };
+            (self.ivars().on_language)(language);
+        }
+
         #[unsafe(method(toggleTask:))]
         fn toggle_task(&self, _sender: Option<&AnyObject>) {
             let actions = self.ivars();
@@ -255,6 +282,9 @@ define_class!(
             if let Some(submenu) = menu.itemWithTag(TUTOR_TAG).and_then(|item| item.submenu()) {
                 tick_tutor_mode(&submenu, (self.ivars().tutor_mode)());
             }
+            if let Some(submenu) = menu.itemWithTag(LANGUAGE_TAG).and_then(|item| item.submenu()) {
+                tick_language(&submenu, (self.ivars().language)());
+            }
             let shown = (self.ivars().task_shown)();
             self.ivars().task_shown_at_open.set(shown);
             let title = task_toggle_title(shown);
@@ -268,7 +298,7 @@ define_class!(
             if let Some(item) = menu.itemWithTag(COST_ITEM_TAG) {
                 item.setTitle(&NSString::from_str(&cost_title(&(self.ivars().cost)())));
                 item.setToolTip(Some(ns_string!(
-                    "An estimate from the tokens each answer reports and OpenAI's list prices, not the bill."
+                    "An estimate from the tokens each answer reports and the provider's list prices, not the bill."
                 )));
             }
             let Some(version) = self.ivars().newer_version.get() else { return };
@@ -362,6 +392,18 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     tick_tutor_mode(&modes, (target.ivars().tutor_mode)());
     tutor.setSubmenu(Some(&modes));
     menu.addItem(&tutor);
+    let language = menu_item(mtm, ns_string!("Language"), None, &target);
+    language.setTag(LANGUAGE_TAG);
+    let languages = NSMenu::new(mtm);
+    languages.setAutoenablesItems(false);
+    for lang in Language::ALL {
+        let line = menu_item(mtm, &NSString::from_str(lang.title()), Some(sel!(chooseLanguage:)), &target);
+        line.setTag(language_tag(lang));
+        languages.addItem(&line);
+    }
+    tick_language(&languages, (target.ivars().language)());
+    language.setSubmenu(Some(&languages));
+    menu.addItem(&language);
     // Hidden until a newer version is known; see `menu_needs_update`.
     let update = menu_item(mtm, ns_string!(""), Some(sel!(openReleases:)), &target);
     update.setTag(UPDATE_ITEM_TAG);
@@ -397,6 +439,15 @@ fn tick_tutor_mode(submenu: &NSMenu, mode: TutorMode) {
     }
 }
 
+/// Ticks `language`'s line in the "Language" submenu and unticks the others.
+fn tick_language(submenu: &NSMenu, language: Language) {
+    for each in Language::ALL {
+        if let Some(line) = submenu.itemWithTag(language_tag(each)) {
+            line.setState(tick(each == language));
+        }
+    }
+}
+
 /// The tick beside a menu item that is switched on.
 fn tick(is_on: bool) -> NSControlStateValue {
     if is_on { NSControlStateValueOn } else { NSControlStateValueOff }
@@ -425,8 +476,8 @@ fn menu_item(
 #[cfg(test)]
 mod tests {
     use super::{
-        TaskShown, TutorMode, cost_title, icon_title, pause_title, task_toggle_title, tutor_mode_for_tag,
-        tutor_tag, update_title,
+        Language, TaskShown, TutorMode, cost_title, icon_title, language_for_tag, language_tag, pause_title,
+        task_toggle_title, tutor_mode_for_tag, tutor_tag, update_title,
     };
 
     #[test]
@@ -452,6 +503,18 @@ mod tests {
         // The other lines' tags are never taken for a mode.
         for tag in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, -1, -10, 100, isize::MIN, isize::MAX] {
             assert_eq!(tutor_mode_for_tag(tag), None, "{tag}");
+        }
+    }
+
+    #[test]
+    fn each_language_has_its_own_tag_and_reads_back() {
+        for language in Language::ALL {
+            let tag = language_tag(language);
+            assert_eq!(language_for_tag(tag), Some(language));
+            assert_eq!(tutor_mode_for_tag(tag), None);
+        }
+        for tag in [0, 1, 9, 10, 11, 12, 29, 99, -1] {
+            assert_eq!(language_for_tag(tag), None, "{tag}");
         }
     }
 

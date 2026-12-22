@@ -203,16 +203,19 @@ pub fn setup_message(
     generation_config.insert("maxOutputTokens".to_owned(), json!(crate::protocol::MAX_OUTPUT_TOKENS));
     generation_config.insert("thinkingConfig".to_owned(), json!({ "thinkingLevel": "MINIMAL" }));
     if !is_text && !settings.voice.trim().is_empty() {
-        generation_config.insert(
-            "speechConfig".to_owned(),
+        let mut speech = Map::new();
+        speech.insert(
+            "voiceConfig".to_owned(),
             json!({
-                "voiceConfig": {
-                    "prebuiltVoiceConfig": {
-                        "voiceName": settings.voice.trim(),
-                    }
+                "prebuiltVoiceConfig": {
+                    "voiceName": settings.voice.trim(),
                 }
             }),
         );
+        if let Some(code) = settings.language.bcp47() {
+            speech.insert("languageCode".to_owned(), json!(code));
+        }
+        generation_config.insert("speechConfig".to_owned(), Value::Object(speech));
     }
 
     let session_resumption = match resumption_handle {
@@ -414,7 +417,7 @@ impl GeminiSession {
                 Vec::new()
             }
             // Gemini Live uses native VAD and automatic turn completion for voice.
-            EngineInput::Reply | EngineInput::Discard(_) => Vec::new(),
+            EngineInput::Reply | EngineInput::Discard(_) | EngineInput::Renew => Vec::new(),
         }
     }
 
@@ -768,6 +771,7 @@ where
     tokio::pin!(time_limit, hard_limit, ready_deadline);
     let mut is_ready = false;
     let mut is_renewal_due = false;
+    let mut is_manual_renewal = false;
 
     let end = loop {
         let outgoing: Vec<Value> = tokio::select! {
@@ -780,6 +784,10 @@ where
                 return Err(EngineError::Connection("the service did not accept the session in time".to_owned()));
             }
             input = inputs.recv() => match input {
+                Some(EngineInput::Renew) => {
+                    is_manual_renewal = true;
+                    Vec::new()
+                }
                 Some(input) => session.outgoing(input),
                 None => break SessionEnd::InputsClosed,
             },
@@ -821,6 +829,9 @@ where
                 })?
                 .map_err(|error| EngineError::Connection(error.to_string()))?;
         }
+        if is_manual_renewal && is_ready && !session.is_busy() {
+            break SessionEnd::Renewed;
+        }
         if (is_renewal_due || session.is_go_away()) && is_ready && !session.is_busy() {
             break SessionEnd::TimeLimit;
         }
@@ -841,6 +852,7 @@ mod tests {
         SessionSettings {
             instructions: "You are OpenSkyDrive.".to_owned(),
             voice: "Puck".to_owned(),
+            language: crate::language::Language::English,
             tools: vec![ToolSpec {
                 name: "reply_mode".to_owned(),
                 description: "Switch reply mode.".to_owned(),
@@ -853,6 +865,19 @@ mod tests {
             }],
             is_text_only: false,
         }
+    }
+
+    #[test]
+    fn setup_message_includes_language_code_when_specified_and_omits_for_auto() {
+        let mut french = settings();
+        french.language = crate::language::Language::French;
+        let msg = setup_message("gemini-4-live", &french, ReplyMode::Voice, None);
+        assert_eq!(msg["setup"]["generationConfig"]["speechConfig"]["languageCode"], "fr-FR");
+
+        let mut auto = settings();
+        auto.language = crate::language::Language::Auto;
+        let msg = setup_message("gemini-4-live", &auto, ReplyMode::Voice, None);
+        assert!(msg["setup"]["generationConfig"]["speechConfig"].get("languageCode").is_none());
     }
 
     #[test]

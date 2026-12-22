@@ -78,6 +78,7 @@ mod tests {
         SessionSettings {
             instructions: "test".to_owned(),
             voice: "Puck".to_owned(),
+            language: crate::language::Language::English,
             tools: Vec::new(),
             is_text_only: false,
         }

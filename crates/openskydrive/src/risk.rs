@@ -2,9 +2,9 @@
 //! enrolling, subscribing, sending, deleting, transferring money, donating. Pure: it looks at
 //! the words on what is about to be clicked and at key combinations, nothing else.
 //!
-//! The words are English only. A label in another language is not recognised, and a harmless
-//! button with one of these words ("Send feedback") asks for approval too: a false alarm costs
-//! a click, a missed one could cost money or data.
+//! Recognises English, French, Spanish, German, Italian, Portuguese, Dutch, Japanese, Korean
+//! and Chinese action labels. A harmless button with one of these words ("Send feedback") asks
+//! for approval too: a false alarm costs a click, a missed one could cost money or data.
 
 use osd_command::{Key, KeyChord, Modifiers, NamedKey};
 
@@ -49,7 +49,8 @@ impl Risk {
 }
 
 /// Single words that make a label risky, with the risk they mean.
-const RISKY_WORDS: [(&str, Risk); 34] = [
+const RISKY_WORDS: &[(&str, Risk)] = &[
+    // English
     ("pay", Risk::Pay),
     ("payment", Risk::Pay),
     ("buy", Risk::Buy),
@@ -85,6 +86,156 @@ const RISKY_WORDS: [(&str, Risk); 34] = [
     ("reserve", Risk::Buy),
     ("book", Risk::Buy),
     ("tweet", Risk::Send),
+    // French
+    ("payer", Risk::Pay),
+    ("paiement", Risk::Pay),
+    ("acheter", Risk::Buy),
+    ("achat", Risk::Buy),
+    ("commander", Risk::Buy),
+    ("abonner", Risk::Subscribe),
+    ("envoyer", Risk::Send),
+    ("supprimer", Risk::Delete),
+    ("effacer", Risk::Delete),
+    ("corbeille", Risk::Delete),
+    ("virement", Risk::Transfer),
+    ("transférer", Risk::Transfer),
+    ("transferer", Risk::Transfer),
+    ("publier", Risk::Send),
+    ("soumettre", Risk::Send),
+    // Spanish
+    ("pagar", Risk::Pay),
+    ("pago", Risk::Pay),
+    ("comprar", Risk::Buy),
+    ("compra", Risk::Buy),
+    ("suscribir", Risk::Subscribe),
+    ("suscribirse", Risk::Subscribe),
+    ("enviar", Risk::Send),
+    ("eliminar", Risk::Delete),
+    ("borrar", Risk::Delete),
+    ("papelera", Risk::Delete),
+    ("transferir", Risk::Transfer),
+    ("donar", Risk::Donate),
+    ("publicar", Risk::Send),
+    // German
+    ("bezahlen", Risk::Pay),
+    ("zahlen", Risk::Pay),
+    ("zahlung", Risk::Pay),
+    ("kaufen", Risk::Buy),
+    ("bestellen", Risk::Buy),
+    ("bestellung", Risk::Buy),
+    ("abonnieren", Risk::Subscribe),
+    ("senden", Risk::Send),
+    ("abschicken", Risk::Send),
+    ("absenden", Risk::Send),
+    ("löschen", Risk::Delete),
+    ("entfernen", Risk::Delete),
+    ("papierkorb", Risk::Delete),
+    ("überweisen", Risk::Transfer),
+    ("überweisung", Risk::Transfer),
+    ("spenden", Risk::Donate),
+    ("veröffentlichen", Risk::Send),
+    // Italian
+    ("pagare", Risk::Pay),
+    ("pagamento", Risk::Pay),
+    ("acquistare", Risk::Buy),
+    ("acquista", Risk::Buy),
+    ("comprare", Risk::Buy),
+    ("ordina", Risk::Buy),
+    ("ordinare", Risk::Buy),
+    ("abbonati", Risk::Subscribe),
+    ("abbonarsi", Risk::Subscribe),
+    ("invia", Risk::Send),
+    ("inviare", Risk::Send),
+    ("elimina", Risk::Delete),
+    ("eliminare", Risk::Delete),
+    ("cancella", Risk::Delete),
+    ("cestino", Risk::Delete),
+    ("trasferisci", Risk::Transfer),
+    ("bonifico", Risk::Transfer),
+    ("dona", Risk::Donate),
+    ("donare", Risk::Donate),
+    ("pubblica", Risk::Send),
+    // Portuguese
+    ("assinar", Risk::Subscribe),
+    ("inscrever", Risk::Enroll),
+    ("excluir", Risk::Delete),
+    ("apagar", Risk::Delete),
+    ("lixeira", Risk::Delete),
+    ("doar", Risk::Donate),
+    // Dutch
+    ("betalen", Risk::Pay),
+    ("betaling", Risk::Pay),
+    ("kopen", Risk::Buy),
+    ("abonneren", Risk::Subscribe),
+    ("verzenden", Risk::Send),
+    ("versturen", Risk::Send),
+    ("verwijderen", Risk::Delete),
+    ("prullenbak", Risk::Delete),
+    ("overmaken", Risk::Transfer),
+    ("doneren", Risk::Donate),
+    ("publiceren", Risk::Send),
+];
+
+/// Multi-word risky phrases across languages whose individual words are harmless on their own.
+const RISKY_PHRASES: &[(&[&str], Risk)] = &[
+    (&["check", "out"], Risk::Buy),
+    (&["passer", "commande"], Risk::Buy),
+    (&["faire", "un", "don"], Risk::Donate),
+    (&["hacer", "pedido"], Risk::Buy),
+    (&["finalizar", "compra"], Risk::Buy),
+    (&["zur", "kasse"], Risk::Buy),
+    (&["met", "in", "prullenbak"], Risk::Delete),
+];
+
+/// Risky CJK terms matched as substrings because Japanese, Korean and Chinese buttons rarely
+/// separate words with spaces.
+const RISKY_CJK: &[(&str, Risk)] = &[
+    // Chinese (Simplified & Traditional)
+    ("支付", Risk::Pay),
+    ("付款", Risk::Pay),
+    ("购买", Risk::Buy),
+    ("購買", Risk::Buy),
+    ("下单", Risk::Buy),
+    ("下單", Risk::Buy),
+    ("结算", Risk::Buy),
+    ("結算", Risk::Buy),
+    ("订阅", Risk::Subscribe),
+    ("訂閱", Risk::Subscribe),
+    ("发送", Risk::Send),
+    ("發送", Risk::Send),
+    ("提交", Risk::Send),
+    ("删除", Risk::Delete),
+    ("刪除", Risk::Delete),
+    ("废纸篓", Risk::Delete),
+    ("转账", Risk::Transfer),
+    ("轉帳", Risk::Transfer),
+    ("捐赠", Risk::Donate),
+    ("捐贈", Risk::Donate),
+    // Japanese
+    ("支払", Risk::Pay),
+    ("決済", Risk::Pay),
+    ("購入", Risk::Buy),
+    ("注文", Risk::Buy),
+    ("購読", Risk::Subscribe),
+    ("送信", Risk::Send),
+    ("削除", Risk::Delete),
+    ("ゴミ箱", Risk::Delete),
+    ("振込", Risk::Transfer),
+    ("送金", Risk::Transfer),
+    ("寄付", Risk::Donate),
+    // Korean
+    ("결제", Risk::Pay),
+    ("지불", Risk::Pay),
+    ("구매", Risk::Buy),
+    ("주문", Risk::Buy),
+    ("구독", Risk::Subscribe),
+    ("전송", Risk::Send),
+    ("보내기", Risk::Send),
+    ("삭제", Risk::Delete),
+    ("휴지통", Risk::Delete),
+    ("송금", Risk::Transfer),
+    ("이체", Risk::Transfer),
+    ("기부", Risk::Donate),
 ];
 
 /// Chat apps in which Return in the message box sends it.
@@ -144,14 +295,13 @@ fn has_price(label: &str) -> bool {
         }
     };
     characters.iter().enumerate().any(|(index, character)| {
-        matches!(character, '$' | '£' | '€' | '¥' | '₹')
+        matches!(character, '$' | '£' | '€' | '¥' | '₹' | '₩')
             && (digit_beside(index, 1) || digit_beside(index, -1))
     })
 }
 
 /// The risk a control's label carries, if any: one of [`RISKY_WORDS`] as a whole word,
-/// ignoring case ("Pay now", "Place order", "Move to Trash"; not "Repayment" or
-/// "Unsubscribe").
+/// a known risky phrase, a risky CJK term, or a price.
 pub fn risk_in_label(label: &str) -> Option<Risk> {
     // A soft hyphen or zero-width space inside a word must not split it.
     let lower: String =
@@ -161,9 +311,14 @@ pub fn risk_in_label(label: &str) -> Option<Risk> {
     let by_word = words
         .iter()
         .find_map(|word| RISKY_WORDS.iter().find(|(risky, _)| risky == word).map(|(_, risk)| *risk));
-    // "Check out" is two words, neither risky alone.
-    let is_check_out = words.windows(2).any(|pair| pair == ["check", "out"]);
-    by_word.or_else(|| (is_check_out || has_price(&lower)).then_some(Risk::Buy))
+    let by_phrase = || {
+        RISKY_PHRASES
+            .iter()
+            .find(|(phrase, _)| words.windows(phrase.len()).any(|window| window == *phrase))
+            .map(|(_, risk)| *risk)
+    };
+    let by_cjk = || RISKY_CJK.iter().find(|(term, _)| lower.contains(term)).map(|(_, risk)| *risk);
+    by_word.or_else(by_phrase).or_else(by_cjk).or_else(|| has_price(&lower).then_some(Risk::Buy))
 }
 
 /// The modifiers a press is sent with: its own and those held down by `hold`.
@@ -299,7 +454,7 @@ mod tests {
 
     #[test]
     fn every_risky_word_is_recognised_with_its_risk() {
-        for (word, risk) in RISKY_WORDS {
+        for &(word, risk) in RISKY_WORDS {
             assert_eq!(risk_in_label(word), Some(risk), "{word}");
             assert_eq!(risk_in_label(&word.to_uppercase()), Some(risk), "{word} upper");
             assert_eq!(risk_in_label(&format!("Please {word} now")), Some(risk), "{word} in a phrase");
@@ -319,15 +474,37 @@ mod tests {
 
     #[test]
     fn an_accented_letter_makes_a_different_word() {
+        // Past participle state is not an action button, while accented spaces still split.
         assert_eq!(risk_in_label("Payé"), None);
-        assert_eq!(risk_in_label("Envoyer"), None);
         assert_eq!(risk_in_label("Pay é"), Some(Risk::Pay));
     }
 
     #[test]
-    fn a_non_english_label_is_not_recognised() {
-        assert_eq!(risk_in_label("支付"), None);
-        assert_eq!(risk_in_label("Supprimer"), None);
+    fn multilingual_risky_labels_are_recognised() {
+        for (label, expected) in [
+            ("Payer maintenant", Risk::Pay),
+            ("Envoyer le message", Risk::Send),
+            ("Supprimer", Risk::Delete),
+            ("Passer commande", Risk::Buy),
+            ("Pagar ahora", Risk::Pay),
+            ("Eliminar cuenta", Risk::Delete),
+            ("Jetzt bezahlen", Risk::Pay),
+            ("Löschen", Risk::Delete),
+            ("Zur Kasse gehen", Risk::Buy),
+            ("Acquista ora", Risk::Buy),
+            ("Invia", Risk::Send),
+            ("Excluir arquivo", Risk::Delete),
+            ("Betalen", Risk::Pay),
+            ("Verwijderen", Risk::Delete),
+            ("立即支付", Risk::Pay),
+            ("確認して購入する", Risk::Buy),
+            ("ゴミ箱に入れる", Risk::Delete),
+            ("결제하기", Risk::Pay),
+            ("메시지 전송", Risk::Send),
+            ("₩15000", Risk::Buy),
+        ] {
+            assert_eq!(risk_in_label(label), Some(expected), "{label}");
+        }
     }
 
     #[test]

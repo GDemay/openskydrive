@@ -243,29 +243,36 @@ pub(super) struct WakeListener {
     is_talk_key_on: bool,
 }
 
+/// Configuration for starting a [`WakeListener`].
+pub(super) struct WakeOptions {
+    pub(super) phrase: WakePhrase,
+    pub(super) language: osd_engine::language::Language,
+    pub(super) is_talk_key_on: bool,
+}
+
 impl WakeListener {
     /// Starts listening. The assistant starts asleep.
     ///
     /// # Errors
     /// Returns an error when this Mac cannot recognise speech without the network.
     pub(super) fn start(
-        phrase: WakePhrase,
+        options: WakeOptions,
         shared: Arc<Shared>,
         is_ready: Arc<AtomicBool>,
         work: mpsc::Sender<Work>,
         signals: mpsc::Sender<Signal>,
         playback: Option<Playback>,
-        is_talk_key_on: bool,
     ) -> anyhow::Result<Arc<Self>> {
         let (events, event_queue) = mpsc::channel();
-        let speech = LocalSpeech::start(SAMPLE_RATE, STANDARD_LANGUAGE, move |recognition, event| {
+        let locale = options.language.bcp47().unwrap_or(STANDARD_LANGUAGE);
+        let speech = LocalSpeech::start(SAMPLE_RATE, locale, move |recognition, event| {
             // A closed channel means the session is over.
             let _ = events.send((recognition, event));
         })?;
         shared.is_asleep.store(true, Ordering::SeqCst);
         let listener = Arc::new(Self {
             state: Arc::new(Mutex::new(State {
-                gate: WakeGate::new(phrase, WakeSettings::default()),
+                gate: WakeGate::new(options.phrase, WakeSettings::default()),
                 ring: AudioRing::new(SAMPLE_RATE, KEPT_AUDIO),
                 held_wake: None,
                 talk_key: TalkKey::default(),
@@ -280,7 +287,7 @@ impl WakeListener {
             work,
             signals,
             playback,
-            is_talk_key_on,
+            is_talk_key_on: options.is_talk_key_on,
         });
         session_log::record("wake", "asleep until the name is heard");
         // Hold only a weak reference: `self.speech` owns the sender for `event_queue`, so a strong

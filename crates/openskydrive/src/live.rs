@@ -17,6 +17,7 @@ use crate::StartOptions;
 use crate::batch::{self, CallLog};
 use crate::doctor::{MicrophoneAccess, microphone_access};
 use crate::gate;
+use crate::language_setting;
 use crate::reply_setting;
 use crate::runner::{self, IS_SHUTTING_DOWN, SharedExecutor, lock};
 use crate::session_log;
@@ -31,6 +32,7 @@ use osd_capture::macos::ScreenCapturer;
 use osd_capture::{ChangeDetector, Frame, SettleRule, Settler};
 use osd_command::{AimedAction, Command, MoveTarget, Point, parse_line};
 use osd_engine::engine::EngineConfig;
+use osd_engine::language::{self, Language, SharedLanguage};
 use osd_engine::locate::LocateClient;
 use osd_engine::protocol::SessionSettings;
 use osd_engine::provider::Provider;
@@ -182,6 +184,8 @@ enum Signal {
     WordsOverdue(String),
     /// The assistant went to sleep (`--wake-word`): stop talking and acting.
     Asleep,
+    /// The person picked a new language in the menu bar.
+    LanguageChanged(Language),
     /// Something the session cannot go on without failed: stop everything, let go of
     /// every key and button, and end with this reason.
     Failed(String),
@@ -244,6 +248,10 @@ struct Shared {
     reply_mode: SharedReplyMode,
     /// How readily the model teaches on the board, as the menu or the model last set it.
     tutor_mode: SharedTutorMode,
+    /// Spoken and transcribed language, shared between the menu, conductor, and network thread.
+    language: SharedLanguage,
+    /// Whether live changes persist to the user's Application Support folder (false in tests).
+    persist_settings: bool,
 }
 
 impl Shared {
@@ -487,9 +495,12 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
             reply_setting::load()
         }),
         tutor_mode: SharedTutorMode::new(tutor_setting::load()),
+        language: SharedLanguage::new(options.language.unwrap_or_else(language_setting::load)),
+        persist_settings: true,
     });
     session_log::record("reply mode", shared.reply_mode.get().word());
     session_log::record("tutor mode", shared.tutor_mode.get().word());
+    session_log::record("language", shared.language.get().word());
     let (signals, signal_queue) = mpsc::channel();
 
     let is_ready = Arc::new(AtomicBool::new(false));
@@ -534,9 +545,9 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         }
         None => (None, Vec::new()),
     };
-    let mut model_instructions = instructions::build(width, height, locator.is_some());
+    let mut instructions_suffix = String::new();
     if !tools.is_empty() {
-        model_instructions.push_str(crate::toolbox::INSTRUCTIONS_NOTE);
+        instructions_suffix.push_str(crate::toolbox::INSTRUCTIONS_NOTE);
     }
     // Always offered unless turned off: Stockfish is only looked for when the tool is used,
     // and without it the tool tells the model to choose moves itself.
@@ -553,11 +564,12 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
             description,
             parameters,
         });
-        model_instructions.push_str(&osd_chess::instructions_note(opponents));
+        instructions_suffix.push_str(&osd_chess::instructions_note(opponents));
         std::cell::RefCell::new(osd_chess::ChessTool::with_stockfish())
     });
-    // After the added tools' note: this is the app's own tool.
+    // After the added tools' note: the app's own tools.
     tools.push(reply_mode::tool_spec());
+    tools.push(language::tool_spec());
     // Lessons need the board to show them and a planner to write them.
     let planner = (board.is_some() && !lesson_model.trim().is_empty()).then(|| tutor::Planner {
         provider,
@@ -576,7 +588,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         });
         // Only with the tool: a model told to teach on a board it cannot call would try anyway.
         // Without a planner there is no tutor mode section, so a default rule says when.
-        model_instructions
+        instructions_suffix
             .push_str(&instructions::board_notes(planner.is_some().then(|| shared.tutor_mode.get())));
     }
     if planner.is_some() {
@@ -591,21 +603,30 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     // The mode the instructions were written for; a renewed session reuses them, so a later
     // change is told to it as a note.
     let instructed_tutor_mode = planner.is_some().then(|| shared.tutor_mode.get());
-    let config = EngineConfig {
-        provider,
-        api_key,
-        model: model_name,
-        settings: SessionSettings {
-            instructions: model_instructions,
-            voice: voice_name,
-            tools,
-            is_text_only: false,
-        },
-        max_session: (options.session_minutes > 0.0)
-            .then(|| Duration::from_secs_f64((options.session_minutes * 60.0).clamp(10.0, 55.0 * 60.0))),
+    let has_locator = locator.is_some();
+    let max_session = (options.session_minutes > 0.0)
+        .then(|| Duration::from_secs_f64((options.session_minutes * 60.0).clamp(10.0, 55.0 * 60.0)));
+    let network_language = shared.language.clone();
+    let build_config = move || {
+        let language = network_language.get();
+        let mut model_instructions = instructions::build_for_language(width, height, has_locator, language);
+        model_instructions.push_str(&instructions_suffix);
+        EngineConfig {
+            provider,
+            api_key: api_key.clone(),
+            model: model_name.clone(),
+            settings: SessionSettings {
+                instructions: model_instructions,
+                voice: voice_name.clone(),
+                language,
+                tools: tools.clone(),
+                is_text_only: false,
+            },
+            max_session,
+        }
     };
     spawn_network(
-        config,
+        build_config,
         shared.reply_mode.clone(),
         engine_inputs,
         // A scripted run has nobody to ask again, so it ends with an error instead.
@@ -647,7 +668,11 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     std::thread::spawn(move || worker.run(work_queue));
     if let Some(phrase) = wake_phrase {
         let listener = wake_listener::WakeListener::start(
-            phrase,
+            wake_listener::WakeOptions {
+                phrase,
+                language: shared.language.get(),
+                is_talk_key_on: options.talk_key,
+            },
             Arc::clone(&shared),
             Arc::clone(&is_ready),
             work.clone(),
@@ -655,13 +680,13 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
             // Without echo cancellation the microphone is muted while anything plays, so a
             // chime on waking would silence the first words of the request.
             audio.as_ref().filter(|audio| audio.is_echo_cancelled()).map(osd_audio::AudioIo::playback),
-            options.talk_key,
         )?;
         // Set once, here; nothing else sets it.
         let _ = listener_slot.set(listener);
     }
     spawn_screen_watch(options.watch_seconds, Arc::clone(&shared), Arc::clone(&is_ready), work.clone());
     let menu_executor = Arc::clone(&executor);
+    let initial_language = shared.language.get();
     let conductor = Conductor {
         shared,
         work,
@@ -671,7 +696,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         options,
         is_ready,
         call_turns: HashMap::new(),
-        gate: gate::Gate::default(),
+        gate: gate::Gate::new(initial_language),
         signals: signals.clone(),
         transcript: batch::Transcript::default(),
         has_started: false,
@@ -745,6 +770,16 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
                 }
             }),
             can_tutor,
+            language: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move || shared.language.get()
+            }),
+            on_language: Box::new({
+                let signals = signals.clone();
+                move |language| {
+                    let _ = signals.send(Signal::LanguageChanged(language));
+                }
+            }),
             on_stop: Box::new({
                 let signals = signals.clone();
                 let shared = Arc::clone(&menu_shared);
@@ -1096,7 +1131,38 @@ fn switch_tutor_mode(shared: &Shared, mode: TutorMode, by: &str) -> bool {
     true
 }
 
+/// Sets the session language, at the request of `by`, and keeps the choice for the next
+/// launch. Returns true when it changed.
+fn switch_language(shared: &Shared, language: Language, by: &str) -> bool {
+    if !shared.language.set(language) {
+        return false;
+    }
+    session_log::record("language", &format!("{} by {by}", language.word()));
+    if shared.persist_settings
+        && let Err(error) = language_setting::save(|| shared.language.get())
+    {
+        tracing::warn!(%error, "the language could not be saved");
+    }
+    true
+}
+
 impl Conductor {
+    /// Carries out a `language` call and says what came of it, plus whether the language changed.
+    fn answer_language(&mut self, arguments: &str) -> (String, bool) {
+        match language::requested_language(arguments) {
+            None => (
+                "Not done: `language` must be one of `auto`, `en`, `fr`, `es`, `de`, `it`, `pt`, `nl`, `ja`, `ko`, `zh`."
+                    .to_owned(),
+                false,
+            ),
+            Some(lang) => {
+                let changed = switch_language(&self.shared, lang, "the model");
+                self.gate.set_language(lang);
+                (language::changed_note(lang), changed)
+            }
+        }
+    }
+
     /// Carries out a `tutor_mode` call and says what came of it, for the model.
     fn answer_tutor_mode(&self, arguments: &str) -> String {
         if self.instructed_tutor_mode.is_none() {
@@ -1178,7 +1244,7 @@ fn spawn_screen_watch(
 /// time limit, a dropped network) a new one is started on the same channels; the process
 /// exits when the app closes its side or the connection keeps failing.
 fn spawn_network(
-    config: EngineConfig,
+    build_config: impl Fn() -> EngineConfig + Send + 'static,
     reply_mode: SharedReplyMode,
     mut inputs: UnboundedReceiver<EngineInput>,
     should_renew: bool,
@@ -1216,12 +1282,13 @@ fn spawn_network(
             let event_signals = signals.clone();
             let mut on_event = move |event| event_signals.send(Signal::Engine(event)).is_ok();
             let result = runtime.block_on(osd_engine::engine::run_session(
-                config.clone(),
+                build_config(),
                 reply_mode.clone(),
                 &mut inputs,
                 &mut on_event,
             ));
-            let is_planned = matches!(result, Ok(SessionEnd::TimeLimit));
+            let is_planned = matches!(result, Ok(SessionEnd::TimeLimit | SessionEnd::Renewed));
+            let is_manual_renew = matches!(result, Ok(SessionEnd::Renewed));
             let reason = match result {
                 Ok(SessionEnd::InputsClosed) => {
                     session_log::record("end", "the app closed the session");
@@ -1229,6 +1296,7 @@ fn spawn_network(
                     stop(None);
                 }
                 Ok(SessionEnd::TimeLimit) => "the session reached its time limit".to_owned(),
+                Ok(SessionEnd::Renewed) => "reconnecting with updated session settings".to_owned(),
                 Ok(SessionEnd::ServerClosed) => "the service closed the connection".to_owned(),
                 // A service message can quote part of a refused key.
                 Err(error) => batch::without_key(&error.to_string()),
@@ -1240,11 +1308,15 @@ fn spawn_network(
                 failures += 1;
             }
             // A session that never worked is a setup problem (a bad key, no network): retrying
-            // would only delay the message.
-            let delay = match (should_renew, is_planned, has_worked) {
-                (false, _, _) | (true, false, false) => None,
-                (true, true, _) => Some(Duration::ZERO),
-                (true, false, true) => batch::reconnect_delay(failures),
+            // would only delay the message. Manual renewals (language change) always reconnect.
+            let delay = if is_manual_renew {
+                Some(Duration::ZERO)
+            } else {
+                match (should_renew, is_planned, has_worked) {
+                    (false, _, _) | (true, false, false) => None,
+                    (true, true, _) => Some(Duration::ZERO),
+                    (true, false, true) => batch::reconnect_delay(failures),
+                }
             };
             let Some(delay) = delay else {
                 session_log::record("error", &format!("session failed: {reason}"));
@@ -1420,6 +1492,14 @@ impl Conductor {
                     self.set_reply_active(false);
                     // The sound in progress was cut off and cleared, so its end never comes.
                     self.shared.is_person_speaking.store(false, Ordering::SeqCst);
+                    continue;
+                }
+                Signal::LanguageChanged(language) => {
+                    if switch_language(&self.shared, language, "the menu") {
+                        self.gate.set_language(language);
+                        self.shared.send(EngineInput::Context(language::changed_note(language)));
+                        self.shared.send(EngineInput::Renew);
+                    }
                     continue;
                 }
                 Signal::WordsOverdue(item_id) => {
@@ -1683,6 +1763,30 @@ impl Conductor {
                         zoom: None,
                         should_reply,
                     });
+                }
+                EngineEvent::ToolCall { call_id, name, arguments } if name == language::TOOL_NAME => {
+                    had_call = true;
+                    let turn = self.turn_of(&call_id);
+                    self.call_turns.remove(&call_id);
+                    let should_reply = expects_reply_for_call(turn, self.shared.turn());
+                    let (report, changed) = if should_reply {
+                        self.answer_language(&arguments)
+                    } else {
+                        (format!("Not done: {}.", batch::INTERRUPTED), false)
+                    };
+                    if should_reply {
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
+                    self.shared.send(EngineInput::CallResult {
+                        call_id,
+                        report,
+                        picture: None,
+                        zoom: None,
+                        should_reply,
+                    });
+                    if changed {
+                        self.shared.send(EngineInput::Renew);
+                    }
                 }
                 EngineEvent::ToolCall { call_id, name, arguments } if name == reply_mode::TOOL_NAME => {
                     had_call = true;
@@ -4105,6 +4209,8 @@ mod tests {
             menu_seen: AtomicU64::new(0),
             reply_mode: osd_engine::reply_mode::SharedReplyMode::default(),
             tutor_mode: SharedTutorMode::default(),
+            language: SharedLanguage::default(),
+            persist_settings: false,
         }
     }
 

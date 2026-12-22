@@ -20,6 +20,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         settings: SessionSettings {
             instructions: instructions::build(1280, 828, false),
             voice: "marin".to_owned(),
+            language: osd_engine::language::Language::English,
             tools: Vec::new(),
             is_text_only: false,
         },

@@ -13,6 +13,8 @@ mod gate;
 #[cfg(target_os = "macos")]
 mod key_store;
 #[cfg(target_os = "macos")]
+mod language_setting;
+#[cfg(target_os = "macos")]
 mod live;
 #[cfg(target_os = "macos")]
 mod reply_setting;
@@ -62,6 +64,13 @@ fn resolve(base: Option<&std::path::Path>, path: &std::path::Path) -> std::path:
 /// Parses a model provider name (`openai` or `gemini`).
 fn parse_provider(text: &str) -> Result<osd_engine::provider::Provider, String> {
     osd_engine::provider::Provider::from_word(text).ok_or_else(|| "expected `openai` or `gemini`".to_owned())
+}
+
+/// Parses a session language (`auto`, `en`, `fr`, `es`, `de`, `it`, `pt`, `nl`, `ja`, `ko`, `zh`, or name).
+fn parse_language(text: &str) -> Result<osd_engine::language::Language, String> {
+    osd_engine::language::Language::from_word(text).ok_or_else(|| {
+        "expected `auto`, `en`, `fr`, `es`, `de`, `it`, `pt`, `nl`, `ja`, `ko`, or `zh`".to_owned()
+    })
 }
 
 /// Parses a number of seconds: finite and not negative.
@@ -163,6 +172,10 @@ struct StartOptions {
     /// The voice the model speaks with. Defaults to `marin` for OpenAI and `Puck` for Gemini.
     #[arg(long)]
     voice: Option<String>,
+    /// Spoken and transcribed language (`auto`, `en`, `fr`, `es`, `de`, `it`, `pt`, `nl`, `ja`,
+    /// `ko`, `zh`). Defaults to the saved language preference (English initially).
+    #[arg(long, value_parser = parse_language)]
+    language: Option<osd_engine::language::Language>,
     /// Largest width in pixels of the pictures sent to the model.
     #[arg(long, default_value_t = 1280)]
     picture_width: u32,
@@ -738,5 +751,22 @@ mod tests {
         assert_eq!(gemini.resolved_lesson_model(), "gemini-3-flash-preview");
         assert_eq!(gemini.resolved_keychain_service(), "openskydrive.gemini");
         assert!(parse_cli(&["start", "--provider", "unknown"]).is_err());
+    }
+
+    #[test]
+    fn language_flag_accepts_codes_names_and_auto() {
+        let Ok(Cli { command: Some(CliCommand::Start(opts)), .. }) =
+            parse_cli(&["start", "--language", "fr"])
+        else {
+            panic!("language flag should parse");
+        };
+        assert_eq!(opts.language, Some(osd_engine::language::Language::French));
+        let Ok(Cli { command: Some(CliCommand::Start(auto_opts)), .. }) =
+            parse_cli(&["start", "--language", "auto"])
+        else {
+            panic!("auto language should parse");
+        };
+        assert_eq!(auto_opts.language, Some(osd_engine::language::Language::Auto));
+        assert!(parse_cli(&["start", "--language", "klingon"]).is_err());
     }
 }

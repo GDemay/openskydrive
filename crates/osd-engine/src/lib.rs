@@ -9,6 +9,7 @@ pub mod engine;
 pub mod gemini;
 pub mod instructions;
 pub mod key_check;
+pub mod language;
 pub mod line_stream;
 pub mod locate;
 pub mod protocol;
@@ -74,6 +75,9 @@ pub enum EngineInput {
     /// Forget microphone audio sent but not yet taken into the conversation, because the
     /// assistant went to sleep in the middle of it.
     ClearAudio,
+    /// Gracefully end this session once idle so a fresh connection starts with updated
+    /// settings (such as a new language).
+    Renew,
 }
 
 /// Something the engine tells the app.

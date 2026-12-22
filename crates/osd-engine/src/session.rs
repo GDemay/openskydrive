@@ -170,6 +170,7 @@ impl Session {
                 self.is_cancel_pending = self.is_reply_requested;
                 if self.is_response_active { vec![protocol::response_cancel()] } else { Vec::new() }
             }
+            EngineInput::Renew => Vec::new(),
         }
     }
 
@@ -376,6 +377,7 @@ mod tests {
         Session::new(SessionSettings {
             instructions: "x".to_owned(),
             voice: "marin".to_owned(),
+            language: crate::language::Language::English,
             tools: Vec::new(),
             is_text_only: false,
         })
@@ -599,6 +601,7 @@ mod tests {
         Session::new(SessionSettings {
             instructions: "x".to_owned(),
             voice: "marin".to_owned(),
+            language: crate::language::Language::English,
             tools: vec![tool],
             is_text_only: false,
         })
@@ -864,6 +867,7 @@ mod reply_tests {
         Session::new(SessionSettings {
             instructions: "x".to_owned(),
             voice: "marin".to_owned(),
+            language: crate::language::Language::English,
             tools: Vec::new(),
             is_text_only: false,
         })
