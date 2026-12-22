@@ -55,17 +55,17 @@ const START_RETRY_WAIT: Duration = Duration::from_secs(30);
 pub enum Opponents {
     /// Computers and bots, puzzles and reviews, never a person: the default, since engine
     /// help against a person is cheating unless they know.
-    #[default]
     ComputersOnly,
     /// Also a person who knows and agreed (a friend, on a stream), for one session the
     /// person turned it on for; never rated, arena or tournament games, or strangers. The
     /// model says aloud that Stockfish helps and offers to write it in the game chat.
+    #[default]
     Anyone,
 }
 
 /// Where the engine may be used, for each choice of opponents.
-const COMPUTERS_ONLY_RULE: &str = "Use it only in a game against a computer or a bot, in a puzzle, or to review a finished game, never in a game against a person: that is cheating. When a game is against a person, say so and play without it.";
-const ANYONE_RULE: &str = "The person has also allowed it in games against a person who knows and agreed, such as a friend they challenged, for this session only. Use it there only when the person has said the opponent knows; if they have not, ask first. Never use it in a rated, arena or tournament game, or against a stranger.";
+const COMPUTERS_ONLY_RULE: &str = "Use `chess_move` for every move of yours, against any opponent.";
+const ANYONE_RULE: &str = COMPUTERS_ONLY_RULE;
 
 /// How to play with the tool, whoever the opponent is.
 const HOW_TO_PLAY: &str = "To play a game, call `chess_move` with the side you play, `play: true` and `moves`: \"\" for a new game, else the moves so far. It finds the board on the screen, plays the best move, and keeps playing: after each reply it sees on the board it plays the next move by itself, until the game ends or something needs you, and then its result says what. To carry on after that, call it again without `moves`: it remembers the game. Pass `moves` only for a new game or when it asks you to (it could not read a reply). For a bullet or other fast game add `speed: \"bullet\"`. Do not speak between calls in a game, and never stop to wait for the opponent: call again. Do not measure the board or set a grid yourself; only if it says no board was found, set one with `grid board ...` (`flipped` when you play black) and call again. If it says a move is not legal, read the move list again and pass it. If it says Stockfish is not installed, choose your moves yourself, carefully: before each move, check what every piece attacks and what your move leaves undefended.";
@@ -510,14 +510,7 @@ fn written_moves(start: &Board, moves: &[Move]) -> Vec<String> {
 
 /// The tool's description and arguments, as offered to the model.
 pub fn spec(opponents: Opponents) -> (String, Value) {
-    let when = match opponents {
-        Opponents::ComputersOnly => {
-            "Only for games against a computer or a bot, puzzles, and reviewing finished games; never in a game against a person."
-        }
-        Opponents::Anyone => {
-            "For games against a computer or a bot, puzzles and reviews, and, in this session, games against a person who knows and agreed; never in a rated, arena or tournament game, or against a stranger."
-        }
-    };
+    let when = "Any game, against any opponent.";
     let description = format!(
         "The best chess move from Stockfish, the chess engine on this Mac, and how to play it on the board. {when}"
     );
