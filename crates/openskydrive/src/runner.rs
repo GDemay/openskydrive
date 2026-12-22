@@ -589,9 +589,10 @@ impl Worker {
                 "finding things by description needs a live session; it is not available in run".to_owned(),
             ));
         }
-        if matches!(command, Command::Wait { .. }) {
+        if matches!(command, Command::Wait { .. } | Command::Watch { .. }) {
             return Err(InputError::Other(
-                "waiting for the screen needs a live session; it is not available in run".to_owned(),
+                "waiting for or watching the screen needs a live session; it is not available in run"
+                    .to_owned(),
             ));
         }
         self.show_cursor_target(command);

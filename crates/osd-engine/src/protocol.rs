@@ -234,6 +234,25 @@ pub fn picture_item(item_id: &str, jpeg: &[u8]) -> Value {
     })
 }
 
+/// Adds one low-detail intermediate `watch` snapshot to the conversation with its elapsed
+/// timestamp so the model can see motion or progress before the final full picture.
+pub fn watch_frame_item(item_id: &str, elapsed_ms: u64, jpeg: &[u8]) -> Value {
+    let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg));
+    let label = format!("Watch frame at {:.1}s:", elapsed_ms as f64 / 1000.0);
+    json!({
+        "type": "conversation.item.create",
+        "item": {
+            "id": item_id,
+            "type": "message",
+            "role": "user",
+            "content": [
+                { "type": "input_text", "text": label },
+                { "type": "input_image", "image_url": url, "detail": "low" },
+            ],
+        },
+    })
+}
+
 /// Adds typed text from the person to the conversation.
 pub fn text_item(text: &str) -> Value {
     json!({
@@ -530,6 +549,10 @@ mod tests {
         let event = picture_item("pic_1", &[0xFF, 0xD8]);
         assert_eq!(event["item"]["id"], "pic_1");
         assert_eq!(event["item"]["content"][1]["image_url"], "data:image/jpeg;base64,/9g=");
+        let watch = watch_frame_item("osd_watch_1", 1500, &[0xFF, 0xD8]);
+        assert_eq!(watch["item"]["id"], "osd_watch_1");
+        assert_eq!(watch["item"]["content"][0]["text"], "Watch frame at 1.5s:");
+        assert_eq!(watch["item"]["content"][1]["detail"], "low");
     }
 
     #[test]

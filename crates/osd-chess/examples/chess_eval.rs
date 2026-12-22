@@ -346,6 +346,7 @@ async fn play_game(
                 send(EngineInput::CallResult {
                     call_id,
                     report: act_report(&results, &game.describe()),
+                    watch_frames: Vec::new(),
                     picture: None,
                     zoom: None,
                     should_reply: !is_done(&game),
@@ -394,6 +395,7 @@ async fn play_game(
                 send(EngineInput::CallResult {
                     call_id,
                     report,
+                    watch_frames: Vec::new(),
                     picture: None,
                     zoom: None,
                     should_reply: !is_done(&game),

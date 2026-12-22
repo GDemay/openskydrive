@@ -202,6 +202,7 @@ async fn evaluate(world: &mut dyn World, api_key: &str, model: &str) -> Outcome 
                 send(EngineInput::CallResult {
                     call_id,
                     report,
+                    watch_frames: Vec::new(),
                     picture: None,
                     zoom: None,
                     should_reply: true,
@@ -218,6 +219,7 @@ async fn evaluate(world: &mut dyn World, api_key: &str, model: &str) -> Outcome 
                 send(EngineInput::CallResult {
                     call_id,
                     report,
+                    watch_frames: Vec::new(),
                     picture: None,
                     zoom: None,
                     should_reply: true,

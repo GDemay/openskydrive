@@ -389,11 +389,18 @@ impl GeminiSession {
                 if resampled.is_empty() { Vec::new() } else { vec![audio_input(&resampled)] }
             }
             EngineInput::Picture(jpeg) => vec![video_input(&jpeg)],
-            EngineInput::CallResult { call_id, report, picture, zoom, should_reply: _ } => {
+            EngineInput::CallResult { call_id, report, watch_frames, picture, zoom, should_reply: _ } => {
                 let Some(tool_name) = self.awaiting_results.remove(&call_id) else {
                     return Vec::new();
                 };
                 let mut messages = Vec::new();
+                for frame in watch_frames {
+                    messages.push(client_text(
+                        &format!("Watch frame at {:.1}s:", frame.elapsed_ms as f64 / 1000.0),
+                        false,
+                    ));
+                    messages.push(low_res_video_input(&frame.jpeg));
+                }
                 for jpeg in [picture, zoom].into_iter().flatten() {
                     messages.push(video_input(&jpeg));
                 }
@@ -981,19 +988,22 @@ mod tests {
         );
         assert!(session.is_busy());
 
-        // Returning the call result sends the picture and matching toolResponse.
+        // Returning the call result sends watch frames (low res), full picture, and toolResponse.
         let sent = session.outgoing(EngineInput::CallResult {
             call_id: "call-1".to_owned(),
             report: "Opened Safari.".to_owned(),
+            watch_frames: vec![crate::WatchFrame { jpeg: vec![0xFF, 0xD9], elapsed_ms: 1000 }],
             picture: Some(vec![0xFF, 0xD8]),
             zoom: None,
             should_reply: true,
         });
-        assert_eq!(sent.len(), 2);
-        assert_eq!(sent[0]["realtimeInput"]["video"]["mimeType"], "image/jpeg");
-        assert_eq!(sent[1]["toolResponse"]["functionResponses"][0]["id"], "call-1");
-        assert_eq!(sent[1]["toolResponse"]["functionResponses"][0]["name"], "act");
-        assert_eq!(sent[1]["toolResponse"]["functionResponses"][0]["response"]["result"], "Opened Safari.");
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[0]["clientContent"]["turns"][0]["parts"][0]["text"], "Watch frame at 1.0s:");
+        assert_eq!(sent[1]["realtimeInput"]["mediaResolution"], "MEDIA_RESOLUTION_LOW");
+        assert_eq!(sent[2]["realtimeInput"]["video"]["mimeType"], "image/jpeg");
+        assert_eq!(sent[3]["toolResponse"]["functionResponses"][0]["id"], "call-1");
+        assert_eq!(sent[3]["toolResponse"]["functionResponses"][0]["name"], "act");
+        assert_eq!(sent[3]["toolResponse"]["functionResponses"][0]["response"]["result"], "Opened Safari.");
 
         // Stale call results are ignored cleanly.
         assert!(
@@ -1001,6 +1011,7 @@ mod tests {
                 .outgoing(EngineInput::CallResult {
                     call_id: "call-1".to_owned(),
                     report: "dup".to_owned(),
+                    watch_frames: Vec::new(),
                     picture: None,
                     zoom: None,
                     should_reply: true,
@@ -1259,6 +1270,7 @@ mod tests {
                     let _ = tx_events.send(EngineInput::CallResult {
                         call_id: call_id.clone(),
                         report: "Opened Safari.".to_owned(),
+                        watch_frames: Vec::new(),
                         picture: None,
                         zoom: None,
                         should_reply: true,

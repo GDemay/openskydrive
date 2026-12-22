@@ -448,6 +448,10 @@ pub struct CallLog {
     last_read: Option<u64>,
     /// The thumbnail of the picture the model had when the call began.
     before: Vec<u8>,
+    /// Intermediate low-detail frames recorded by a `watch` command in this batch.
+    watch_frames: Vec<osd_engine::WatchFrame>,
+    /// The final full-resolution frame captured at the end of a `watch` command.
+    watch_final: Option<osd_capture::Frame>,
 }
 
 impl CallLog {
@@ -467,6 +471,22 @@ impl CallLog {
     /// `wait until changed` compares with.
     pub fn set_before(&mut self, thumbnail: &[u8]) {
         self.before = thumbnail.to_vec();
+    }
+
+    /// Stores the intermediate low-detail frames and final full frame from a `watch` command.
+    pub fn set_watch(&mut self, frames: Vec<osd_engine::WatchFrame>, final_frame: osd_capture::Frame) {
+        self.watch_frames = frames;
+        self.watch_final = Some(final_frame);
+    }
+
+    /// Takes any intermediate `watch` frames collected during this batch.
+    pub fn take_watch_frames(&mut self) -> Vec<osd_engine::WatchFrame> {
+        std::mem::take(&mut self.watch_frames)
+    }
+
+    /// Takes the final full-resolution frame captured at the end of a `watch`, if any.
+    pub fn take_watch_final(&mut self) -> Option<osd_capture::Frame> {
+        self.watch_final.take()
     }
 
     /// The thumbnail kept by [`CallLog::set_before`]; empty when there was none.

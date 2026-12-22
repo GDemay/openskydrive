@@ -1728,6 +1728,7 @@ impl Conductor {
                     self.shared.send(EngineInput::CallResult {
                         call_id,
                         report,
+                        watch_frames: Vec::new(),
                         picture: None,
                         zoom: None,
                         should_reply,
@@ -1759,6 +1760,7 @@ impl Conductor {
                     self.shared.send(EngineInput::CallResult {
                         call_id,
                         report,
+                        watch_frames: Vec::new(),
                         picture: None,
                         zoom: None,
                         should_reply,
@@ -1780,6 +1782,7 @@ impl Conductor {
                     self.shared.send(EngineInput::CallResult {
                         call_id,
                         report,
+                        watch_frames: Vec::new(),
                         picture: None,
                         zoom: None,
                         should_reply,
@@ -1804,6 +1807,7 @@ impl Conductor {
                     self.shared.send(EngineInput::CallResult {
                         call_id,
                         report,
+                        watch_frames: Vec::new(),
                         picture: None,
                         zoom: None,
                         should_reply,
@@ -2325,6 +2329,7 @@ impl Worker {
                     self.shared.send(EngineInput::CallResult {
                         call_id,
                         report,
+                        watch_frames: Vec::new(),
                         picture: None,
                         zoom: None,
                         should_reply,
@@ -2337,6 +2342,7 @@ impl Worker {
                     self.shared.send(EngineInput::CallResult {
                         call_id,
                         report,
+                        watch_frames: Vec::new(),
                         picture: None,
                         zoom: None,
                         should_reply,
@@ -2422,16 +2428,24 @@ impl Worker {
         heading: Option<String>,
     ) {
         release(&self.executor);
+        let watch_frames = log.take_watch_frames();
+        let watch_final = log.take_watch_final();
         let waited = Instant::now();
-        let mut picture = self.settled_picture(turn, capturer);
+        let mut picture = match watch_final {
+            Some(frame) if !self.is_stale(turn) => Some(frame),
+            _ => self.settled_picture(turn, capturer),
+        };
         let waited = waited.elapsed();
         // The person may have started speaking during the settle or the capture. Their words
         // decide what happens next, so the model must not start replying over them.
         let is_stale = self.is_stale(turn);
-        if is_stale {
+        let watch_frames = if is_stale {
             log.fail(batch::INTERRUPTED);
             picture = None;
-        }
+            Vec::new()
+        } else {
+            watch_frames
+        };
         // A click that changes nothing on screen has usually missed; the model is told, since
         // it otherwise goes on as if the click had worked.
         let is_unchanged = picture.as_ref().is_some_and(|frame| detector.shows_the_same(frame));
@@ -2471,6 +2485,7 @@ impl Worker {
         self.shared.send(EngineInput::CallResult {
             call_id,
             report,
+            watch_frames,
             picture: picture.map(|frame| {
                 detector.remember(&frame);
                 frame.jpeg
@@ -2797,6 +2812,7 @@ impl Worker {
             self.shared.send(EngineInput::CallResult {
                 call_id: call_id.clone(),
                 report,
+                watch_frames: Vec::new(),
                 picture: None,
                 zoom: None,
                 should_reply: !self.is_stale(turn),
@@ -3829,6 +3845,9 @@ impl Worker {
         if let Command::Wait { condition, up_to_milliseconds } = command {
             return self.wait(condition, Duration::from_millis(*up_to_milliseconds), turn, log, capturer);
         }
+        if let Command::Watch { milliseconds } = command {
+            return self.watch(Duration::from_millis(*milliseconds), turn, log, capturer);
+        }
         if let Command::Window(action) = command {
             if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
                 return Err(batch::INTERRUPTED.to_owned());
@@ -3899,6 +3918,97 @@ impl Worker {
             return self.press_row(chords, *times, turn, log);
         }
         self.act(command, turn, log, Duration::ZERO)
+    }
+
+    /// Carries out a `watch SECONDS` line: samples up to 4 frames across `duration`,
+    /// deduplicating unchanged low-detail intermediate snapshots locally and ending with a
+    /// full-resolution capture. Stops immediately on interruption, pause, or protected apps.
+    fn watch(
+        &self,
+        duration: Duration,
+        turn: u64,
+        log: &mut CallLog,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Result<(), String> {
+        let _executing = ExecutingGuard::new(&self.shared.is_executing);
+        self.shared.cancel.store(false, Ordering::SeqCst);
+        let plan = osd_capture::watch::WatchPlan::new(duration);
+        let mut recorder = osd_capture::watch::WatchRecorder::new(log.before());
+        let started = Instant::now();
+        let mut held = Duration::ZERO;
+        let wait_until = |target: Duration, held: &mut Duration| -> Result<(), String> {
+            loop {
+                self.check_waiting(turn)?;
+                *held += self.wait_while_held(turn);
+                self.check_waiting(turn)?;
+                refuse_protected_app()?;
+                let elapsed = started.elapsed().saturating_sub(*held);
+                if elapsed >= target {
+                    return Ok(());
+                }
+                let remaining = target.saturating_sub(elapsed);
+                std::thread::sleep(remaining.min(Duration::from_millis(50)));
+            }
+        };
+        for &offset in plan.intermediate_offsets() {
+            wait_until(offset, &mut held)?;
+            let elapsed = started.elapsed().saturating_sub(held);
+            if let Some(frame) =
+                self.capture_watch_frame(capturer, Some(osd_capture::watch::INTERMEDIATE_MAX_WIDTH))
+            {
+                recorder.record_intermediate(elapsed, frame);
+            }
+        }
+        wait_until(plan.final_offset(), &mut held)?;
+        let elapsed = started.elapsed().saturating_sub(held);
+        let final_frame = self
+            .capture_watch_frame(capturer, None)
+            .ok_or_else(|| "could not capture the screen at the end of watch".to_owned())?;
+        let outcome = recorder.finish(elapsed, final_frame);
+        if !outcome.final_frame.thumbnail.is_empty() {
+            log.set_before(&outcome.final_frame.thumbnail);
+        }
+        let frames: Vec<osd_engine::WatchFrame> = outcome
+            .intermediate
+            .into_iter()
+            .map(|sample| osd_engine::WatchFrame { jpeg: sample.jpeg, elapsed_ms: sample.elapsed_ms })
+            .collect();
+        session_log::record(
+            "watch",
+            &format!("{} low-detail frames over {:.1} s", frames.len(), elapsed.as_secs_f64()),
+        );
+        log.set_watch(frames, outcome.final_frame);
+        log.add_note(&outcome.note);
+        Ok(())
+    }
+
+    /// Captures one frame for `watch`: scaled down when `max_width` is `Some`, or full-size.
+    fn capture_watch_frame(
+        &self,
+        capturer: &mut Option<ScreenCapturer>,
+        max_width: Option<u32>,
+    ) -> Option<Frame> {
+        if capturer.is_none() {
+            match ScreenCapturer::new(self.picture_width, batch::is_hidden_from_pictures) {
+                Ok(new) => *capturer = Some(new),
+                Err(error) => {
+                    tracing::warn!(%error, "could not start screen capturer for watch");
+                    return None;
+                }
+            }
+        }
+        let capturer = capturer.as_ref()?;
+        let result = match max_width {
+            Some(width) => capturer.capture_scaled(width),
+            None => capturer.capture(),
+        };
+        match result {
+            Ok(frame) => Some(frame),
+            Err(error) => {
+                tracing::warn!(%error, "watch capture failed");
+                None
+            }
+        }
     }
 
     /// Carries out a `wait` line: looks at the screen or the front window's text again and

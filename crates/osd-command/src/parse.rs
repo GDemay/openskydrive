@@ -9,6 +9,10 @@ use crate::{
 const MAX_WAIT_MILLISECONDS: u64 = 30_000;
 /// Wait used when `up to` is not given.
 const DEFAULT_WAIT_MILLISECONDS: u64 = 5_000;
+/// Shortest observation span a `watch` line may ask for (1 second).
+const MIN_WATCH_MILLISECONDS: u64 = 1_000;
+/// Longest observation span a `watch` line may ask for (10 seconds).
+const MAX_WATCH_MILLISECONDS: u64 = 10_000;
 /// Most characters of text a `wait for` may look for.
 pub const MAX_WAIT_TEXT_CHARS: usize = 200;
 
@@ -99,6 +103,7 @@ pub fn parse_line(line: &str) -> Result<Command, ParseError> {
         "hotkey" => parse_hotkey(rest),
         "sleep" => parse_sleep(rest),
         "wait" => parse_wait(rest),
+        "watch" => parse_watch(rest),
         "open" => parse_open(rest),
         "window" => parse_window(rest),
         "find" => parse_find(rest),
@@ -607,6 +612,21 @@ fn parse_wait(rest: &str) -> Result<Command, ParseError> {
         _ => return Err(error()),
     };
     Ok(Command::Wait { condition, up_to_milliseconds })
+}
+
+fn parse_watch(rest: &str) -> Result<Command, ParseError> {
+    const USAGE: &str = "watch SECONDS, for example watch 3 or watch 2.5 (1 to 10 seconds)";
+    let error = || usage("watch", USAGE);
+    if rest.is_empty() || rest.split_whitespace().count() != 1 {
+        return Err(error());
+    }
+    let seconds: f64 = rest.parse().map_err(|_| error())?;
+    if !seconds.is_finite() || seconds < 1.0 || seconds > 10.0 {
+        return Err(error());
+    }
+    let milliseconds = (seconds * 1000.0).round() as u64;
+    let milliseconds = milliseconds.clamp(MIN_WATCH_MILLISECONDS, MAX_WATCH_MILLISECONDS);
+    Ok(Command::Watch { milliseconds })
 }
 
 fn parse_clear(rest: &str) -> Result<Command, ParseError> {
@@ -2102,5 +2122,25 @@ mod tests {
     #[test]
     fn open_with_no_argument_is_a_usage_error() {
         assert!(is_usage_error("open", "open"));
+    }
+
+    #[test]
+    fn watch_parses_seconds_between_one_and_ten_and_rejects_invalid_values() {
+        assert_eq!(parse("watch 1"), Command::Watch { milliseconds: 1_000 });
+        assert_eq!(parse("watch 2.5"), Command::Watch { milliseconds: 2_500 });
+        assert_eq!(parse("WATCH 10"), Command::Watch { milliseconds: 10_000 });
+        for bad in [
+            "watch",
+            "watch 0",
+            "watch 0.5",
+            "watch 10.5",
+            "watch -2",
+            "watch NaN",
+            "watch inf",
+            "watch 3 4",
+            "watch soon",
+        ] {
+            assert!(is_usage_error(bad, "watch"), "{bad}");
+        }
     }
 }

@@ -55,6 +55,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 inputs.send(EngineInput::CallResult {
                     call_id,
                     report,
+                    watch_frames: Vec::new(),
                     picture: None,
                     zoom: None,
                     should_reply: true,

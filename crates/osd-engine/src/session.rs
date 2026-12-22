@@ -54,6 +54,8 @@ pub struct Session {
     /// Calls whose commands were handed to the app and whose result has not come back.
     awaiting_results: HashSet<String>,
     pictures: VecDeque<String>,
+    /// Intermediate `watch` frame items kept only until the next `ResponseDone`.
+    ephemeral_watch_items: Vec<String>,
     next_picture: u64,
     is_response_active: bool,
     /// A reply was requested and the service has not yet confirmed that it started.
@@ -96,6 +98,7 @@ impl Session {
             open_calls: HashMap::new(),
             awaiting_results: HashSet::new(),
             pictures: VecDeque::new(),
+            ephemeral_watch_items: Vec::new(),
             next_picture: 0,
             is_response_active: false,
             is_reply_requested: false,
@@ -111,13 +114,18 @@ impl Session {
         match input {
             EngineInput::Audio(samples) => vec![protocol::audio_append(&samples)],
             EngineInput::Picture(jpeg) => self.picture(&jpeg),
-            EngineInput::CallResult { call_id, report, picture, zoom, should_reply } => {
+            EngineInput::CallResult { call_id, report, watch_frames, picture, zoom, should_reply } => {
                 // A result for a call this connection never made belongs to an earlier
                 // session; the service would reject it.
                 if !self.awaiting_results.remove(&call_id) {
                     return Vec::new();
                 }
                 let mut messages = vec![protocol::call_output(&call_id, &report)];
+                // Intermediate low-detail watch frames precede the final full picture in
+                // chronological order and are purged once the model's reply finishes.
+                for frame in watch_frames {
+                    messages.push(self.watch_frame(frame.elapsed_ms, &frame.jpeg));
+                }
                 // The full picture first, so the enlarged one is the last thing the model sees.
                 for jpeg in [picture, zoom].into_iter().flatten() {
                     messages.extend(self.picture(&jpeg));
@@ -296,7 +304,15 @@ impl Session {
                 let is_owed_to_person = std::mem::take(&mut self.is_reply_owed_to_person);
                 let is_owed =
                     std::mem::take(&mut self.is_reply_owed) && (status != "cancelled" || is_owed_to_person);
-                let messages = if is_owed { self.request_reply() } else { Vec::new() };
+                // Purge ephemeral intermediate watch frames once the reply that saw them ends.
+                let mut messages: Vec<Value> = self
+                    .ephemeral_watch_items
+                    .drain(..)
+                    .map(|item_id| protocol::delete_item(&item_id))
+                    .collect();
+                if is_owed {
+                    messages.extend(self.request_reply());
+                }
                 if let Some(usage) = usage {
                     events.push(EngineEvent::Usage(usage));
                 }
@@ -332,6 +348,14 @@ impl Session {
             }
             ServerEvent::Other => (Vec::new(), Vec::new()),
         }
+    }
+
+    /// Adds a low-detail watch frame and tracks it for deletion on the next `ResponseDone`.
+    fn watch_frame(&mut self, elapsed_ms: u64, jpeg: &[u8]) -> Value {
+        self.next_picture += 1;
+        let item_id = format!("osd_watch_{}", self.next_picture);
+        self.ephemeral_watch_items.push(item_id.clone());
+        protocol::watch_frame_item(&item_id, elapsed_ms, jpeg)
     }
 
     /// Adds a picture and deletes the oldest ones beyond [`PICTURES_KEPT`].
@@ -499,6 +523,7 @@ mod tests {
         let result = EngineInput::CallResult {
             call_id: "c1".to_owned(),
             report: "ok".to_owned(),
+            watch_frames: Vec::new(),
             picture: Some(vec![1]),
             zoom: None,
             should_reply: true,
@@ -520,6 +545,7 @@ mod tests {
         let result = EngineInput::CallResult {
             call_id: "c1".to_owned(),
             report: "ok".to_owned(),
+            watch_frames: Vec::new(),
             picture: None,
             zoom: None,
             should_reply: true,
@@ -528,6 +554,7 @@ mod tests {
         let quiet = EngineInput::CallResult {
             call_id: "c2".to_owned(),
             report: "interrupted".to_owned(),
+            watch_frames: Vec::new(),
             picture: None,
             zoom: None,
             should_reply: false,
@@ -629,6 +656,7 @@ mod tests {
         let result = EngineInput::CallResult {
             call_id: "c7".to_owned(),
             report: "done".to_owned(),
+            watch_frames: Vec::new(),
             picture: None,
             zoom: None,
             should_reply: true,
@@ -796,6 +824,7 @@ mod tests {
         let result = |call_id: &str| EngineInput::CallResult {
             call_id: call_id.to_owned(),
             report: "ok".to_owned(),
+            watch_frames: Vec::new(),
             picture: None,
             zoom: None,
             should_reply: true,
@@ -934,6 +963,7 @@ mod reply_tests {
         let result = EngineInput::CallResult {
             call_id: "old".to_owned(),
             report: "ok".to_owned(),
+            watch_frames: Vec::new(),
             picture: Some(vec![1]),
             zoom: None,
             should_reply: true,
@@ -957,6 +987,7 @@ mod reply_tests {
         let result = EngineInput::CallResult {
             call_id: "c9".to_owned(),
             report: "ok".to_owned(),
+            watch_frames: Vec::new(),
             picture: None,
             zoom: None,
             should_reply: false,
@@ -1008,6 +1039,7 @@ mod reply_tests {
         let result = EngineInput::CallResult {
             call_id: "c1".to_owned(),
             report: "ok".to_owned(),
+            watch_frames: Vec::new(),
             picture: Some(vec![1]),
             zoom: Some(vec![2]),
             should_reply: false,
@@ -1018,6 +1050,50 @@ mod reply_tests {
         assert_eq!(kinds, vec!["function_call_output", "message", "message"]);
         assert_eq!(messages[1]["item"]["id"], "osd_picture_1");
         assert_eq!(messages[2]["item"]["id"], "osd_picture_2");
+    }
+
+    #[test]
+    fn watch_frames_precede_full_picture_preserve_kept_pictures_and_delete_on_response_done() {
+        let mut session = session();
+        // Fill kept picture slots first.
+        for i in 0..2 {
+            session.outgoing(EngineInput::Picture(vec![i]));
+        }
+        let result = EngineInput::CallResult {
+            call_id: "c1".to_owned(),
+            report: "Watched the screen for 3.0 s.".to_owned(),
+            watch_frames: vec![
+                crate::WatchFrame { jpeg: vec![10], elapsed_ms: 0 },
+                crate::WatchFrame { jpeg: vec![20], elapsed_ms: 1500 },
+            ],
+            picture: Some(vec![30]),
+            zoom: None,
+            should_reply: true,
+        };
+        let messages = session.outgoing(result);
+        // call_output + 2 low-detail watch frames + 1 full picture + response.create;
+        // the 2 earlier full pictures are NOT evicted because watch frames do not count toward PICTURES_KEPT.
+        assert_eq!(
+            types(&messages),
+            vec![
+                "conversation.item.create",
+                "conversation.item.create",
+                "conversation.item.create",
+                "conversation.item.create",
+                "response.create"
+            ]
+        );
+        assert_eq!(messages[1]["item"]["content"][1]["detail"], "low");
+        assert_eq!(messages[2]["item"]["content"][1]["detail"], "low");
+        assert_eq!(messages[3]["item"]["content"][1]["detail"], "high");
+
+        // When the model finishes answering, both ephemeral watch frames are deleted.
+        session.incoming(r#"{"type":"response.created"}"#);
+        let (done_messages, _) =
+            session.incoming(r#"{"type":"response.done","response":{"status":"completed"}}"#);
+        assert_eq!(types(&done_messages), vec!["conversation.item.delete", "conversation.item.delete"]);
+        assert!(done_messages[0]["item_id"].as_str().is_some_and(|id| id.starts_with("osd_watch_")));
+        assert!(done_messages[1]["item_id"].as_str().is_some_and(|id| id.starts_with("osd_watch_")));
     }
 
     #[test]
@@ -1087,6 +1163,7 @@ mod reply_tests {
         EngineInput::CallResult {
             call_id: "c1".to_owned(),
             report: "ok".to_owned(),
+            watch_frames: Vec::new(),
             picture,
             zoom,
             should_reply,
@@ -1433,6 +1510,7 @@ mod reply_tests {
         let result = EngineInput::CallResult {
             call_id: "t1".to_owned(),
             report: "Planned: do step 1 now.".to_owned(),
+            watch_frames: Vec::new(),
             picture: None,
             zoom: None,
             should_reply: true,
@@ -1449,6 +1527,7 @@ mod reply_tests {
         let result = EngineInput::CallResult {
             call_id: "t1".to_owned(),
             report: "ok".to_owned(),
+            watch_frames: Vec::new(),
             picture: None,
             zoom: None,
             should_reply: true,

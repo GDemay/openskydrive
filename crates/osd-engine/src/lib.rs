@@ -29,6 +29,15 @@ pub mod wake_gate;
 /// Samples per second of all audio exchanged with the engine: mono, signed 16-bit.
 pub const SAMPLE_RATE: u32 = 24_000;
 
+/// One low-detail intermediate picture captured during a `watch SECONDS` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchFrame {
+    /// Encoded JPEG bytes.
+    pub jpeg: Vec<u8>,
+    /// Elapsed time since the watch started, in milliseconds.
+    pub elapsed_ms: u64,
+}
+
 /// Something the app sends to the engine.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineInput {
@@ -42,6 +51,9 @@ pub enum EngineInput {
         call_id: String,
         /// What happened, in plain text for the model.
         report: String,
+        /// Intermediate low-detail frames from a `watch` command, sent chronologically before
+        /// `picture` and purged once the reply completes.
+        watch_frames: Vec<WatchFrame>,
         /// The screen after the commands ran.
         picture: Option<Vec<u8>>,
         /// An enlarged picture of one area, when the batch asked for one.

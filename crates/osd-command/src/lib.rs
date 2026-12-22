@@ -207,6 +207,12 @@ pub enum Command {
         /// The longest wait in milliseconds.
         up_to_milliseconds: u64,
     },
+    /// Watch the screen over `milliseconds` (1 000 to 10 000), capturing up to 4 frames across
+    /// that span so the model can observe motion, progress bars, or animations.
+    Watch {
+        /// Observation span in milliseconds.
+        milliseconds: u64,
+    },
     /// Bring an app to the front by name, starting it if it is not running.
     Open(String),
     /// Open a web page (http or https only) in the default browser.

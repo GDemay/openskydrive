@@ -97,6 +97,27 @@ impl ScreenCapturer {
         self.capture_with(&self.configuration)
     }
 
+    /// Takes one picture scaled to at most `max_width` pixels wide (for low-detail `watch`
+    /// snapshots).
+    ///
+    /// # Errors
+    /// As [`ScreenCapturer::capture`].
+    pub fn capture_scaled(&self, max_width: u32) -> Result<Frame, CaptureError> {
+        let display_width = f64::from(self.width) * self.points_per_pixel;
+        let display_height = f64::from(self.height) * self.points_per_pixel;
+        let (width, height) = picture_size(display_width, display_height, max_width);
+        // SAFETY: plain property setters on a configuration object this function owns.
+        let configuration = unsafe {
+            let configuration = SCStreamConfiguration::new();
+            configuration.setWidth(width as usize);
+            configuration.setHeight(height as usize);
+            configuration.setShowsCursor(true);
+            configuration
+        };
+        let (jpeg, thumbnail) = self.capture_image(&configuration, encode_jpeg)?;
+        Ok(Frame { jpeg, width, height, thumbnail })
+    }
+
     /// Takes an enlarged picture of `region` (in picture pixels). The result has the same
     /// pixel size as a full picture, so the region appears larger and sharper.
     ///
