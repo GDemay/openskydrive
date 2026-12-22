@@ -99,8 +99,7 @@ Real sessions, recorded on a Mac. The request is the line at the top or bottom o
 
 ## Install
 
-You need a Mac on macOS 14 or later (Apple silicon or Intel) and an OpenAI API key with access
-to the Realtime API. Sessions are billed to that key.
+You need a Mac on macOS 14 or later (Apple silicon or Intel) and an OpenAI or Google Gemini API key with access to its realtime API. Sessions are billed to that key.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/OpenSkyDrive/openskydrive/main/scripts/install.sh | bash
@@ -155,10 +154,17 @@ again after every rebuild. Set `OSD_SIGN_IDENTITY` to choose an identity.
 ## Using it
 
 ```bash
-scripts/osd start                               # talk to it
+scripts/osd start                               # talk to it (OpenAI Realtime)
+scripts/osd start --provider gemini             # use Google Gemini Live (gemini-4-live)
+scripts/osd start --language fr                 # speak French (or `auto`, `es`, `de`, `ja`, ...)
+scripts/osd start --observe-only                # hands-off mode: see, speak, and draw only
+scripts/osd start --display 2                   # start on display 2
 scripts/osd start --say "Open Safari"           # type the first request instead of saying it
 scripts/osd start --no-audio --say "Circle the Apple menu" --exit-when-idle
 
+scripts/osd displays                            # list connected displays and coordinates
+scripts/osd config init                         # write starter config.json for CLI and Finder
+scripts/osd config validate                     # validate config.json
 scripts/osd logs                                # what was said and done in the last session
 scripts/osd audio-check                         # how well echo cancellation works on this Mac
 scripts/osd doctor                              # permission status
@@ -180,11 +186,15 @@ While a session runs:
   speak it stops and listens.
 - **The menu-bar item** has Stop, Quit and Show Cursor. Ctrl-C in the terminal also quits.
 
-Useful `start` options: `--voice NAME`, `--model NAME`, `--picture-width PIXELS`,
+Useful `start` options: `--provider openai|gemini`, `--language auto|en|fr|es|de|it|pt|nl|ja|ko|zh`,
+`--display main|1|2|...`, `--observe-only` (hands-off mode: viewing, drawing, reading, watching, and
+teaching stay on while mouse and keyboard control stay off until you enable it from the menu bar),
+`--protect-app BUNDLE_ID` (repeatable), `--voice NAME`, `--model NAME`, `--picture-width PIXELS`,
 `--watch-seconds N` (how often to check for a changed screen; 0 turns it off),
 `--no-echo-cancellation`, `--no-log`, `--no-cursor` (start without the assistant's cursor), `--no-update-check` (do not ask GitHub at start whether a newer version exists), `--keychain-service NAME`, `--locator-model NAME` (the vision model that finds what `click on`, `move on`, `drag on` and `find` describe, from one more picture of the screen each time; empty turns it off), and `--record` (lets screen
-recordings see the drawings, which are hidden from them by default). `scripts/osd start --help`
-lists them all.
+recordings see the drawings, which are hidden from them by default). Persistent defaults live in
+`~/Library/Application Support/OpenSkyDrive/config.json` (managed with `openskydrive config`, and
+honoured when opening the app from Finder). `scripts/osd start --help` lists them all.
 
 <details>
 <summary><b>Using an environment variable instead of the keychain</b></summary>
@@ -220,8 +230,8 @@ flowchart LR
     App -- "shapes and labels" --> Overlay["Click-through overlay"]
 ```
 
-1. The app streams your microphone to a realtime voice model (OpenAI Realtime today; the
-   model sits behind one small interface) and sends it pictures of your main display.
+1. The app streams your microphone to a realtime voice model (OpenAI Realtime or Google Gemini
+   Live, behind a unified engine interface) and sends it pictures of your active display.
 2. The model replies with speech and with lines of a small command language, such as
    `click 640,400`, `text hello`, `open Safari` or `rect 100,100,300,200 orange`.
 3. Each line is carried out **the moment it arrives**, while the model is still writing the
@@ -248,7 +258,9 @@ Coordinates are pixels in the picture the model sees, origin at the top left.
 | `hold KEY\|BUTTON`, `release` | Hold a key or button; release everything |
 | `hotkey NAME` | A system shortcut, e.g. `spotlight`, `mission_control` |
 | `open APP NAME` | Bring an app to the front, starting it if needed |
-| `window left\|right\|maximize\|minimize\|close` | Arrange the frontmost window |
+| `window left\|right\|top\|bottom\|top-left\|top-right\|bottom-left\|bottom-right\|center\|left-third\|center-third\|right-third\|next-display\|maximize\|minimize\|close` | Arrange the frontmost window or move it to the next display |
+| `display list\|main\|next\|front\|N` | List connected displays or switch which display is watched and controlled |
+| `watch SECONDS` | Observe the screen over 1 to 10 seconds (up to 4 deduplicated frames) |
 | `sleep [MS]` | Wait |
 | `zoom X,Y` | Get an enlarged picture of the area around a point |
 | `click [right\|middle] [double\|triple] on DESCRIPTION`, `move on DESCRIPTION`, `drag on FIRST; SECOND` | Aim at something described in words; a vision model finds it and the command runs there, in the same call |
@@ -260,8 +272,13 @@ Coordinates are pixels in the picture the model sees, origin at the top left.
 
 ## Safety
 
-- Commands are refused while a password manager, Keychain Access or a system password prompt
-  is in front, and those apps' windows are left out of every picture.
+- Commands are refused while a password manager, Keychain Access, a system password prompt, or
+  any custom bundle ID listed in `protected_apps` (`config.json` / `--protect-app`) is in front,
+  and those apps' windows are left out of every picture.
+- Observe-only mode (`--observe-only`, the menu bar's "Allow Mouse & Keyboard" toggle, or the
+  one-way `pause_input` tool) blocks all mouse, keyboard, app-launching, window, and MCP actions
+  while keeping viewing, drawing, reading, watching, and the teaching board active. Only you can
+  re-enable input from the menu bar.
 - Speaking, Escape twice, moving the mouse or pressing a key stops the running batch.
 - A failed command skips the rest of its batch and releases all held keys and buttons.
 - `open` only starts apps from the Applications folders, and checks the right app is in front
@@ -279,10 +296,10 @@ your screen can influence it. [SECURITY.md](SECURITY.md) has the details and the
 - [x] Mouse, keyboard, app switching, zoom
 - [x] On-screen drawing overlay
 - [x] Session log, menu-bar item, automatic session renewal
-- [ ] A second model provider (Gemini Live)
-- [ ] Window commands (maximise, minimise, close)
+- [x] A second model provider (Gemini Live)
+- [x] Window commands (halves, quarters, thirds, center, next-display, maximize, minimize, close)
 - [ ] Signed and notarized downloads, so nobody has to build from source
-- [ ] More languages than English
+- [x] More languages than English
 
 ## Troubleshooting
 
