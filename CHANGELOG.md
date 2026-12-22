@@ -119,6 +119,9 @@ the version and date.
 **The wake word says why it cannot hear:** with Dictation turned off, macOS refuses every recognition. The session now ends with a message saying to turn Dictation on (or, with `--talk-key`, carries on with the talk key only) instead of retrying silently, and a recogniser that keeps failing is retried less and less often, with the reason in the session log (#82).
 
 ### Security
+- **Prices written after the number ask too:** the confirm chip took "$4.99" and "£20" on a
+  button for buying, but not "0,99 €" or "12€", as most European shops write prices. A
+  currency sign right after a number, or one space after it, now counts as well. (#117)
 - **API keys stay out of the session log** when the service reports an error in the middle
   of a session (#51, thanks @GDemay).
 - **Protected apps,** such as password managers, are recognised whatever the letter case of
